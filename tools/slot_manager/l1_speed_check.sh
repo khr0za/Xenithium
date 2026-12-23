@@ -2,7 +2,7 @@
 # l1_speed_check.sh <cards> <command...>
 # Runs "<command...> A1", then B1, A2 and B2: A = old power settings, B = idle_power.sh on. The command starts the model, measures it
 # and stops it. Run this below gpu.lock with the cards free. It puts the old values back at the end, also after an error or a signal.
-# After B1 and B2 it waits 15 s, then measures the idle watts for 45 s.
+# L1_RUNS="A2 B2" does only these runs. After B1 and B2 it waits 15 s, then measures the idle watts for 45 s.
 set -u; cd "$(dirname "$0")"; cards=$1; shift; P=./idle_power.sh; BUS=(03 07 25 29 83 87 a3 a7); start=$(date +%s)
 errors() {  # PCIe error registers of the root port, the switch and the card. The kernel does not report them on this computer.
   local c d r; for c in ${cards//,/ }; do d=$(readlink -f "/sys/bus/pci/devices/0000:${BUS[$c]}:00.0"); r=$(dirname "$(dirname "$d")")
@@ -11,7 +11,7 @@ errors() {  # PCIe error registers of the root port, the switch and the card. Th
 faults() { sudo -n journalctl _TRANSPORT=kernel --since "@$start" -o short-precise --no-pager | grep -iE "mce:|machine check|hardware error|\bAER\b|pcieport|xe 0000:($(for c in ${cards//,/ }; do echo -n "${BUS[$c]}|"; done)x):.*(fault|error|reset|timedout|wedged|hang)"; }
 trap '$P off "$cards"' EXIT; trap 'exit 130' INT TERM HUP
 before=$(errors); echo "PCIe error bits before:"; echo "$before"; $P status "$cards" 5
-for run in A1 B1 A2 B2; do
+for run in ${L1_RUNS:-A1 B1 A2 B2}; do
   echo "== $run $(date +%T)"
   [ "${run:0:1}" = B ] && to=on || to=off
   for try in $(seq 12); do $P $to "$cards"; rc=$?; [ $rc = 3 ] || break; sleep 5; done  # 3: another process has a card open. Short ones go away.

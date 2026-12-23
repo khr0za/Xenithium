@@ -31,7 +31,9 @@ write_links() {  # $1: six digits, the ASPM bits for D. The read of the lower en
     else setpci -s "${D[i+1]}" "$REG=000$l:0003"; setpci -s "${D[i]}" "$REG=000$u:0003"; fi
   done
 }
-set_links() { local i; for i in 1 2 3 4; do write_links "$1"; sleep .3; [ "$(bits)" = "$1" ] && return; done; return 1; }
+set_links() {  # The first bits() wakes the ports. A port that slept during the write then puts its old value back, and the second bits() shows it.
+  local i; for i in 1 2 3 4 5 6; do write_links "$1"; sleep .3; bits >/dev/null; [ "$(bits)" = "$1" ] && return; done; return 1
+}
 restore() {
   local control old; read -r control old < "$SAVE"
   echo on > "$CTL"; set_links "$old"; echo "$control" > "$CTL"; sleep 1
