@@ -705,7 +705,10 @@ struct Server::Impl final : core::EventSink {
     // special in Qwen4's vocabulary; Inkling 2's, Muse Glimmer's and NemoChonk's reply parts (their parsers split reasoning from content on them)
     for (const char* m : {"<think>", "</think>", "<tool_call>", "</tool_call>", "<|message_model|>", "<|content_thinking|>", "<|content_text|>",
                           "<|end_message|>", "<|start|>", "<|message|>", "<|eom|>", "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "[CALL_ID]"})
-      if (const int32_t id = tok.token_id(m); id >= 0 && tok.is_special(id)) parser_markup.push_back(id);
+      if (const int32_t id = tok.token_id(m); id >= 0) {
+        if (tok.is_special(id)) parser_markup.push_back(id);
+        if (tok.encode(m) == std::vector<int32_t>{id}) mark_ids.push_back(id);  // (NemoChonk's [THINK] is a token, but not a special one)
+      }
     tool_call = tok.token_id("[TOOL_CALLS]"), tool_args = tok.token_id("[ARGS]");
     im_start = tok.token_id("<|im_start|>");
     if (im_start < 0) im_start = tok.token_id("<|assistant|>");  // role-marker templates (flint): the generation prompt's header
@@ -717,6 +720,7 @@ struct Server::Impl final : core::EventSink {
   std::unordered_map<std::string, std::shared_ptr<const core::ConstraintSpec>> specs;
   int32_t think_end = -1, think_begin = -1;
   int32_t tool_call = -1, tool_args = -1;  // [TOOL_CALLS]name[ARGS]{json}: the arguments follow the tool's schema
+  std::vector<int32_t> mark_ids;       // the markup's tokens, for a parser that takes them as such (OutputParser::by_tokens)
   std::vector<int32_t> parser_markup;  // special tokens a chat output parser reads as text (Detokenizer::keep_special)
   int32_t im_start = -1;  // a chat prompt's last message header (<|im_start|>, flint: <|assistant|>) = the prefix cache's mark
   core::Histogram prepare_hist;  // loop thread only
@@ -3426,7 +3430,7 @@ struct Server::Impl final : core::EventSink {
     bool stopped = false;
     for (int i = 0; i < ev.n - (ev.stop_token ? 1 : 0) && !stopped; ++i) {
       const int32_t t = ev.tokens[i];
-      if (!ch.marks || std::find(parser_markup.begin(), parser_markup.end(), t) == parser_markup.end()) {
+      if (!ch.marks || std::find(mark_ids.begin(), mark_ids.end(), t) == mark_ids.end()) {
         ch.detok.push(t);
         continue;
       }
