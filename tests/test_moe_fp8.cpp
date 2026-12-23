@@ -1081,9 +1081,37 @@ void test_rows(xenithium::Fabric &f, Bank &b, const std::vector<float> &x, int M
   expect(sum.ok(), what);
 }
 
-// ---- the block list (MoeRowsScratch::blk, moe_rows_fp8_blk.cpp) against the segment kernels: the same bits ------------
+// ---- the block list (MoeRowsScratch::blk, moe_rows_fp8_blk.cpp) against the segment kernels ------------------------------
+// h and y of every (row, expert), read through sc.slot: an expert's list order changes from call to call.
+struct RowsHy {
+  std::vector<uint16_t> h, y;  // [row x topk + rank][inter_local], [..][hidden]
+};
+struct BitDiff {
+  size_t n = 0, off = 0;
+  int ulps = 0;  // the largest difference in bf16 steps
+  double worst = 0;  // the largest difference over max(|a|, the row's rms)
+};
+BitDiff bit_diff(const std::vector<uint16_t> &a, const std::vector<uint16_t> &b, size_t row) {
+  const auto ord = [](uint16_t v) { return v & 0x8000 ? -static_cast<int>(v & 0x7FFF) : static_cast<int>(v); };
+  BitDiff d;
+  d.n = a.size();
+  for (size_t r0 = 0; r0 < a.size(); r0 += row) {
+    if (std::equal(a.begin() + static_cast<std::ptrdiff_t>(r0), a.begin() + static_cast<std::ptrdiff_t>(r0 + row), b.begin() + static_cast<std::ptrdiff_t>(r0))) continue;
+    double ss = 0;
+    for (size_t i = r0; i < r0 + row; ++i) ss += static_cast<double>(k::bf16_value(a[i])) * k::bf16_value(a[i]);
+    const double rms = std::sqrt(ss / static_cast<double>(row));
+    for (size_t i = r0; i < r0 + row; ++i)
+      if (a[i] != b[i]) {
+        ++d.off;
+        d.ulps = std::max(d.ulps, std::abs(ord(a[i]) - ord(b[i])));
+        const double x = k::bf16_value(a[i]), y = k::bf16_value(b[i]);
+        d.worst = std::max(d.worst, std::fabs(x - y) / std::max({std::fabs(x), rms, 1e-30}));
+      }
+  }
+  return d;
+}
 // 300 rows, each a scaled copy of one of x's rows (a scale keeps the route), so that some experts get several full
-// blocks and others a few rows; the first 5, 45, 70 and all of them.
+// blocks and others a few rows; the first 5, 45, 70 and all of them. Each kernel pair runs twice.
 void test_rows_blocks(xenithium::Fabric &f, Bank &b, const std::vector<float> &x) {
   constexpr int kRows = 300;
   const int H = b.H, base = static_cast<int>(x.size()) / H;
@@ -1097,6 +1125,7 @@ void test_rows_blocks(xenithium::Fabric &f, Bank &b, const std::vector<float> &x
     for (int c = 0; c < cards; ++c) {
       Dev d = make_dev(f, b, cards, c, xb, kRows);
       if (!k::moe_rows_fp8_blk_shape(d.s)) throw std::runtime_error("test_rows_blocks: shape");
+      const size_t I = static_cast<size_t>(d.s.inter_local());
       k::MoeRowsScratch rb = d.rs;
       const auto z = k::moe_rows_sizes(d.s, kRows, b.router_n);
       rb.blk = static_cast<int32_t *>(f.alloc(0, z.blk * 4));
@@ -1108,22 +1137,31 @@ void test_rows_blocks(xenithium::Fabric &f, Bank &b, const std::vector<float> &x
         const auto run = [&](const k::MoeRowsScratch &sc) {
           k::moe_rows(*d.q, d.s, M, d.x, d.w, sc, cards > 1 ? &rw : nullptr, 0, d.out, false);
           d.q->wait_and_throw();
-          const size_t n = static_cast<size_t>(M) * H;
-          if (cards > 1) return read_back<uint32_t>(*d.q, sc.part, n);
-          const auto o = read16(*d.q, d.out, n);
-          return std::vector<uint32_t>(o.begin(), o.end());
+          const size_t A = static_cast<size_t>(M) * b.K;
+          const auto slot = read_back<int32_t>(*d.q, sc.slot, A);
+          const auto h = read16(*d.q, sc.h, A * I), y = read16(*d.q, sc.y, A * H);
+          RowsHy o{std::vector<uint16_t>(A * I), std::vector<uint16_t>(A * H)};
+          for (size_t a = 0; a < A; ++a) {
+            const size_t p = static_cast<size_t>(slot[a]);
+            std::copy_n(h.begin() + static_cast<std::ptrdiff_t>(p * I), I, o.h.begin() + static_cast<std::ptrdiff_t>(a * I));
+            std::copy_n(y.begin() + static_cast<std::ptrdiff_t>(p * H), H, o.y.begin() + static_cast<std::ptrdiff_t>(a * H));
+          }
+          return o;
         };
-        const auto seg = run(d.rs), blk = run(rb);
-        size_t off = 0;
-        for (size_t i = 0; i < seg.size(); ++i) off += seg[i] != blk[i];
+        const RowsHy s0 = run(d.rs), s1 = run(d.rs), b0 = run(rb), b1 = run(rb);
         const int nb = read_back<int32_t>(*d.q, rb.blk_n, 1)[0];
         const auto bl = read_back<int32_t>(*d.q, rb.blk, static_cast<size_t>(nb) * 4);
-        int most = 0, least = 1 << 30;
-        for (int i = 0; i < nb; ++i) most = std::max(most, bl[static_cast<size_t>(i) * 4 + 2]), least = std::min(least, bl[static_cast<size_t>(i) * 4 + 2]);
-        char what[300];
-        std::snprintf(what, sizeof what, "%s rows TP%d card %d m %d: %d blocks of %d-%d rows == the segment kernels (%zu of %zu values differ)",
-                      b.name.c_str(), cards, c, M, nb, least, most, off, seg.size());
-        expect(off == 0, what);
+        int most = 0;
+        for (int i = 0; i < nb; ++i) most = std::max(most, bl[static_cast<size_t>(i) * 4 + 2]);
+        const BitDiff h = bit_diff(s0.h, b0.h, I), y = bit_diff(s0.y, b0.y, static_cast<size_t>(H));
+        const size_t again = bit_diff(s0.h, s1.h, I).off + bit_diff(s0.y, s1.y, static_cast<size_t>(H)).off;
+        const size_t bagain = bit_diff(b0.h, b1.h, I).off + bit_diff(b0.y, b1.y, static_cast<size_t>(H)).off;
+        char what[500];
+        std::snprintf(what, sizeof what,
+                      "%s rows TP%d card %d m %d: %d blocks of up to %d rows == the segment kernels: h %zu of %zu differ (%d ulps, %.1e), y %zu of %zu "
+                      "(%d ulps, %.1e); run to run: segments %zu, blocks %zu",
+                      b.name.c_str(), cards, c, M, nb, most, h.off, h.n, h.ulps, h.worst, y.off, y.n, y.ulps, y.worst, again, bagain);
+        expect(h.off == 0 && y.off == 0 && again == 0 && bagain == 0, what);
       }
       free_dev(f, d);
     }
@@ -1164,6 +1202,8 @@ void test_rows_a8(xenithium::Fabric &f, Bank &b, const std::vector<float> &x, in
     const auto hq_u = read_back<int8_t>(*d.q, d.rs.hq, hq_n);
     const auto hs_u = read_back<uint32_t>(*d.q, d.rs.hs, hs_n);
     const auto y_u = read16(*d.q, d.rs.y, y_n);
+    const size_t picks = static_cast<size_t>(M) * b.K;
+    const auto slot_u = read_back<int32_t>(*d.q, d.rs.slot, picks);
     // the call's result: out (bf16) on one card, the card's fp32 part in split mode
     auto result = [&]() { return read_back<uint8_t>(*d.q, cards == 1 ? static_cast<const void *>(d.out) : d.rs.part, static_cast<size_t>(M) * H * (cards == 1 ? 2 : 4)); };
     const auto out_u = result();
@@ -1174,16 +1214,19 @@ void test_rows_a8(xenithium::Fabric &f, Bank &b, const std::vector<float> &x, in
     const auto hs_f = read_back<uint32_t>(*d.q, d.rs.hs, hs_n);
     const auto y_f = read16(*d.q, d.rs.y, y_n);
     const auto out_f = result();
-    size_t q_off = 0, s_off = 0, y_off = 0, zero_groups = 0, list_rows = 0;
-    for (int i = 0; i < segs; ++i)
-      for (int j = 0; j < seg[static_cast<size_t>(i) * 4 + 2]; ++j, ++list_rows) {
-        const size_t pos = static_cast<size_t>(seg[static_cast<size_t>(i) * 4 + 1] + j);
-        q_off += !std::equal(hq_f.begin() + static_cast<std::ptrdiff_t>(pos * IC), hq_f.begin() + static_cast<std::ptrdiff_t>((pos + 1) * IC),
-                             hq_u.begin() + static_cast<std::ptrdiff_t>(pos * IC));
-        y_off += !std::equal(y_f.begin() + static_cast<std::ptrdiff_t>(pos * H), y_f.begin() + static_cast<std::ptrdiff_t>((pos + 1) * H),
-                             y_u.begin() + static_cast<std::ptrdiff_t>(pos * H));
-        for (int g = 0; g < NH; ++g) s_off += hs_f[pos * NH + g] != hs_u[pos * NH + g], zero_groups += hs_u[pos * NH + g] == 0u;
-      }
+    const auto slot_f = read_back<int32_t>(*d.q, d.rs.slot, picks);
+    // each (row, expert) at its own list position in the two calls: an expert's list order changes from call to call
+    size_t q_off = 0, s_off = 0, y_off = 0, zero_groups = 0, moved = 0;
+    const size_t list_rows = picks;
+    for (size_t p = 0; p < picks; ++p) {
+      const size_t pu = static_cast<size_t>(slot_u[p]), pf = static_cast<size_t>(slot_f[p]);
+      moved += pu != pf;
+      q_off += !std::equal(hq_f.begin() + static_cast<std::ptrdiff_t>(pf * IC), hq_f.begin() + static_cast<std::ptrdiff_t>((pf + 1) * IC),
+                           hq_u.begin() + static_cast<std::ptrdiff_t>(pu * IC));
+      y_off += !std::equal(y_f.begin() + static_cast<std::ptrdiff_t>(pf * H), y_f.begin() + static_cast<std::ptrdiff_t>((pf + 1) * H),
+                           y_u.begin() + static_cast<std::ptrdiff_t>(pu * H));
+      for (int g = 0; g < NH; ++g) s_off += hs_f[pf * NH + g] != hs_u[pu * NH + g], zero_groups += hs_u[pu * NH + g] == 0u;
+    }
     Bound bh, by;
     for (int i = 0; i < segs; ++i) {
       const int e = seg[static_cast<size_t>(i) * 4], p0 = seg[static_cast<size_t>(i) * 4 + 1], n = seg[static_cast<size_t>(i) * 4 + 2];
@@ -1198,8 +1241,8 @@ void test_rows_a8(xenithium::Fabric &f, Bank &b, const std::vector<float> &x, in
     const std::string tag = b.name + " rows W8A8 " + (cards == 1 ? std::string("TP1") : "TP2 card " + std::to_string(card)) + " m " + std::to_string(M);
     std::snprintf(what, sizeof what,
                   "%s (%d segments): gate_up with the h quantiser == the quantiser's launch: %zu / %zu list rows differ in hq, %zu in y, %zu scales differ "
-                  "(%zu zero groups), out %s",
-                  tag.c_str(), segs, q_off, list_rows, y_off, s_off, zero_groups, out_f == out_u ? "equal" : "DIFFERS");
+                  "(%zu zero groups, %zu rows moved in the lists), out %s",
+                  tag.c_str(), segs, q_off, list_rows, y_off, s_off, zero_groups, moved, out_f == out_u ? "equal" : "DIFFERS");
     expect(list_rows > 0 && q_off == 0 && y_off == 0 && s_off == 0 && out_f == out_u, what);
     std::snprintf(what, sizeof what, "%s (%d segments): h vs i8_gate_up_a8_ref %s", tag.c_str(), segs, bh.text().c_str());
     expect(segs > 0 && bh.ok(), what);
@@ -1350,12 +1393,13 @@ void run_bank(xenithium::Fabric &f, Bank &b, int R, const std::vector<int> &dec,
   const auto x = make_x(b.H, R, seed);
   load_routed(b, x, R);
   if (!b.i8) test_pack(b);  // the int8 packer: gate moe-i8-host
-  test_decode(f, b, x, dec);
+  const bool rows_only = std::getenv("XEN_FP8_ROWS_ONLY") != nullptr;  // the prompt kernels' checks alone
+  if (!rows_only) test_decode(f, b, x, dec);
   for (const int M : rows_m) test_rows(f, b, x, M);
   if (b.i8)
     for (const int M : rows_m) test_rows_a8(f, b, x, M);
   if (!b.i8) test_rows_blocks(f, b, x);
-  test_row_invariance(f, b, x);
+  if (!rows_only) test_row_invariance(f, b, x);
 }
 
 }  // namespace

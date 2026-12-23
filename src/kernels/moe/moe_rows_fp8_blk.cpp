@@ -239,6 +239,7 @@ template <int TI>
 class Fp8GateUpWideK;
 template <int TI>
 sycl::event gate_up_wide(sycl::queue &q, const MoeShape &s, int max_blks, const bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc) {
+  static_assert(2 * TI <= 32, "a 256-GRF work-group has at most 32 threads (a core's): a larger one hangs the card");
   const int H = s.hidden, I = s.inter_local(), G = H / kGroup;
   const MoeBlobLayout lay = w.blob;
   const uint8_t *const *blobs = w.blobs;
@@ -398,6 +399,8 @@ bool moe_rows_fp8_blk_shape(const MoeShape &s) {
   return s.fp8() && s.tp && s.hidden % (kGroup * kGuGroupsPerBarrier) == 0 && I % kGroup == 0 && (I / kW == 16 || I / kW == 32);
 }
 
+int moe_rows_fp8_blk_rows_max(const MoeShape &s) { return s.inter_local() / kW == 16 ? kWideRows : kBlkRows; }
+
 namespace {
 void check_blk_shape(const MoeShape &s, const char *who) {
   if (!moe_rows_fp8_blk_shape(s))
@@ -409,13 +412,15 @@ void check_blk_shape(const MoeShape &s, const char *who) {
 sycl::event moe_rows_fp8_gate_up_blk(sycl::queue &q, const MoeShape &s, int max_blks, const bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc,
                                      int blk_rows) {
   check_blk_shape(s, "moe_rows_fp8_gate_up_blk");
-  if (blk_rows == kWideRows) return s.inter_local() / kW == 16 ? gate_up_wide<16>(q, s, max_blks, x, w, sc) : gate_up_wide<32>(q, s, max_blks, x, w, sc);
+  if (blk_rows > moe_rows_fp8_blk_rows_max(s)) throw std::invalid_argument("moe_rows_fp8_gate_up_blk: blocks of 64 rows need 256 columns per card");
+  if (blk_rows == kWideRows) return gate_up_wide<16>(q, s, max_blks, x, w, sc);
   return s.inter_local() / kW == 16 ? gate_up_blk<16>(q, s, max_blks, x, w, sc) : gate_up_blk<32>(q, s, max_blks, x, w, sc);
 }
 
 sycl::event moe_rows_fp8_down_blk(sycl::queue &q, const MoeShape &s, int max_blks, const MoeWeights &w, const MoeRowsScratch &sc, int blk_rows) {
   check_blk_shape(s, "moe_rows_fp8_down_blk");
-  if (blk_rows == kWideRows) return s.inter_local() / kGroup == 2 ? down_wide<2>(q, s, max_blks, w, sc) : down_wide<4>(q, s, max_blks, w, sc);
+  if (blk_rows > moe_rows_fp8_blk_rows_max(s)) throw std::invalid_argument("moe_rows_fp8_down_blk: blocks of 64 rows need 256 columns per card");
+  if (blk_rows == kWideRows) return down_wide<2>(q, s, max_blks, w, sc);
   return s.inter_local() / kGroup == 2 ? down_blk<2>(q, s, max_blks, w, sc) : down_blk<4>(q, s, max_blks, w, sc);
 }
 

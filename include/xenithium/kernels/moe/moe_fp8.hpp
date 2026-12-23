@@ -45,6 +45,8 @@ sycl::event moe_rows_fp8_down(sycl::queue &q, const MoeShape &s, int max_segs, c
 // blk_rows: the block list's most rows per block, kMoeBlkRows or kMoeFp8BlkRows (the same bits).
 inline constexpr int kMoeFp8BlkRows = 64;
 [[nodiscard]] bool moe_rows_fp8_blk_shape(const MoeShape &s);
+// 64 with 256 columns per card (two cards), else 32: 64 rows take two threads per 16 columns, and a core has 32.
+[[nodiscard]] int moe_rows_fp8_blk_rows_max(const MoeShape &s);
 sycl::event moe_rows_fp8_gate_up_blk(sycl::queue &q, const MoeShape &s, int max_blks, const moe_bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc,
                                      int blk_rows);
 sycl::event moe_rows_fp8_down_blk(sycl::queue &q, const MoeShape &s, int max_blks, const MoeWeights &w, const MoeRowsScratch &sc, int blk_rows);
