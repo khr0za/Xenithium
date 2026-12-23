@@ -84,6 +84,7 @@ def servers():
     for s in call("GET", "/manager/status")[1]["slots"]:
         if "pid" in s:
             print("peak RAM", s["model"], ssh(f"grep VmHWM /proc/{s['pid']}/status", check=False), flush=True)
+            print("open cards", s["model"], s["pid"], ssh(f"ps -o comm= -p {s['pid']}; ls -l /proc/{s['pid']}/fd | grep -o 'renderD.*' | sort -u", check=False).split(), flush=True)
     print(ssh(f"grep -E 'ready|exited|did not' {A.serve}/logs/manager.log", check=False), flush=True)
 
 
