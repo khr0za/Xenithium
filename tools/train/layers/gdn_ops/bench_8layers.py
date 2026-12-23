@@ -8,15 +8,13 @@ take turns in each round, so a drift of clock or temperature hits all of them.
 A variant is <checkpoint mode>:<scan>.
   nr = use_reentrant=False, as in ft.py and in the baselines. Both forward passes run with grad on.
   re = use_reentrant=True. The first forward pass runs below no_grad.
-  hf        the transformers code
-  stack     gated_delta_net with the torch scan
-  fastfwd   gated_delta_net with scan_auto: the kernel only where no graph is needed. With `nr` there
-            is no such place, so nr:fastfwd is the same as nr:stack.
-  fnreplay  the kernel in each forward pass; the backward runs the torch scan again, with autograd
-To add a form, add one line to SCANS.
+  hf      the transformers code
+  stack   gated_delta_net with the torch scan
+  kernel  gated_delta_net with scan_fn.scan (SYCL kernel, forward and backward)
+To add a form, add one line to forms().
 
 Modes: --rounds N (speed), --check (loss and gradients against nr:stack), --core (one operator call).
-Run it below gpu4.lock with ZE_AFFINITY_MASK=4.
+Run it below gpu4.lock. It sets the mask for card 4 itself and does not read the other cards.
 """
 import argparse
 import json
@@ -26,34 +24,20 @@ import time
 from types import SimpleNamespace
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path[:0] = [HERE, os.environ.get("SPEED_DIR", "/home/agents/asrock-train/speed")]
+sys.path[:0] = [os.path.dirname(HERE), os.environ.get("SPEED_DIR", "/home/agents/asrock-train/speed")]
+os.environ.update(ZE_AFFINITY_MASK="4", ZE_ENABLE_PCI_ID_DEVICE_ORDER="1")  # before torch: card 4 only
 import measure  # noqa: E402
 
 measure.HERE = HERE  # samples go here, not in the folder of the speed session
+measure.others = lambda: (time.time(), {})  # do not read the energy counters of the other cards
 os.makedirs(f"{HERE}/logs", exist_ok=True)
 
 
-def make_scans():
-    import torch
-    import gdn
-
-    class KernelForward(torch.autograd.Function):
-        @staticmethod
-        def forward(ctx, *ts):
-            ctx.save_for_backward(*ts)
-            return gdn.scan_auto(*ts, None)[0]
-
-        @staticmethod
-        def backward(ctx, dy):
-            with torch.enable_grad():
-                ts = [t.detach().requires_grad_() for t in ctx.saved_tensors]
-                return torch.autograd.grad(gdn._scan(*ts, None)[0], ts, dy)
-
-    def fnreplay(*a):
-        assert a[6] is None
-        return KernelForward.apply(*a[:6]), None
-
-    return {"stack": gdn._scan, "fastfwd": gdn.scan_auto, "fnreplay": fnreplay}
+def forms():
+    from functools import partial
+    from transformers.models.qwen3_5 import modeling_qwen3_5 as M
+    from gdn_ops.gdn import gated_delta_net
+    return {"hf": M.torch_chunk_gated_delta_rule, "stack": partial(gated_delta_net, torch_scan=True), "kernel": gated_delta_net}
 
 
 def emit(**kw):
@@ -64,12 +48,8 @@ def emit(**kw):
 
 class Model:
     def __init__(self, layers, dtype=None):
-        import functools
-        import gdn
         from transformers.models.qwen3_5 import modeling_qwen3_5 as M
-        self.M, self.m = M, None
-        self.fns = {"hf": M.torch_chunk_gated_delta_rule}
-        self.fns.update({n: functools.partial(gdn.gated_delta_net, scan=s) for n, s in make_scans().items()})
+        self.M, self.fns = M, forms()
         self.m, self.cfg, _ = measure.build(SimpleNamespace(model="27b", gdn="hf", cmd="layers"), layers, True, dtype)
 
     def use(self, variant):
@@ -132,27 +112,29 @@ def check(a):
 
 
 def core(a, path):
-    """One gated_delta_net forward below no_grad at the 27B shapes, with a sync after each call."""
+    """The operator alone at the 27B shapes, with a sync after each call: forward below no_grad, and
+    forward + backward."""
     import torch
-    import gdn
+    from gdn_ops.gdn import _preprocess
     r = lambda *s: torch.randn(*s, device="xpu")
     q, k, v = (r(1, a.seq, h, 128).bfloat16() for h in (16, 16, 48))
     g, b = -torch.nn.functional.softplus(r(1, a.seq, 48)).bfloat16(), r(1, a.seq, 48).sigmoid().bfloat16()
-    with torch.no_grad():
-        pp = gdn._preprocess(q, k, v, g, b, 64, True)[:6]
-        fns = {"preprocess": lambda: gdn._preprocess(q, k, v, g, b, 64, True),
-               "scan torch": lambda: gdn._scan(*pp, None), "scan kernel": lambda: gdn.scan_auto(*pp, None),
-               "forward torch": lambda: gdn.gated_delta_net(q, k, v, g, b, scan=gdn._scan),
-               "forward kernel": lambda: gdn.gated_delta_net(q, k, v, g, b, scan=gdn.scan_auto)}
-        for rd in range(a.rounds):
-            for n, f in fns.items():
+    ts = [t.requires_grad_() for t in (q, k, v, g, b)]
+    dy = (r(1, a.seq, 48, 128) * 1e-3).bfloat16()
+    fns = {n: (lambda f=f: f(*ts, use_qk_l2norm_in_kernel=True)) for n, f in forms().items()}
+    for rd in range(a.rounds):
+        for n, f in {"preprocess": lambda: _preprocess(*ts, 64, True), **fns}.items():
+            with torch.no_grad():
                 s, p = measure.repeat(f, a.secs, path)
-                emit(part="core", round=rd, what=n, ms=round(s * 1e3, 2), **p)
+            emit(part="core", round=rd, what=f"{n} fwd", ms=round(s * 1e3, 2), **p)
+            if n in fns:
+                s, p = measure.repeat(lambda: torch.autograd.grad(f()[0], ts, dy), a.secs, path)
+                emit(part="core", round=rd, what=f"{n} fwd+bwd", ms=round(s * 1e3, 2), **p)
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--variants", nargs="+", default=["nr:stack", "nr:hf", "nr:fnreplay", "re:stack", "re:fastfwd"])
+    ap.add_argument("--variants", nargs="+", default=["nr:stack", "nr:hf", "nr:kernel"])
     ap.add_argument("--layers", type=int, default=8)
     ap.add_argument("--seq", type=int, default=4096)
     ap.add_argument("--rounds", type=int, default=3)
@@ -162,8 +144,9 @@ def main():
     ap.add_argument("--dtype", default="bfloat16", choices=["bfloat16", "float32"], help="for --check")
     a = ap.parse_args()
     path, stop = measure.sampler()  # forks, so it must start before torch
-    import gdn
-    assert gdn.scan_kernel() is not None, "gdn_scan.so is not built: the kernel variants would measure torch"
+    from gdn_ops import gdn, scan_fn
+    assert scan_fn._kernel() is not None, "build_recur/gdn_recur.so is not built: `kernel` would measure torch"
+    print("operator:", gdn.__file__, scan_fn.SO, flush=True)
     if a.check:
         check(a)
     elif a.core:
