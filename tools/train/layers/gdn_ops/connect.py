@@ -42,6 +42,8 @@ def run_layer(layer, h, recompute, **kw):
     global _core_recompute
     if recompute not in ("all", "core"):
         raise ValueError(f"recompute: {recompute!r}")
+    if getattr(layer, "gradient_checkpointing", False):
+        raise RuntimeError("the layer has its own checkpointing on: call model.gradient_checkpointing_disable() first")
     if not torch.is_grad_enabled():
         return layer(h, **kw)
     if recompute == "all":

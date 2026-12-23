@@ -3,7 +3,7 @@
 The forward and the backward have the same sequential core (csrc/gdn_recur.sycl):
     traj[c] = S;  v[c] = u[c] + sx X[c] S;  S = d[c] S + w[c] + sy Y[c]^T v[c]
 All other work is independent for each chunk, so it is one batched matmul over all chunks. The
-adjoint is the one that scan_bwd_ref.py proves against autograd. FP32 throughout.
+adjoint is checked against autograd in test_scan_fn.py (--device cpu, FP64). FP32 throughout.
 """
 import importlib.util
 import os
