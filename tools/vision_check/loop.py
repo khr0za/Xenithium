@@ -413,7 +413,7 @@ def run_cases(args, server):
         return valid(r, [WEATHER]), show(r)
 
     def choice_none():
-        r = ask(weather, tools=[WEATHER, CLOCK], tool_choice="none")
+        r = ask([user("Say hello in one short sentence.")], tools=[WEATHER, CLOCK], tool_choice="none")
         return ok(r) and not calls(r) and said(r) and not re.search(r"<tool_call|<function|\"arguments\"", said(r)), show(r)
 
     def choice_required():

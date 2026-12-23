@@ -245,6 +245,8 @@ void threads_cases() {
                             a.rope_sin[o + nf + f] != std::sin(ac);
             }
     CHECK(bad_angles == 0, "%s: %zu angles differ from the per-patch formula", c.what, bad_angles);
+    u::Image other;  // the same picture below another size limit: other rows, so another key (a stored chat must not take them)
+    CHECK(m::resize_image(vc, im, 131072, other, err, one) && m::content_hash({&other, 1}) != key, "%s: two size limits share a content key", c.what);
     scaled[1] = scaled[0];
     CHECK(m::content_hash(scaled) != key, "%s: a video's two frames share an image's content key", c.what);
     scaled[0].rgb[scaled[0].rgb.size() - 1] ^= 1;
