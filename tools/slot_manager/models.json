@@ -25,7 +25,8 @@
   ],
   "idle_power": null,
   "session_days": 14,
-  "kv_store_dir": null,
+  "kv_store_dir": "/home/agents/asrock-llm/kv-store",
+  "kv_store_disk_gib": 200,
   "max_waiting": 64,
   "card_vram_gib": 32,
   "models": {
@@ -107,7 +108,9 @@
           "args": [
             "--kv-pool-tokens",
             "819200"
-          ]
+          ],
+          "server": "/home/agents/asrock-llm/build/xenithium-kv-97bd8268/xenithium-server",
+          "kv_store": true
         },
         "fp8-int8": {
           "kv_format": "int8",

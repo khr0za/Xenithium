@@ -234,4 +234,4 @@ The manager passes `session_id` in the request body to the engine, unchanged, an
 - `DELETE /xenithium/v1/sessions/<id>`: 200, or 404 if it has no such session. The manager sends it to each loaded copy.
 - `GET /xenithium/v1/status`: `kv.full_speed_tokens`, the limit for the queue. Without it, the manager uses `kv_limit_tokens` of `models.json`.
 
-The store itself is `docs/kv-store.md` in the engine's branch. The manager turns it on with `kv_store_dir` in `models.json` (the folder). It is off now.
+The store itself is `docs/kv-store.md` in the engine's branch. The manager turns it on with `kv_store_dir` in `models.json` (the folder) and `kv_store_disk_gib` (its limit; then the chat that was used least recently goes first), for each variant with `"kv_store": true`. The model list shows `kv_store`. It is on for `qwen4-35b:fp8-bf16`, and the others wait for their check on the cards.

@@ -118,8 +118,9 @@ class Manager:
         if os.path.exists(self.load_times_file):
             with open(self.load_times_file) as f:
                 self.load_times = json.load(f)
-        store = config.get("kv_store_dir")  # All engines share it. Without it, a KV cache ends with its server.
-        self.store_env = {"XEN_KV_STORE_DIR": store, "XEN_KV_STORE_DAYS": str(self.sessions.keep_days)} if store else {}
+        store = config.get("kv_store_dir")  # Only for a variant with "kv_store": true. Without it, a KV cache ends with its server.
+        self.store_env = {"XEN_KV_STORE_DIR": store, "XEN_KV_STORE_DAYS": str(self.sessions.keep_days),
+                          "XEN_KV_STORE_DISK_GIB": str(config["kv_store_disk_gib"])} if store else {}
         self.watts, self.energy = {}, {}  # {card: watts}, and {card: (time, energy counter)}
         self.closing = False
         self.card_cache = (0.0, {}, {})
@@ -712,7 +713,7 @@ class Manager:
                    *(a for c in cards for a in ("--dev-bind", self.nodes[c][0], self.nodes[c][0])), *cmd]
             cards = range(len(cards))  # The mask counts the cards that the server can see.
         libs = ":".join(filter(None, [os.path.dirname(cmd_server), os.environ.get("LD_LIBRARY_PATH")]))
-        env = {**os.environ, "LD_LIBRARY_PATH": libs, **spec["env"], **off.get("env", {}), **self.store_env, "XEN_SERVED_NAME": r.model,
+        env = {**os.environ, "LD_LIBRARY_PATH": libs, **spec["env"], **off.get("env", {}), **(self.store_env if spec.get("kv_store") else {}), "XEN_SERVED_NAME": r.model,
                "ZE_AFFINITY_MASK": ",".join(map(str, cards))}
         return cmd, {k: v for k, v in env.items() if v is not None}  # null in models.json: this setting must not be there.
 
