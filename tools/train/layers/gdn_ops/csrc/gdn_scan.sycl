@@ -46,43 +46,89 @@ void scan_forward_launch(sycl::queue &q, const float *Q, const float *K, const f
           }
           barrier();
 
+          // Register-blocked GEMMs: each work-item computes an RM x RN output micro-tile,
+          // loading each operand once and reusing it across the tile (cuts SLM traffic ~RM*RN/
+          // (RM+RN) vs scalar). RM,RN divide every output extent: C=64, DVB=64, DK=128.
+          constexpr int RM = 4, RN = 4;
+          constexpr int NT_V = DVB / RN;          // tiles across dv for [*, DVB] outputs
+          constexpr int T_OUT = (C / RM) * NT_V;  // tiles for a [C, DVB] output
+          constexpr int T_S = (DK / RM) * NT_V;   // tiles for the [DK, DVB] state output
+
           for (int c = 0; c < NC; c++) {
-            const long cbase = static_cast<long>(bh) * NC + c;  // chunk index into [BH,NC,...]
-            // load KC tile [C,DK]
+            const long cbase = static_cast<long>(bh) * NC + c;  // index into [BH,NC,...]
+            const float dval = D[static_cast<long>(bh) * NC + c];
+
+            // ---- VN = U - KC@S  ([C,DK]@[DK,DVB] -> [C,DVB]) ----
             for (int t = lid; t < C * DK; t += WG) TILE[t] = KC[cbase * C * DK + t];
             barrier();
-            // vn = U - KC@S -> VN [C,DVB]
-            for (int e = lid; e < C * DVB; e += WG) {
-              int i = e / DVB, jc = e % DVB;
-              float acc = 0.f;
-              for (int r = 0; r < DK; r++) acc += TILE[i * DK + r] * S[r * DVB + jc];
-              VN[e] = U[cbase * C * DV + i * DV + j0 + jc] - acc;
+            for (int tile = lid; tile < T_OUT; tile += WG) {
+              const int m0 = (tile / NT_V) * RM, n0 = (tile % NT_V) * RN;
+              float acc[RM][RN];
+              for (int ii = 0; ii < RM; ii++)
+                for (int jj = 0; jj < RN; jj++) acc[ii][jj] = 0.f;
+              for (int k = 0; k < DK; k++) {
+                float av[RM], bv[RN];
+                for (int ii = 0; ii < RM; ii++) av[ii] = TILE[(m0 + ii) * DK + k];
+                for (int jj = 0; jj < RN; jj++) bv[jj] = S[k * DVB + n0 + jj];
+                for (int ii = 0; ii < RM; ii++)
+                  for (int jj = 0; jj < RN; jj++) acc[ii][jj] += av[ii] * bv[jj];
+              }
+              for (int ii = 0; ii < RM; ii++)
+                for (int jj = 0; jj < RN; jj++)
+                  VN[(m0 + ii) * DVB + n0 + jj] =
+                      U[cbase * C * DV + (m0 + ii) * DV + j0 + n0 + jj] - acc[ii][jj];
             }
             barrier();
-            // load A [C,C] and Q tile [C,DK] (Q overwrites TILE)
+
+            // ---- OUT = Q@S + A@VN  ([C,DK]@[DK,DVB] + [C,C]@[C,DVB] -> [C,DVB]) ----
             for (int t = lid; t < C * C; t += WG) AS[t] = A[cbase * C * C + t];
             for (int t = lid; t < C * DK; t += WG) TILE[t] = Q[cbase * C * DK + t];
             barrier();
-            // OUT = Q@S + A@vn  -> global OUT [C,DVB]
-            for (int e = lid; e < C * DVB; e += WG) {
-              int i = e / DVB, jc = e % DVB;
-              float acc = 0.f;
-              for (int r = 0; r < DK; r++) acc += TILE[i * DK + r] * S[r * DVB + jc];
-              float acc2 = 0.f;
-              for (int r = 0; r < C; r++) acc2 += AS[i * C + r] * VN[r * DVB + jc];
-              OUT[cbase * C * DV + i * DV + j0 + jc] = acc + acc2;
+            for (int tile = lid; tile < T_OUT; tile += WG) {
+              const int m0 = (tile / NT_V) * RM, n0 = (tile % NT_V) * RN;
+              float acc[RM][RN];
+              for (int ii = 0; ii < RM; ii++)
+                for (int jj = 0; jj < RN; jj++) acc[ii][jj] = 0.f;
+              for (int k = 0; k < DK; k++) {  // Q@S
+                float av[RM], bv[RN];
+                for (int ii = 0; ii < RM; ii++) av[ii] = TILE[(m0 + ii) * DK + k];
+                for (int jj = 0; jj < RN; jj++) bv[jj] = S[k * DVB + n0 + jj];
+                for (int ii = 0; ii < RM; ii++)
+                  for (int jj = 0; jj < RN; jj++) acc[ii][jj] += av[ii] * bv[jj];
+              }
+              for (int k = 0; k < C; k++) {  // A@VN
+                float av[RM], bv[RN];
+                for (int ii = 0; ii < RM; ii++) av[ii] = AS[(m0 + ii) * C + k];
+                for (int jj = 0; jj < RN; jj++) bv[jj] = VN[k * DVB + n0 + jj];
+                for (int ii = 0; ii < RM; ii++)
+                  for (int jj = 0; jj < RN; jj++) acc[ii][jj] += av[ii] * bv[jj];
+              }
+              for (int ii = 0; ii < RM; ii++)
+                for (int jj = 0; jj < RN; jj++)
+                  OUT[cbase * C * DV + (m0 + ii) * DV + j0 + n0 + jj] = acc[ii][jj];
             }
             barrier();
-            // load K tile [C,DK] (overwrites TILE)
+
+            // ---- S = dval*S + K^T@VN  ([DK,C]@[C,DVB] -> [DK,DVB]) ----
             for (int t = lid; t < C * DK; t += WG) TILE[t] = K[cbase * C * DK + t];
             barrier();
-            // S = d*S + K^T@vn
-            const float dval = D[static_cast<long>(bh) * NC + c];
-            for (int e = lid; e < DK * DVB; e += WG) {
-              int r = e / DVB, jc = e % DVB;
-              float acc = 0.f;
-              for (int i = 0; i < C; i++) acc += TILE[i * DK + r] * VN[i * DVB + jc];
-              S[e] = dval * S[e] + acc;
+            for (int tile = lid; tile < T_S; tile += WG) {
+              const int m0 = (tile / NT_V) * RM, n0 = (tile % NT_V) * RN;  // m0 over DK rows
+              float acc[RM][RN];
+              for (int ii = 0; ii < RM; ii++)
+                for (int jj = 0; jj < RN; jj++) acc[ii][jj] = 0.f;
+              for (int i = 0; i < C; i++) {
+                float av[RM], bv[RN];
+                for (int ii = 0; ii < RM; ii++) av[ii] = TILE[i * DK + m0 + ii];  // K[i, r]
+                for (int jj = 0; jj < RN; jj++) bv[jj] = VN[i * DVB + n0 + jj];
+                for (int ii = 0; ii < RM; ii++)
+                  for (int jj = 0; jj < RN; jj++) acc[ii][jj] += av[ii] * bv[jj];
+              }
+              for (int ii = 0; ii < RM; ii++)
+                for (int jj = 0; jj < RN; jj++) {
+                  const int e = (m0 + ii) * DVB + n0 + jj;
+                  S[e] = dval * S[e] + acc[ii][jj];
+                }
             }
             barrier();
           }
@@ -117,7 +163,7 @@ std::vector<at::Tensor> scan_forward(at::Tensor q, at::Tensor k, at::Tensor u, a
     s0p = s0c.data_ptr<float>();
   }
   sycl::queue &sq = c10::xpu::getCurrentXPUStream().queue();
-  scan_forward_launch<64, 128, 128, 32, 256>(
+  scan_forward_launch<64, 128, 128, 64, 256>(
       sq, qc.data_ptr<float>(), kcn.data_ptr<float>(), uc.data_ptr<float>(),
       kcc.data_ptr<float>(), ac.data_ptr<float>(), dc.data_ptr<float>(), s0p,
       out.data_ptr<float>(), sf.data_ptr<float>(), BH, NC);
