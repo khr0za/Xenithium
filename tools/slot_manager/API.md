@@ -176,7 +176,7 @@ If the request waited (see below), the headers were sent before a slot was known
   With the KV store, `prompt_tokens_details.cache_source` says where they came from: `cards`, `ram`, `disk` or `none`
 - `timings`: `ttft_ms`, `cache_n` (cached tokens), `prompt_n` (computed tokens), `prompt_per_second`, `predicted_n`, `predicted_per_second`. It is in the last chunk before `[DONE]`: the usage chunk if you asked for usage.
 
-**An answer without text:** the thinking counts as answer tokens. If `max_tokens` ends the thinking, `finish_reason` is `length`, only `reasoning_content` has text, and `content` is empty or missing. Show this case to the user.
+**An answer without text:** the thinking counts as answer tokens. If `max_tokens` ends the thinking, `finish_reason` is `length`, only `reasoning` has text, and `content` is empty or missing. Show this case to the user.
 Without `max_tokens`, a chat can use the rest of the context, so send the field only if the user sets it.
 
 **While the request waits** for longer than about one second, the stream starts with SSE comments, one each second and each time that something changes. OpenAI's clients ignore them.
@@ -247,6 +247,32 @@ The queue is fair between sessions: a session with many requests cannot hold bac
   - Other programs use slots 2 and 3 too (`shared_slots` in `models.json`). There, 64 MiB of another program is enough to close the slot, and an automatic load takes slots 0 and 1 first.
 - `POST /manager/reserve {"slots": [2, 3], "note": "training"}` keeps slots free of models. `POST /manager/release {"slots": [2, 3]}` ends that.
 - `GET /manager/status` is the same as `/manager/state`.
+
+## Logs
+
+The manager writes one line for each event to the journal of its service: `journalctl -u asrock-llm`. No line has the text of a chat, the API key or the name of a session.
+
+- **Loads and unloads:** `loading <model> on slots ...`, `ready <model> ... after N s`, `stopping`, `stopped`, `load of <model> waits for cards`, `load of <model>: <why it failed>`.
+- **Power limit:** `card N: the power limit was 175 W, set to 150 W`.
+- **Requests:** `request` and then `key=value` fields. A field without a value is not in the line.
+
+| field | meaning |
+|---|---|
+| `id` | the `X-Request-Id` of the client, else a new one |
+| `model` | the variant. In a refused request, the name that the client sent, with only the characters `A-Z a-z 0-9 . _ : @ / -` and at most 80 of them |
+| `session` | the first 12 hex characters of the SHA-256 of `session_id` |
+| `slot`, `streams` | the slot, and the requests that run on this copy at the start, with this one |
+| `status` | the HTTP status. A stream that failed after its start has the status of the error, or 200 if the engine stopped it |
+| `wait_ms` | from the arrival to the slot: the queue, the load and the wait for cards together |
+| `prompt`, `cached`, `cache_source`, `answer` | tokens of the prompt, those from the cache and from where, and tokens of the answer |
+| `store_miss=1` | the session had 2,048 tokens or more in the store, and nothing came from the cache |
+| `ttft_ms`, `prompt_tok_s`, `answer_tok_s` | the engine's own times. The first does not include `wait_ms` |
+| `end` | `ok`, `client_left`, `cut` (the engine ended without a last chunk), `engine_error` (the engine stopped the stream), or the `type` of the manager's error |
+| `err` | the `type` of an error of the engine. Its message can quote the chat, so it is not in the log |
+| `total_ms` | from the arrival to the end |
+
+**Engine logs:** `logs/replica_N.log` in the folder of the service is the log of the present or last copy on slot N. At the next load it gets the name `replica_N.<UTC time of its end>.log`, or `.failed.log` if the load failed.
+The last 10 files of each slot stay. The engine can write the last 600 characters of an answer to its log if it does not understand a tool call (`TOOL_PARSE_MISS`, `TOOL_PARSE_RECOVERED`). The manager removes that part when it renames the file.
 
 ## What the manager asks from the engine
 

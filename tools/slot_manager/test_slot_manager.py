@@ -1,5 +1,7 @@
 """Mock-server tests of the slot manager: python3 -m unittest -v test_slot_manager"""
 import fcntl
+import glob
+import hashlib
 import http.client
 import ipaddress
 import json
@@ -402,9 +404,72 @@ class SlotManagerTest(unittest.TestCase):
         self.chat("a", session_id="chat-1", text="secret words")
         self.until(lambda: any(x.startswith("request ") for x in lines))
         line = next(x for x in lines if x.startswith("request "))
-        for part in ("model=a", "session=chat-1", "slot=0", "ttft_ms=", "cached=0", "answer_tok_s=", "end=ok"):
+        for part in ("model=a", "session=" + hashlib.sha256(b"chat-1").hexdigest()[:12], "slot=0", "streams=1", "ttft_ms=", "cached=0", "answer_tok_s=", "end=ok"):
             self.assertIn(part, line)
         self.assertNotIn("secret", "".join(lines))
+        self.assertNotIn("chat-1", "".join(lines))
+
+    def last_request(self, lines, n):
+        self.until(lambda: len([x for x in lines if x.startswith("request ")]) >= n)
+        return [x for x in lines if x.startswith("request ")][n - 1]
+
+    def test_log_line_for_each_refusal_and_engine_error(self):
+        lines = []
+        self.m.log = lines.append
+        text = "secret words"
+        chat = lambda body, key=KEY, path="/v1/chat/completions": self.call("POST", path, body, key)[0]
+        ask = lambda **more: {"model": "a", "messages": [{"role": "user", "content": text}], **more}
+        for i, (status, end, got) in enumerate((
+                (400, "unknown_model", lambda: chat(ask(model="no such\nmodel " + KEY + "z" * 99))),
+                (400, "invalid_request_error", lambda: chat([text])),
+                (400, "invalid_request_error", lambda: chat(ask(session_id="secret words"))),
+                (401, "authentication_error", lambda: chat(ask(), key="wrong")),
+                (404, "not_found", lambda: chat(ask(), path="/v1/nothing")),
+                (409, "model_not_loaded", lambda: chat(ask(model="big"))),
+                (503, "model_not_available", lambda: chat(ask(model="soon"))))):
+            self.assertEqual(got(), status)
+            line = self.last_request(lines, i + 1)
+            for part in (f"status={status}", f"end={end}", "total_ms=", "id="):
+                self.assertIn(part, line)
+        self.assertIn(" model=nosuchmodel" + "z" * 69 + " ", self.last_request(lines, 1))
+        # An error of the engine: only its type.
+        self.assertEqual(chat(ask(mock_error="refuse")), 400)
+        self.assertIn("err=BadRequestError", self.last_request(lines, 8))
+        conn = http.client.HTTPConnection(*self.server.server_address, timeout=40)
+        conn.request("POST", "/v1/chat/completions", json.dumps(ask(mock_error="stop", stream=True, stream_options={"include_usage": True})), {"Authorization": f"Bearer {KEY}"})
+        self.assertIn(b'"InternalServerError"', conn.getresponse().read())
+        conn.close()
+        line = self.last_request(lines, 9)
+        self.assertIn("err=InternalServerError", line)
+        self.assertIn("end=engine_error", line)
+        self.assertEqual(len([x for x in lines if x.startswith("request ")]), 9)
+        for secret in ("secret", "words", KEY):
+            self.assertNotIn(secret, "".join(lines))
+
+    def test_log_shows_a_stored_chat_that_is_not_found(self):
+        lines = []
+        self.m.log = lines.append
+        text = "x" * 12_000
+        for _ in range(2):
+            self.assertEqual(self.chat("two", session_id="chat-1", text=text)[0], 200)
+        self.assertNotIn("store_miss", self.last_request(lines, 1) + self.last_request(lines, 2))
+        stored = glob.glob(os.path.join(self.tmp, "store", "**", "chat-1.json"), recursive=True)
+        os.remove(stored[0])
+        self.chat("two", session_id="chat-1", text=text)
+        self.assertIn("store_miss=1", self.last_request(lines, 3))
+
+    def test_keeps_the_last_engine_logs_without_the_quoted_answers(self):
+        logs = pathlib.Path(self.m.logs)
+        for i in range(12):
+            (logs / "replica_0.log").write_text(f"server: load {i}\nTOOL_PARSE_MISS id=1 raw_bytes=9 tail=\"secret words\"\nserver: end\n")
+            os.utime(logs / "replica_0.log", (1_800_000_000 + i, 1_800_000_000 + i))
+            self.assertTrue(self.m.keep_engine_log(0))
+        self.chat("a")
+        kept = sorted(logs.glob("replica_0*.log"))
+        self.assertEqual(len(kept), 10)
+        self.assertIn("load 11", kept[-2].read_text() + kept[-1].read_text())
+        self.assertNotIn("secret", "".join(p.read_text() for p in kept))
+        self.assertIn("server: end", kept[0].read_text())
 
     def test_real_models_file(self):
         """Each option has what the site needs, and each variant starts with its own flags."""

@@ -1,7 +1,9 @@
 """The HTTP side of the slot manager. API.md is its contract. Standard library only."""
+import hashlib
 import hmac
 import http.client
 import json
+import re
 import select
 import socket
 import time
@@ -16,6 +18,7 @@ ANSWER_TOKENS = 8192  # KV tokens to plan for an answer whose request sets no lo
 BYTES_PER_TOKEN = 4
 HEADERS_AFTER_S = 1.0  # A streamed request that waits longer gets its headers, and then the status comments.
 CHATS = ("/v1/chat/completions", "/v1/completions")
+STORED_TOKENS = 2048  # The engine stores blocks of 1,024 tokens, so a shorter chat can have nothing in the store.
 
 
 class ClientLeft(Exception):
@@ -31,6 +34,7 @@ def managed_handler(manager, api_key):
 class ManagedHandler(Handler):
     manager = None
     api_key = None
+    note = None  # The numbers of a chat request, for its log line.
 
     def authorized(self):
         scheme, _, token = self.headers.get("Authorization", "").partition(" ")
@@ -45,6 +49,20 @@ class ManagedHandler(Handler):
 
     def refuse(self, e):
         self.reply(e.status, {"error": {"message": str(e), "type": e.kind}, **e.extra})
+
+    def reply(self, status, obj):
+        if self.command == "POST" and status >= 400 and self.note is None and not self.path.startswith("/manager/"):
+            self.note = {"id": self.request_id, "model": self.word(self.sent_model), "status": status, "end": obj["error"]["type"]}
+            self.write_line()
+        super().reply(status, obj)
+
+    def word(self, text):
+        """A name from outside, for the log: no spaces, no other text and not the API key."""
+        return re.sub(r"[^A-Za-z0-9._:@/-]", "", text.replace(self.api_key, ""))[:80] or None if isinstance(text, str) else None
+
+    def write_line(self):
+        self.note["total_ms"] = self.ms()
+        self.manager.log("request " + " ".join(f"{k}={v}" for k, v in self.note.items() if v is not None).replace(self.api_key, "KEY"))
 
     def do_GET(self):
         url = urlsplit(self.path)
@@ -82,7 +100,10 @@ class ManagedHandler(Handler):
             self.refuse(e)
 
     def do_POST(self):
-        self.arrived = time.monotonic()
+        self.arrived, self.note, self.sent_model = time.monotonic(), None, None
+        self.request_id = self.headers.get("X-Request-Id") or ""
+        if not VALID.fullmatch(self.request_id):
+            self.request_id = uuid.uuid4().hex
         if not self.authorized():
             return
         path = urlsplit(self.path).path
@@ -100,6 +121,7 @@ class ManagedHandler(Handler):
             if not isinstance(req, dict):
                 raise Refused(400, "invalid_request_error", "body is not a JSON object")
             if path in CHATS:
+                self.sent_model = req.get("model")
                 self.generate(req, body)
             else:
                 getattr(self, action)(req)
@@ -171,10 +193,8 @@ class ManagedHandler(Handler):
         tokens = len(body) // BYTES_PER_TOKEN + min([ANSWER_TOKENS, *limits])
         user = session or session_key(self.headers, body)
         self.stream, self.streaming = req.get("stream") is True, False
-        self.request_id = self.headers.get("X-Request-Id") or ""
-        if not VALID.fullmatch(self.request_id):
-            self.request_id = uuid.uuid4().hex
-        self.note = {"id": self.request_id, "model": model, "session": session, "slot": None, "status": None, "wait_ms": None}
+        self.note = {"id": self.request_id, "model": model, "session": hashlib.sha256(session.encode()).hexdigest()[:12] if session else None,
+                     "slot": None, "streams": None, "status": None, "wait_ms": None}
         t = None
         try:
             t = m.join(model, session, user, tokens)
@@ -190,8 +210,7 @@ class ManagedHandler(Handler):
         finally:
             if t:
                 m.leave(t)
-            self.note["total_ms"] = self.ms()
-            m.log("request " + " ".join(f"{k}={v}" for k, v in self.note.items() if v is not None))
+            self.write_line()
 
     @staticmethod
     def set_thinking(req, spec):
@@ -215,7 +234,7 @@ class ManagedHandler(Handler):
         while True:
             self.wait_for_slot(t)
             r = t.replica
-            self.note.update(slot=r.key, wait_ms=self.ms())
+            self.note.update(slot=r.key, streams=r.inflight, wait_ms=self.ms())
             conn = http.client.HTTPConnection("127.0.0.1", r.port, timeout=CONNECT_TIMEOUT)
             try:
                 try:
@@ -296,12 +315,25 @@ class ManagedHandler(Handler):
             tail = (tail + data)[-65536:]
             self.send_part(data)
         self.end_stream()
-        for line in reversed(tail.split(b"\n")):
+        lines = tail.split(b"\n")
+        for line in reversed(lines):
             if line.startswith(b"data: {") and (b'"timings"' in line or b'"usage"' in line):
                 try:
-                    return self.count(t, json.loads(line[6:]))
+                    self.count(t, json.loads(line[6:]))
+                    break
                 except ValueError:
                     continue
+        for line in lines:
+            if line.startswith(b'data: {"error"'):  # The engine stopped the answer. The usage can still follow.
+                self.engine_error(line[6:])
+                self.note["end"] = "engine_error"
+
+    def engine_error(self, data):
+        """Only the type goes to the log. The message can quote the chat."""
+        try:
+            self.note["err"] = self.word(json.loads(data)["error"]["type"])
+        except (ValueError, KeyError, TypeError):
+            self.note["err"] = "unknown"
 
     def relay_whole(self, t, resp, kind):
         try:
@@ -309,6 +341,8 @@ class ManagedHandler(Handler):
         except (OSError, http.client.HTTPException):
             raise Refused(502, "no_answer", "the model server ended the answer too early")
         self.note["status"] = resp.status
+        if resp.status >= 400:
+            self.engine_error(data)
         try:
             answer = json.loads(data)
         except ValueError:
@@ -336,4 +370,7 @@ class ManagedHandler(Handler):
                          prompt_tok_s=round(times.get("prompt_per_second", 0)), answer_tok_s=round(times.get("predicted_per_second", 0), 1), end="ok")
         if t.session:
             with self.manager.lock:
+                row = self.manager.sessions.rows.get(t.session) or {}
+                if not cached and row.get("stored") and min(row["tokens"] or 0, prompt) >= STORED_TOKENS:
+                    self.note["store_miss"] = 1
                 self.manager.sessions.answered(t.session, prompt + said, cached, t.replica.keeps_sessions)

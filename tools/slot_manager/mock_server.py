@@ -101,6 +101,8 @@ class H(BaseHTTPRequestHandler):
         prompt, limit = max(1, len(text) // 4), req.get("max_tokens") or 100_000
         if prompt + (req.get("max_tokens") or 1) > CONTEXT:
             raise Refused(f"This model's maximum context length is {CONTEXT} tokens, and the request has {prompt} and {limit} more.")
+        if req.get("mock_error") == "refuse":  # The message quotes the chat, as an error of the engine can.
+            raise Refused(f"cannot read {text}")
         words = " ".join(random.Random(req.get("seed")).sample(SENTENCES, 5)).split(" ")
         thinks = (req.get("chat_template_kwargs") or {}).get("enable_thinking", True) and SPEED
         plan = [("reasoning", w) for w in "First I read the question, and then I write the text of the mock.".split() if thinks]
@@ -149,7 +151,10 @@ class H(BaseHTTPRequestHandler):
                             "predicted_n": len(plan), "predicted_ms": 1000 * spent, "predicted_per_second": len(plan) / max(spent, 1e-3), "ttft_ms": 1000 * ttft}}
         if req.get("stream"):
             usage = (req.get("stream_options") or {}).get("include_usage")
-            self.event([{"index": 0, "delta": {}, "finish_reason": end}], {} if usage else {"timings": last["timings"]})
+            if req.get("mock_error") == "stop":
+                self.part(b"data: " + json.dumps({"error": {"message": f"model error at {text}", "type": "InternalServerError", "param": None, "code": 500}}).encode() + b"\n\n")
+            else:
+                self.event([{"index": 0, "delta": {}, "finish_reason": end}], {} if usage else {"timings": last["timings"]})
             if usage:
                 self.event([], last)
             self.part(b"data: [DONE]\n\n")

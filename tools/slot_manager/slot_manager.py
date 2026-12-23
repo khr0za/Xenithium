@@ -13,6 +13,7 @@ import json
 import os
 import pathlib
 import queue
+import re
 import signal
 import socket
 import subprocess
@@ -34,6 +35,7 @@ SHARED_VRAM_KIB = 64 << 10  # A shared slot must be empty. This much is only an 
 DRAIN_TIMEOUT = 3600
 ENGINE_SLOTS = 16  # Requests that one engine runs at the same time, if it does not say another number.
 LOAD_GUESS_S = 40
+ENGINE_LOGS = 10  # The log files of an engine that stay for each slot, with the present one.
 TOGETHER = (1.0, 1.0, 1.7, 1.85, 2.0)  # How much longer a load takes when 1, 2, 3 or 4 servers load. Measured on Dec 23, 2026 (3 is a guess).
 
 
@@ -833,6 +835,7 @@ class Manager:
             cmd, env = self.command(r)
             r.locks = self.take_slot_locks(slots)
             self.check_power_limit(slots)
+            self.keep_engine_log(r.key)
             with open(f"{self.logs}/replica_{r.key}.log", "w") as log:
                 try:
                     r.proc = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=log,
@@ -853,6 +856,23 @@ class Manager:
                 o.together = max(o.together, len(loading))
             self.log(f"loading {model} on slots {list(slots)} (PID {r.proc.pid}, port {r.port})")
             threading.Thread(target=self.await_ready, args=(r,), daemon=True).start()
+
+    def keep_engine_log(self, key, mark=""):
+        """Give the last log of this slot a name with its time, so that the next load does not overwrite it. The old ones go. Return the new path.
+        The engine quotes the end of an answer in its TOOL_PARSE lines, so that part does not stay."""
+        log, new = pathlib.Path(self.logs, f"replica_{key}.log"), None
+        with contextlib.suppress(OSError):
+            when = time.strftime("%Y%m%dT%H%M%S", time.gmtime(ended := log.stat().st_mtime)) + f".{int(ended * 1000) % 1000:03d}"
+            new = log.with_name(f"replica_{key}.{when}{mark}.log")
+            if " tail=" in (text := log.read_text(errors="replace")):
+                new.write_text(re.sub(r" tail=.*", " tail=(removed)", text))
+                log.unlink()
+            else:
+                log.replace(new)
+        with contextlib.suppress(OSError):
+            for old in sorted(log.parent.glob(f"replica_{key}.2*.log"))[:1 - ENGINE_LOGS]:
+                old.unlink()
+        return new
 
     def await_ready(self, r):
         began = time.monotonic()
@@ -876,7 +896,7 @@ class Manager:
                     why = "exited" if r.proc.poll() is not None else "did not become ready"
                     log = pathlib.Path(self.logs, f"replica_{r.key}.log")
                     said = [line for line in log.read_text(errors="replace").splitlines() if line.strip()][-1:]
-                    log = log.replace(log.with_name(f"replica_{r.key}.failed.log"))  # The next load on this slot writes a new log.
+                    log = self.keep_engine_log(r.key, ".failed") or log
                     self.failed(r.model, f"{r.model} {why} while it loaded. It said: {''.join(said)[:300] or 'nothing'}. Log: {log}")
                     self.stop(r)
                 return
@@ -1119,7 +1139,8 @@ class Manager:
 
     @staticmethod
     def log(message):
-        print(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), message, file=sys.stderr, flush=True)
+        with contextlib.suppress(OSError, ValueError):  # A full disk or a closed journal must not stop a request.
+            print(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), message, file=sys.stderr, flush=True)
 
     # ---- state
 
