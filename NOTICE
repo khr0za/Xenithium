@@ -31,6 +31,13 @@ Blueshift is a changed version of Xenithium by Niluthon. Changes by khr0za.
 Each changed file says so in a comment. Two changed files cannot hold a comment: dashboard/console/src/design/tokens.json
 and tests/data/settings_catalog.json.
 
+B-Line — the NemoChonk-Nano support (arch nemochonk).
+The model code (src/arch/nemochonk/, include/xenithium/arch/nemochonk/), its kernels (nemo_dsa_*, nemo_gdp_*), the chat
+format (src/text/chat/template_nemochonk.cpp) and the Tekken tokenizer rules come from B-Line v1.4.4
+(https://github.com/nxtlvlyt/b-line, commit ad40c36c), a modified fork of Niluthon's Xenithium, Apache License 2.0,
+modifications Copyright 2026 nxtlvltech, with work by TanWeiXuan, Derik Nel and gregnetau. Changed by khr0za. The
+modifications are not endorsed by nxtlvltech.
+
 ggml / llama.cpp — the GGUF quantisation formats that the GGUF expert paths read.
 Parts of Xenithium are copied or derived from ggml and llama.cpp (https://github.com/ggml-org/llama.cpp), MIT License,
 Copyright (c) 2023-2024 The ggml authors: the IQ grid, sign and value tables (iq2xxs_grid, iq2xs_grid, iq2s_grid,
