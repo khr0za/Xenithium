@@ -2,12 +2,13 @@
 
 **Platform:** `8x Intel Arc Pro B70` (`BMG-G31`) + Dual `AMD EPYC 7R13` + `ASRock Rack ROME2D32GM-2T` + `1.0 TiB` DDR4-2933
 **Repository:** `khr0za/Xenithium` (`origin/v6-pass1` through `origin/v6-pass28-*`). The newest tested build is `6500f3eb` (Wave 8). Sections that name `529753fe` or `e459a226` describe the state before Wave 2c
-**Snapshot date:** Dec 22, 2026, 3:45 PM EST (`2026-12-22T20:45:00Z`). `asrock-gpu` (`core5`) is offline since 2:23:50 PM EST, so the Q4 part of Wave 8 is pending
+**Snapshot date:** Dec 23, 2026, 12:35 AM EST (`2026-12-23T05:35:00Z`). Section 5.7 has the Qwen4, Muse-Glimmer, idle-power and training results of Dec 22. `core5` ran again for those tests, after it stopped at 2:23:50 PM EST. The Wave 8 items in 7.1 stay open
 **Audience:** Any human or agent building or optimizing an LLM inference engine on this hardware stack, including `Qwen4-35B-A3B` and `Ember 1.1` / `Muse-Glimmer-1.5`
 
 **Measurement tags used across this document:**
 - `seen`: measured on real hardware, logged in a real server or test run, or observed in an actual crash or hardware dump.
 - `modeled`: computed from formulas, byte counts, hardware specs, host simulations, or uncompiled code.
+- Section 5.7 uses the words `measured` (the same as `seen`) and `calculated` (the same as `modeled`).
 - `dead end`: tested and reverted, permanently retired, rejected on hardware, or proven impossible by physics or hardware limits.
 
 ---
@@ -505,6 +506,59 @@ Comparing `jesdga95/basalt` against Xenithium (session `d60fa227`, `ideas.json` 
 
 Rejected Basalt items (`dead end`): running `basalt` directly (CUDA-only), `FP8`/`FP4` KV during prefill (halved `16K` prefill throughput `seen`), and `MARKOV_TOPK=16/32` (dropped `tau` `3.10 -> 1.69–2.02` `seen`, floored to `64` tiles in `979adef0`).
 
+### 5.7 Qwen4-35B-A3B, Muse-Glimmer-1.5, Idle Power and Training (Dec 22, 2026)
+
+All numbers in this section are at `150 W` for each card.
+
+**Qwen4-35B-A3B, `FP8` weights, `BF16` KV, DFlash2, `2` cards, build `596b2bf3`:**
+
+| Test | Result | Label |
+|---|---|---|
+| Decode, `1` / `4` / `8` / `16` streams | `260.7` / `528.5` / `607.5` / `689.5 tok/s` | measured |
+| `8` cards, `16` streams (`FP8` weights, `BF16` KV, older build `64565346`) | `2,031` to `2,033 tok/s` | measured |
+| `8` cards `DP4 x TP2` (`FP8` weights, `BF16` KV), `4` streams, `32` streams, `4 x 16K` prefill (public scoreboard, Dec 22, 8:53 PM EST) | `1,042`, `2,515`, `26,474 tok/s` | measured |
+| `16K` prefill with owner rows | `7,628` to `8,859 tok/s` (`+16.1%`), KLD `0.000000` against the same `FP8` build | measured |
+| API test, `479,359`-token prompt | Both test facts found. First token after `89.3 s` (`5,366 tok/s`). A `59,945`-token prompt took `8.8 s` | measured |
+
+KLD of `FP8` weights against `BF16` weights is not measured.
+
+**Muse-Glimmer-1.5-30B, `W8` (int8 group `32`) weights, `BF16` KV, DFlash2, `2` cards:**
+
+| Item | Result | Label |
+|---|---|---|
+| `16K` prefill time shares | Weight matrix math `60%`, card sums `28%`, attention `7%` | measured |
+| Fix: split card sums, each card norms its own rows (`ecbb5909`, branch `co/faster-prefill-muse-30b-and-qw-b41a167f`) | `1,368` to `1,616 tok/s` (`+18.1%`), `1,659 tok/s` with `1,024`-row steps (`+21.3%`). **Open:** KLD against `BF16` is not measured | measured |
+| Matrix bench, `1` card | Production body `53 TFLOPS`, best `BF16` body with equal bits `65`, `INT8` body `81` without the activation quantize time. **Open:** not in the engine | measured |
+| `W8` KLD against engine `BF16`, before the prefill split (public scoreboard) | `0.0008` (`BF16` KV), `0.0011` (`INT8` KV) | measured |
+| `W8A8` activation scale | `group` passes (KLD `0.0024` or less). `row` fails (see 6.1) | measured |
+| Build `596b2bf3` against `64565346` | `7` to `8%` slower at `8` and `16` streams. Suspect: `b6cf5410` reads the MLP weights two times above `16` rows. **Open:** fix `d57cc713` is built, not measured | measured |
+| API test, `474,003`-token prompt | Both test facts found. First token after `645 s`. A `59,396`-token prompt took `47.8 s` | measured |
+
+**Idle power, one card (card `2`):** `41.6 W` to `5.8 W` (measured by the card's own counter, one run). Do the steps in this order:
+
+1. Set `power/control=on`, so that the card is awake.
+2. Set ASPM L1 on at both ends of the card's three links, upstream port first (`setpci ... CAP_EXP+10.w=0002:0003`). Keep L1.1 and L1.2 off.
+3. Open and close debugfs `forcewake_all` one time.
+
+A sleeping port loses the L1 write when it wakes, so wake the card first. An unload of a model alone saves only `1` to `3 W` for each card (measured). **Open:** the setting is not permanent, and the model speed with L1 on is not measured.
+
+**Training, all weights in `BF16`, no KV cache, one card's share, sequence `4,096`:**
+
+| Item | Result | Label |
+|---|---|---|
+| Qwen3.8-27B, `8` of `64` layers, `1` card | `1,561` to `1,936 tok/s` | measured |
+| Qwen3.8-27B, `8` cards | `1,430` to `1,520 tok/s` | calculated |
+| Qwen4-35B-A3B, `5` of `40` layers, `1` card, experts in groups | `2,414 tok/s` (the standard expert loop gave `323 tok/s` on a `6`-layer sample) | measured |
+| Qwen4-35B-A3B, `8` cards | `1,680` to `1,750 tok/s` | calculated |
+| `BF16` matmul at `150 W` | `80` to `83 TFLOPS` at about `1,250 MHz`, against `183.5` on the data sheet | measured |
+| CPU AdamW, two sockets | `2.42` and `1.55` billion parameters per second | measured |
+| Transfers | Card to RAM `8.2 GB/s`, RAM to card `14.4 GB/s` | measured |
+| Largest model with full `FP32` AdamW in RAM | About `38B` parameters | calculated |
+
+The real Qwen4-35B-A3B has `56.83B` parameters: `36.35B` plus an n-gram table of `20.48B` (read from its files).
+
+PyTorch SYCL extension recipe (`icpx 2026.2`, `torch 2.15+xpu`): use `C++20`, give each kernel a name, and set `-fsycl-range-rounding=disable`.
+
 ---
 
 ## 6. Proven Dead Ends, Quality Gates, and Measurement Traps
@@ -530,6 +584,10 @@ Read this section before starting any new model or engine port. Every item below
 | **`55b2852c` prefill change** | Wave 5 | No gain (`4,620` against `4,611 tok/s`). | `dead end` (`seen`) |
 | **Hop 1 partials of the next slice in this slice's take** | `39ba18fb` (reverted `99dc7672`) | Slower in all `3` pairs of runs: `3.78` against `3.59 us/tok`. | `dead end` (`seen`) |
 | **L1 streaming stores in the `4`-card ring** | `0644bb6a` probe | Two of four cards starve: `83 ms` against `56 ms` for packed `512 B` messages. See 4.3. | `dead end` (`seen`) |
+| **`--qsa-prefill-rows 256` (Qwen4, `FP8` weights, `BF16` KV, `2` cards)** | Dec 22 | Adds only `0.9%` to prefill. Not used. | `dead end` (`seen`) |
+| **`W8A8` `row` activation scale (Muse-Glimmer)** | Dec 22 | KLD `0.021` to `0.026`, above the `0.02` gate. `group` passes (`0.0024` or less). | `dead end` (`seen`) |
+| **Runtime suspend to save idle power** | Dec 22 | A suspended card draws `41 W`. Use ASPM L1 (5.7). | `dead end` (`seen`) |
+| **`--prefill-wire fp32` as a test of the card-sum cost** | Dec 22 | It changes only the attention sums, not the MLP sums. The test showed `6%` and hid the real `28%`. | `dead end` (`seen`) |
 | **Stage 0 and 1 differ in `moe_and_sum`** | `XEN_PROFILE_STEP=64` | Not a defect: `4.19 ms` for `3` layers on stage 0, `1.33 ms` for `1` layer on stage 1. The time per layer is equal. | `dead end` (`seen`) |
 
 ### 6.2 Quality Gates and Quantization Reference Table (`seen`)
@@ -583,6 +641,10 @@ Published `1017` evaluations (`unsloth/DeepSeek-V4.1-Flash-1214-GGUF`, `wiki1100
    - **Q4 hit rate:** Read the "all requests" value, not the "in this window" value.
    - **`prefill_tok_s` counts cached tokens.** A warm run printed `9,051`. Use the TTFT for warm prompts.
    - **Fault filters gave false stops.** Old devcoredump lines, OOM kills and crashes of other sessions matched the filter. Match the test's own PID and start time.
+8. **Operation traps (Dec 22, `seen`):**
+   - A Level Zero process opens all `8` cards without `ZE_AFFINITY_MASK`. Headless Chrome also does this.
+   - A GPU server that you start inside a session turn stops when the turn ends. Then the card reports memory faults. Start it as a detached job.
+   - Count faults with `journalctl -k`, not `dmesg`. Old lines fall out of `dmesg`.
 
 ---
 
@@ -607,6 +669,12 @@ Published `1017` evaluations (`unsloth/DeepSeek-V4.1-Flash-1214-GGUF`, `wiki1100
 | Hang with two queues and the gather off (`fec594ec`) | `2` of `2`, cause not known | Keep one queue |
 | VRAM bandwidth share of decode MoE | Two estimates, `43%` and `90%` (`modeled`) | Log the unique experts of full steps |
 | `kIq3Layers` in the MoE bench | Wrong layer types | Use the table in 5.2 |
+| Muse split card sums (`ecbb5909`) | Speed measured, KLD not measured | Measure KLD against `BF16` |
+| Muse MLP double read fix (`d57cc713`) | Built, not measured | Measure `8` and `16` streams |
+| Faster `BF16` / `INT8` matmul body | Bench only | Put it in the engine, then check KLD |
+| Qwen4 `FP8` against `BF16` weights | KLD not measured | Measure it |
+| Idle power with ASPM L1 | One run on one card, not permanent | Make it permanent, then measure model speed |
+| Training | Part of the layers on one card | The `8`-card numbers are calculated only |
 
 ### 7.2 Handoff Notes for Upcoming `Qwen4-35B-A3B` and `Ember 1.1` Sessions
 
@@ -614,6 +682,7 @@ Published `1017` evaluations (`unsloth/DeepSeek-V4.1-Flash-1214-GGUF`, `wiki1100
   - `Qwen4-35B-A3B`: `INT4` (`Qwen4-35B-A3B-model-rtn-INT4`, `42–44 GB`, not `NVFP4`), `FP8` (`57 GB`), `DFlash2` (`0.8 GB`). Desktop baselines: `140.2 tok/s` int4 bare / `201.1 tok/s` with `DFlash2` (`seen`).
   - `Qwen3.8-27B`: `NVFP4` (`21 GB`), `FP8` (`29 GB`), `dspine` (`3.8 GB`).
   - `Muse-Glimmer-1.5-30B`: `NVFP4` (`17 GB`), `FP8` (`33 GB`). Note: literal `Ember 1.1` weights were not present on `desktop` (`seen`).
+- **Later on Dec 22:** both models ran on `core5`. See 5.7 for speed and KLD. The table below shows the state before that.
 - **Readiness after DeepSeek:** Both branches contain `6500f3eb`. No compile of either branch is on record, and both wait for `core5`.
 
   | Task | Branch / SHA | Static review | KLD check (limit `0.02`) |
