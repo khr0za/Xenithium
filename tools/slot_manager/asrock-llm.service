@@ -1,0 +1,26 @@
+# PREPARED, NOT INSTALLED. Needs the owner's approval. One command installs and starts it:
+#   sudo install -m 644 /home/agents/asrock-llm/serve/asrock-llm.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now asrock-llm
+# It runs in its own slice, inference.slice. It changes no existing slice.
+[Unit]
+Description=Local LLM slot manager (OpenAI API on port 8000)
+Wants=network-online.target
+After=network-online.target tailscaled.service asrock-gpu-power-limit.service
+
+[Service]
+User=agents
+Slice=inference.slice
+AllowedCPUs=0-23 48-71 96-119 144-167
+DevicePolicy=closed
+DeviceAllow=char-drm rw
+# The first release has no DeepSeek. DeepSeek needs more: 189 GiB of engram tables, perhaps one copy for each socket.
+MemoryMax=256G
+OOMScoreAdjust=500
+ExecStartPre=/home/agents/asrock-llm/serve/stop_dp4.sh /home/agents/asrock-llm/serve/run-manager
+ExecStart=/home/agents/asrock-llm/serve/start_manager.sh
+KillMode=mixed
+TimeoutStopSec=120
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

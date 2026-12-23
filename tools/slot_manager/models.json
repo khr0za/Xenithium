@@ -1,0 +1,153 @@
+{
+  "server": "/home/agents/asrock-llm/build/xenithium-prod/xenithium-server",
+  "idle_minutes": 15,
+  "load_timeout_s": 1200,
+  "base_port": 8011,
+  "gpu_lock": "/home/agents/asrock-llm/gpu.lock",
+  "models": {
+    "qwen4-35b": {
+      "slots": 1,
+      "streams": 4,
+      "context": 262144,
+      "aliases": [
+        "qwen4",
+        "qwen4-35b-a3b",
+        "qwen4-35b-a3b-fp8"
+      ],
+      "path": "/home/agents/asrock-llm/models/Qwen4-35B-A3B-FP8",
+      "env": {
+        "XEN_MODEL_ENV": "",
+        "XEN_DRAFTER_MODEL": "/home/agents/asrock-llm/models/Qwen4-35B-A3B-DFlash2",
+        "XEN_PREFILL_MERGE": "16",
+        "XEN_PLE_RAM": "1",
+        "XEN_DRAFTER_FEATURE": "attention-input",
+        "XEN_DRAFT_GRAPHS": "160"
+      },
+      "args": [
+        "--tp",
+        "2",
+        "--slots",
+        "16",
+        "--kv",
+        "bf16",
+        "--wire",
+        "fp32",
+        "--reserve",
+        "3.0"
+      ]
+    },
+    "muse-1.5": {
+      "slots": 1,
+      "streams": 4,
+      "context": 262144,
+      "aliases": [
+        "muse",
+        "muse-glimmer-1.5",
+        "muse-glimmer-1.5-30b",
+        "muse-glimmer-1.5-30b-uncensored"
+      ],
+      "path": "/home/agents/asrock-llm/models/Muse-Glimmer-1.5-30B-Uncensored",
+      "env": {
+        "XEN_MODEL_ENV": "",
+        "XEN_DRAFTER_MODEL": "/home/agents/asrock-llm/models/Muse-Glimmer-1.5-30B-NVFP4-assistant"
+      },
+      "args": [
+        "--tp",
+        "2",
+        "--slots",
+        "16",
+        "--kv",
+        "bf16",
+        "--dense-bytes",
+        "1",
+        "--reserve",
+        "3.0"
+      ]
+    },
+    "qwen38-27b": {
+      "slots": 1,
+      "streams": 4,
+      "context": 262144,
+      "aliases": [
+        "qwen38",
+        "qwen3.8-27b"
+      ],
+      "path": "/home/agents/asrock-llm/models/Qwen3.8-27B-BF16-verified",
+      "env": {
+        "XEN_MODEL_ENV": "",
+        "XEN_DRAFTER_MODEL": "/home/agents/asrock-llm/models/qwen3.8-27b-dspine-b16"
+      },
+      "args": [
+        "--tp",
+        "2",
+        "--slots",
+        "16",
+        "--kv",
+        "int8",
+        "--dense-bytes",
+        "1",
+        "--drafter-int4",
+        "1",
+        "--draft-vocab",
+        "98304",
+        "--drafter-mtp-from",
+        "0"
+      ]
+    },
+    "deepseek-v4.1-flash": {
+      "unavailable": "its model pack is not made",
+      "server": "/home/agents/asrock-llm/build/xenithium-unified/xenithium-server.w8-6500f3eb",
+      "slots": 4,
+      "context": 8192,
+      "aliases": [
+        "deepseek",
+        "deepseek-v4.1"
+      ],
+      "path": "/home/agents/asrock-llm/packs/deepseek-v4.1-flash",
+      "env": {
+        "XEN_MODEL_ENV": "",
+        "XEN_STEP_WAIT_MS": "5000",
+        "XEN_STEP_GRAPHS": "1",
+        "XEN_WIRE_HOP1_BF16": "0",
+        "XEN_WIRE_RS_HOP3_AG": "1",
+        "XEN_WIRE_HOP3_INT8": "0",
+        "XEN_ENGRAM_NUMA_DUP": "auto",
+        "XEN_CSA_KV_FMT": "bf16",
+        "XEN_MOE_SPEC_BUDGET": "0",
+        "XEN_MOE_ASET_TOPP": "0.0",
+        "XEN_MOE_HOBBIT": "0",
+        "XEN_MOE_HOBBIT_THRESH": "0.0",
+        "XEN_REQ_LOG": "1",
+        "XEN_WIRE_XGMI_KEEPALIVE": "0",
+        "XEN_DS41_PP2_TP4": "1",
+        "XEN_DS41_PP2_CONTINUOUS": "1",
+        "XEN_DSPARK_VARLEN": "1",
+        "XEN_LOOKUP": "4",
+        "XEN_LOOKUP_DEEP": "0",
+        "XEN_STEP_ROWS": "64",
+        "XEN_DEPTH_TRACE": "1",
+        "XEN_ADAPTIVE_DEPTH": "1",
+        "XEN_DRAFT_DEPTHS": "3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3",
+        "XEN_DS_PROMPT_GROUP_FLOOR_GIB": "0.5",
+        "XEN_PREFIX_CACHE": "1",
+        "XEN_PREFIX_CACHE_GIB": "64"
+      },
+      "args": [
+        "--tp",
+        "8",
+        "--slots",
+        "16",
+        "--reserve",
+        "0.8",
+        "--graphs",
+        "1",
+        "--prefix-cache",
+        "1",
+        "--prefix-cache-gib",
+        "64",
+        "--mtp",
+        "/home/agents/asrock-llm/packs/deepseek-v4.1-flash/dspark_pinned"
+      ]
+    }
+  }
+}
