@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
-"""Check core_fn against the transformers scan with autograd (output, five gradients), and time it.
+"""Check core_fn: output and five gradients. Also time it.
 
---device cpu: FP64 for both sides, so the check is of the logic. --device xpu: BF16 inputs as in
-training, against the transformers code in FP32; needs card 4 below gpu4.lock.
+--device cpu: FP64 against autograd of gdn._preprocess + _scan, so the check is of the logic (the
+transformers code forces FP32). --device xpu: FP32 and BF16 inputs against the transformers code.
+Run it with card4.sh.
 """
 import argparse
 import sys
 
 import torch
-from transformers.models.qwen3_5.modeling_qwen3_5 import torch_chunk_gated_delta_rule as reference
+from transformers.models.qwen3_5.modeling_qwen3_5 import torch_chunk_gated_delta_rule
 
 import gdn
 import scan_fn
 from core_fn import gated_delta_core
 from test_scan_fn import SHAPES, ms
 
+stack = lambda *x: gdn.gated_delta_net(*x, use_qk_l2norm_in_kernel=True, torch_scan=True)
+hf = lambda *x: torch_chunk_gated_delta_rule(*x, use_qk_l2norm_in_kernel=True)
 NAMES = ("query", "key", "value", "g", "beta")
 
 
@@ -46,7 +49,7 @@ def main():
     cpu = a.device == "cpu"
     ok = True
     if cpu:
-        torch.Tensor.float = torch.Tensor.double  # the reference forces FP32 with .float()
+        torch.Tensor.float = torch.Tensor.double  # gdn._preprocess forces FP32 with .float()
     else:
         assert scan_fn._kernel() is not None, "no kernel: run build_recur.py"
     err = lambda x, y: ((x.double() - y.double()).norm() / y.double().norm()).item()
@@ -56,14 +59,15 @@ def main():
         for dtype, tol in (((torch.float64, 1e-10),) if cpu else ((torch.float32, 1e-4), (torch.bfloat16, 1e-2))):
             ins = inputs(shape, a.B, a.T, a.device, dtype)
             do = torch.randn_like(ins[2])
-            ref = grads(reference, ins, do)
+            ref = grads(stack if cpu else hf, ins, do)
             e = [err(x, y) for x, y in zip(grads(gated_delta_core, ins, do), ref)]
             show(f"core   {dtype}", e)
-            show(f"stack  {dtype}", [err(x, y) for x, y in zip(grads(gdn.gated_delta_net, ins, do), ref)])
+            if not cpu:
+                show(f"stack  {dtype}", [err(x, y) for x, y in zip(grads(stack, ins, do), ref)])
             ok &= max(e) < tol
         if not cpu:
             sync = torch.xpu.synchronize
-            for name, fn in (("stack", gdn.gated_delta_net), ("core", gated_delta_core)):
+            for name, fn in (("stack", stack), ("core", gated_delta_core)):
                 xs = [x.clone().requires_grad_() for x in ins]
                 with torch.no_grad():
                     f = ms(lambda: fn(*xs), a.iters, sync)

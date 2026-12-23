@@ -39,8 +39,7 @@ def _normalize(x, scale):
 
 
 def _normalize_bwd(y, r, scale, dy):
-    """y = scale * r * x, r = (|x|^2 + eps)^-1/2  ->  dx = scale r dy - r^2 / (scale r) ... in terms of y."""
-    # dx = scale r dy - scale r^3 (x . dy) x, and x = y / (scale r)
+    """y = scale r x, r = (x.x + eps)^-1/2  ->  dx = scale r dy - scale r^3 (x.dy) x, with x = y / (scale r)."""
     dot = (y * dy).sum(-1, keepdim=True)
     return (dy * (r * scale)).sub_(y * (dot * r / scale))
 
