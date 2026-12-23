@@ -47,7 +47,7 @@ class Fabric {
   sycl::queue &compute(size_t r) { return compute_.at(r); }
   l0::Queue &copy(size_t r) { return copy_.at(r); }
 
-  void *alloc(size_t r, size_t bytes) { return ctx_.alloc(bytes, l0::MemKind::Device, devs_.at(r)); }
+  void *alloc(size_t r, size_t bytes);
   // Shared buffers follow the first rank of this TP group.
   void *alloc_host(size_t bytes, l0::MemKind kind = l0::MemKind::Host) { return alloc_host(0, bytes, kind); }
   void *alloc_host(size_t r, size_t bytes, l0::MemKind kind = l0::MemKind::Host);

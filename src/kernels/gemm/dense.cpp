@@ -7,6 +7,13 @@
 
 #include "xenithium/kernels/gemm/w8g32.hpp"
 #include "xenithium/kernels/tile/rot_quant.hpp"
+#include "xenithium/util/dec_ab.hpp"
+
+namespace xenithium::kernels::updense {
+int dense_auto_ksplit(int n, int k);
+sycl::event dense_gemm_m4(sycl::queue &q, const sycl::ext::oneapi::bfloat16 *x, const DenseWeights &w, float *y, int ksplit);
+sycl::event dense_gemm(sycl::queue &q, int rows, const sycl::ext::oneapi::bfloat16 *x, const DenseWeights &w, float *y, int ksplit);
+}  // namespace xenithium::kernels::updense
 
 namespace xenithium::kernels {
 namespace {
@@ -592,6 +599,7 @@ sycl::event dense_gemm_tiles(sycl::queue &q, int rows, const bf16 *x, const Dens
 }
 
 int dense_auto_ksplit(int n, int k) {
+  if (util::dec_ab(1 | 2)) return updense::dense_auto_ksplit(n, k);
   const int tiles = n / kW, groups = std::max(1, k / kGroup);
   if (tiles >= kNoSplitTiles) return 1;
   int ks = 1;
@@ -601,12 +609,14 @@ int dense_auto_ksplit(int n, int k) {
 
 sycl::event dense_gemm_m4(sycl::queue &q, const bf16 *x, const DenseWeights &w, float *y, int ksplit) {
   if (w.kind == DenseKind::i8g32) return w8g32_gemm(q, kDenseRows, x, w, y, ksplit);
+  if (util::dec_ab(1)) return updense::dense_gemm_m4(q, x, w, y, ksplit);
   return run<kDenseRows>(q, x, w, y, ksplit);
 }
 
 sycl::event dense_gemm(sycl::queue &q, int rows, const bf16 *x, const DenseWeights &w, float *y, int ksplit) {
   if (rows < 1 || rows > kMaxShape) throw std::invalid_argument("dense_gemm: rows 1.." + std::to_string(kMaxShape) + ", got " + std::to_string(rows));
   if (w.kind == DenseKind::i8g32) return w8g32_gemm(q, rows, x, w, y, ksplit);
+  if (util::dec_ab(1)) return updense::dense_gemm(q, rows, x, w, y, ksplit);
   // 65-128 rows: rows 0-63, then the rest, each as its own call below (the weights are read twice).
   if (rows > kStepRows64) {
     dense_gemm(q, kStepRows64, x, w, y, ksplit);

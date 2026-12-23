@@ -8,7 +8,7 @@
 # the threads per EU, which slows a kernel that does not spill.
 
 xenithium_kernel_family(gemm
-  SOURCES int8_gemm.cpp w4a16_gemm.cpp dense.cpp pf_dense.cpp w8g32.cpp mlp.cpp w4kn_rows.cpp lora.cpp block_scaled.cpp
+  SOURCES int8_gemm.cpp w4a16_gemm.cpp dense.cpp dense_up.cpp pf_dense.cpp w8g32.cpp mlp.cpp w4kn_rows.cpp lora.cpp block_scaled.cpp
   XL      w4a16_rows.cpp onednn_pf.cpp w8g32_pf_xl.cpp
   REF     lora_ref.cpp)
 xenithium_kernel_family(attention
@@ -20,7 +20,7 @@ xenithium_kernel_family(linear_attention
   XL      gdn_scan.cpp gdn_core16.cpp
   REF     kda_ref.cpp)
 xenithium_kernel_family(moe
-  SOURCES moe.cpp moe_rows.cpp moe_aff.cpp moe_fp8.cpp moe_i8.cpp moe_iq.cpp moe_pairs.cpp inkling2.cpp
+  SOURCES moe.cpp moe_rows.cpp moe_aff.cpp moe_fp8.cpp moe_fp8_up.cpp moe_i8.cpp moe_iq.cpp moe_pairs.cpp inkling2.cpp
   XL      moe_rows_gu.cpp moe_aff_rows.cpp moe_iq_rows.cpp moe_rows_fp8_blk.cpp
   REF     moe_cpu.cpp fp8_experts.cpp i8_experts.cpp moe_iq_ref.cpp moe_cpu_iq.cpp inkling2_ref.cpp)
 # the IQ MoE kernels keep the written order of their products and sums (no reassociation; contraction stays): a row has

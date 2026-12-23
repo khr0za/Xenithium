@@ -18,6 +18,7 @@
 #include "dispatch.hpp"
 #include "xenithium/rt/card.hpp"
 #include "xenithium/rt/device.hpp"
+#include "xenithium/util/dec_ab.hpp"
 #include "xenithium/util/env.hpp"
 
 namespace xenithium {
@@ -170,6 +171,12 @@ void Fabric::wait_compute() {
     event.reset();
     compute_[r].wait_and_throw();
   });
+}
+
+void *Fabric::alloc(size_t r, size_t bytes) {
+  void *p = ctx_.alloc(bytes, l0::MemKind::Device, devs_.at(r));
+  if (util::dec_ab(16)) (void)zeContextMakeMemoryResident(ctx_.handle(), devs_[r], p, bytes);
+  return p;
 }
 
 void *Fabric::alloc_mailbox(size_t r, size_t bytes, bool host_mailbox) {
