@@ -16,6 +16,7 @@ from slot_manager import Refused
 
 ANSWER_TOKENS = 8192  # KV tokens to plan for an answer whose request sets no lower limit. The engine uses the same number.
 BYTES_PER_TOKEN = 4
+IMAGE_TOKENS = 1024  # The most that one image needs with the engine's default size limit.
 HEADERS_AFTER_S = 1.0  # A streamed request that waits longer gets its headers, and then the status comments.
 CHATS = ("/v1/chat/completions", "/v1/completions")
 STORED_TOKENS = 2048  # The engine stores blocks of 1,024 tokens, so a shorter chat can have nothing in the store.
@@ -169,14 +170,14 @@ class ManagedHandler(Handler):
         if model is None:
             raise Refused(400, "invalid_request_error", f"{catalog.specs[ids[0]]['root']} has no variant with these formats. See GET /v1/models")
         options = {k: req[k] for k in ("context", "drafter") if req.get(k) is not None}
-        out = self.manager.load(model, options, self.slot(req), req.get("slots"), **flags)
+        out = self.manager.load(model, options, self.slot(req), req.get("slots"), **flags, agent=self.is_agent(req))
         self.reply(202 if out["result"] in ("loading", "waiting") else 200, out)
 
     def unload(self, req):
         flags, slot = self.flags(req, confirm=False, wait=True), self.slot(req)
         if req.get("model") is None and slot is None:
             raise Refused(400, "invalid_request_error", "give a model, a slot, or both")
-        out = self.manager.unload(self.ids(req["model"]) if req.get("model") is not None else None, slot, **flags)
+        out = self.manager.unload(self.ids(req["model"]) if req.get("model") is not None else None, slot, **flags, agent=self.is_agent(req))
         self.reply(202 if out["result"] == "unloading" else 200, out)
 
     def cancel(self, req):
@@ -206,7 +207,9 @@ class ManagedHandler(Handler):
         self.check_images(req, m.specs[model])
         self.set_thinking(req, m.specs[model])
         limits = [n for k in ("max_tokens", "max_completion_tokens") if type(n := req.get(k)) is int and n > 0]
-        tokens = len(body) // BYTES_PER_TOKEN + min([ANSWER_TOKENS, *limits])
+        media = self.media(req)
+        text = len(body) - sum(len(json.dumps(p)) for p in media)
+        tokens = max(0, text) // BYTES_PER_TOKEN + IMAGE_TOKENS * len(media) + min([ANSWER_TOKENS, *limits])
         user = session or session_key(self.headers, body)
         self.stream, self.streaming = req.get("stream") is True, False
         self.note = {"id": self.request_id, "model": model, "priority": req["session_class"], "session": hashlib.sha256(session.encode()).hexdigest()[:12] if session else None,
@@ -229,15 +232,21 @@ class ManagedHandler(Handler):
             self.write_line()
 
     def is_agent(self, req):
-        value = req.pop("priority", None) or self.headers.get("X-Priority") or "chat"
-        if value not in ("chat", "agent"):
+        """From the body or the header. If they disagree, it is an agent."""
+        values = [req.pop("priority", None) or "chat", self.headers.get("X-Priority") or "chat"]
+        if any(v not in ("chat", "agent") for v in values):
             raise Refused(400, "invalid_request_error", 'priority must be "chat" or "agent"')
-        return value == "agent"
+        return "agent" in values
 
     @staticmethod
-    def check_images(req, spec):
-        parts = [p for m in req.get("messages") or [] if isinstance(m, dict) and isinstance(m.get("content"), list) for p in m["content"] if isinstance(p, dict)]
-        if not spec.get("images") and any(p.get("type") in ("image_url", "input_image", "video_url") or "image_url" in p or "video_url" in p for p in parts):
+    def media(req):
+        """The image and video parts of a request."""
+        messages = req.get("messages") if isinstance(req.get("messages"), list) else []
+        parts = [p for m in messages if isinstance(m, dict) and isinstance(m.get("content"), list) for p in m["content"] if isinstance(p, dict)]
+        return [p for p in parts if p.get("type") in ("image_url", "input_image", "video_url") or "image_url" in p or "video_url" in p]
+
+    def check_images(self, req, spec):
+        if not spec.get("images") and self.media(req):
             raise Refused(400, "images_not_supported", f"{spec['root']} takes only text here. Send no image. GET /v1/models has \"images\": true for a model that takes them")
 
     @staticmethod

@@ -80,6 +80,7 @@ class WaitingLoad:
 
     def __init__(self):
         self.args, self.joined, self.detail = None, time.monotonic(), None
+        self.agent = False
 
 
 def render_nodes():
@@ -604,7 +605,7 @@ class Manager:
             raise Refused(503, "slots_busy", f"no cards can become free for {model}. {self.describe()}")
         return min(choices, key=lambda c: c[:-1])[-2:]
 
-    def load(self, model, options=(), slot=None, n=None, confirm=False, dry_run=False, wait=True, wait_for_cards=False):
+    def load(self, model, options=(), slot=None, n=None, confirm=False, dry_run=False, wait=True, wait_for_cards=False, agent=False):
         spec, options = self.specs[model], {**self.default_options(model), **dict(options)}
         n = spec["slots"] if n is None else n
         if type(n) is not int or n not in GROUPS or n < spec["slots"]:
@@ -616,10 +617,10 @@ class Manager:
             raise Refused(400, "invalid_request_error", f"drafter must be true or false, and {model} must have that choice")
         self.check_available(model)
         with self.lock:
-            args = model, options, slot, n, confirm
+            args = model, options, slot, n, confirm, agent
             if wait_for_cards and not dry_run:
                 if w := self.wanted.get(model):  # The second press joins the first. Its options are the newest.
-                    w.args = args
+                    w.args, w.agent = (*args[:5], agent and w.agent), agent and w.agent
                     return {"result": "waiting", "id": model, "slots": [], "must_unload": []}
                 try:
                     answer, *work = self.begin_load(*args)
@@ -627,7 +628,7 @@ class Manager:
                     if not self.outside(e):
                         raise
                     w = self.wanted[model] = WaitingLoad()
-                    w.args, w.detail = args, str(e)
+                    w.args, w.detail, w.agent = args, str(e), agent
                     self.log(f"load of {model} waits for cards")
                     threading.Thread(target=self.load_when_free, args=(model, w), daemon=True).start()
                     return {"result": "waiting", "id": model, "slots": [], "must_unload": []}
@@ -636,17 +637,24 @@ class Manager:
         if dry_run:
             return {"result": "dry_run", **answer}
         if wait:
-            self.finish_load(model, options, *work)
+            self.finish_load(model, options, *work, not agent)
             return {"result": "ready", **answer}
-        threading.Thread(target=self.load_quietly, args=(model, options, *work), daemon=True).start()
+        threading.Thread(target=self.load_quietly, args=(model, options, *work, not agent), daemon=True).start()
         return {"result": "loading", **answer}
 
-    def begin_load(self, model, options, slot, n, confirm, dry_run=False):
+    def keep_for_person(self, replicas):
+        """An agent cannot unload what a person uses or used a short time ago."""
+        if mine := [r.model for r in replicas if self.used_by_chat(r) or r.inflight > r.agents or any(not t.agent for t in self.waiting(r.model))]:
+            raise self.try_again(f"A person uses {', '.join(dict.fromkeys(mine))}, so an agent cannot unload it now.")
+
+    def begin_load(self, model, options, slot, n, confirm, agent=False, dry_run=False):
         """Choose the slots and claim them. Return the answer for the caller, and the slots, victims and start time for finish_load()."""
         with self.lock:
             if model in self.claims.values():
                 raise Refused(503, "slots_busy", f"{model} already waits for its cards. {self.describe()}")
             group, victims = self.plan(model, options, slot, n)
+            if agent:
+                self.keep_for_person(victims)
             must = self.must_unload([r for r in victims if r.state != "stopping"])
             answer = {"id": model, "slots": list(group), "must_unload": must}
             if dry_run:
@@ -674,8 +682,8 @@ class Manager:
                     break
                 except Refused as e:
                     # A model that a chat loaded there in the meantime also ends at some time. So this is no error for a load that waits.
-                    waits = e.kind == "confirm_needed" or self.outside(e)
-                    if not waits or time.monotonic() - w.joined > self.load_timeout:
+                    waits = e.kind in ("confirm_needed", "try_again") or self.outside(e)
+                    if not waits or time.monotonic() - w.joined > (60 * self.agent_rules["wait_minutes"] if w.agent else self.load_timeout):
                         del self.wanted[model]
                         self.log(f"load of {model}: {e}")
                         self.failed(model, str(e))
@@ -684,7 +692,7 @@ class Manager:
                     self.lock.wait(1)
             else:
                 return
-        self.load_quietly(model, options, *work)
+        self.load_quietly(model, options, *work, not w.agent)
 
     def cancel(self, models):
         """Cancel the loads of these models that still wait for cards. A load that started goes on."""
@@ -767,7 +775,7 @@ class Manager:
         """A request from before the drain waits, and only this replica or another one that drains can serve it."""
         return not any(o.state == "ready" for o in self.live(r.model)) and any(self.takes(r, t) for t in self.waiting(r.model))
 
-    def unload(self, models, slot=None, confirm=False, wait=True):
+    def unload(self, models, slot=None, confirm=False, wait=True, agent=False):
         """Unload these models, or what is on this slot, or these models on this slot."""
         with self.lock:
             if models and slot is None:
@@ -776,6 +784,8 @@ class Manager:
             slots = sorted(s for r in there for s in r.slots)
             if not there:
                 return {"result": "not_loaded", "slots": []}
+            if agent:
+                self.keep_for_person(there)
             if any(set(r.slots) & set(self.claims) for r in there):
                 raise Refused(503, "slots_busy", f"another load already waits for these cards. {self.describe()}")
             busy = [r for r in there if r.state != "stopping" and (r.inflight or self.waiting(r.model))]
@@ -1282,7 +1292,7 @@ class Manager:
             now, slots = time.monotonic(), self.slot_status()
             line = [{"kind": "chat", "model": m, "session_id": t.session, "priority": "agent" if t.agent else "chat", "place": i + 1, "of": len(w), "waited_s": round(now - t.joined)}
                     for m in self.specs for w in [self.waiting(m)] for i, t in enumerate(w)]
-            line += [{"kind": "load", "model": m, "session_id": None, "priority": "chat", "place": 1, "of": 1, "waited_s": round(now - w.joined)} for m, w in self.wanted.items()]
+            line += [{"kind": "load", "model": m, "session_id": None, "priority": "agent" if w.agent else "chat", "place": 1, "of": 1, "waited_s": round(now - w.joined)} for m, w in self.wanted.items()]
             return {"slots": slots, "cards": self.cards(slots), "queue": line, "models": self.models()["data"], "idle_minutes": self.idle_s / 60, "kv_store": store}
 
     def load_state(self, m, state, room):

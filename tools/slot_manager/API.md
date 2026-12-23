@@ -37,7 +37,7 @@ One entry for each variant. The site can group them by `root`.
   "root": "qwen4-35b", "name": "Qwen4-35B-A3B", "variant": "fp8-bf16", "default": true, "aliases": ["qwen4"],
   "weight_quant": "FP8", "kv_format": "bf16",
   "context": 479232, "context_max": 479232, "context_note": null, "max_model_len": 479232, "drafter": true,
-  "cards_needed": 2, "slots_needed": 1, "images": false, "tools": true, "abliterated": false, "kv_store": true,
+  "cards_needed": 2, "slots_needed": 1, "images": false, "tools": true, "abliterated": false, "saved_chats": true, "kv_store": true,
   "kld": {"value": 0.0185, "unit": "nats per token", "note": "code 0.004, prose 0.039"},
   "speed": {"unit": "tokens/s", "streams": {"1": 261, "4": 529, "8": 608, "16": 690}, "normal_chat": 235, "prompt": 8850, "note": null},
   "long_chats": {"tokens_each": 400000, "count": 2, "note": null}, "kv_limit_tokens": 819200,
@@ -55,7 +55,7 @@ One entry for each variant. The site can group them by `root`.
 | takes images | `images` |
 | takes tools (`tools` in a chat request) | `tools`. `false` also means "not tested" |
 | abliterated: its refusals are removed | `abliterated`. True for Muse: its folder is `Muse-Glimmer-1.5-30B-Uncensored`, and its model card has the tag `abliterated` |
-| keeps chats after an unload | `kv_store`. `keep_days` of `GET /manager/sessions` says how long |
+| keeps chats after an unload | `saved_chats` (`kv_store` is the same value with its old name). `keep_days` of `GET /manager/sessions` says how long |
 | context in tokens | `context_max`, and `context` of the loaded copy |
 | formats | `weight_quant`, `kv_format` |
 | tokens per second with one stream | `speed.streams["1"]`, and `speed.normal_chat` for an everyday question |
@@ -184,7 +184,7 @@ All options that a request or a load can set. `?model=<id>` gives only the optio
 
 ## Chats and agents
 
-A chat request has a class: `"priority": "chat"` (the default, a person) or `"priority": "agent"` (a program), in the body or in the header `X-Priority`. A program must send `agent`. Chats go first:
+A chat request has a class: `"priority": "chat"` (the default, a person) or `"priority": "agent"` (a program), in the body or in the header `X-Priority`. If one of the two says `agent`, it is an agent. A program must send `agent`, also with `POST /manager/load` and `/manager/unload`. Chats go first:
 
 1. An agent request loads its model on a free slot, or in place of a model that no person used in the last 15 minutes. A chat and a `POST /manager/load` count as a person.
 2. An agent request that waits never makes `api_waits.sh` give 0, so no test stops for it. Agents also start no second copy of a model.
@@ -192,6 +192,7 @@ A chat request has a class: `"priority": "chat"` (the default, a person) or `"pr
 4. If a chat needs cards, and a slot has only requests of agents: no new agent request starts there, and the running ones get 60 seconds. Then they end with the error below, and the model of the chat loads.
    The same 60 seconds count for agents when a person unloads or replaces a model.
 5. An agent request that waits longer than 10 minutes ends with the same error.
+6. A load or unload call of an agent cannot unload a model that a person uses or used in the last 15 minutes: it gets the same error, also with `confirm: true`. Its `wait_for_cards` stops no test.
 
 The error is **503 `try_again`**, with the header `Retry-After`: `{"error": {"message": "...", "type": "try_again", "code": 503, "retry_after": 60}}`. In a stream that already started, it is the last event: `data: {"error": {...}}`, and no `[DONE]` follows.
 Send the same request again after that many seconds.
@@ -203,6 +204,7 @@ When the KV store is full, the chats of agents go first. The engine does this, a
 ## POST /v1/chat/completions
 
 **Images:** OpenAI's form, `{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}` as a part of `content`. A model with `images: false` answers 400 `images_not_supported`.
+The engine takes a body of at most 64 MiB for a model with images, and 16 MiB for a model without them. So about 40 images of 1 MB fit into one request.
 
 OpenAI's call, streamed or not. `/v1/completions` works too. Send `"stream": true` and `"stream_options": {"include_usage": true}`.
 The keys from `/manager/options` are extra fields. One is not OpenAI's: `"thinking": true | false` turns the model's thinking on or off.

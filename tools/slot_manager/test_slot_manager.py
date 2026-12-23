@@ -54,10 +54,10 @@ class SlotManagerTest(unittest.TestCase):
         self.server.shutdown()
         self.server.server_close()
 
-    def call(self, method, path, body=None, key=KEY):
+    def call(self, method, path, body=None, key=KEY, **headers):
         conn = http.client.HTTPConnection(*self.server.server_address, timeout=40)
         conn.request(method, path, json.dumps(body) if body is not None else None,
-                     {"Authorization": f"Bearer {key}"} if key else {})
+                     {**({"Authorization": f"Bearer {key}"} if key else {}), **{k.replace("_", "-"): v for k, v in headers.items()}})
         resp = conn.getresponse()
         data = json.loads(resp.read())
         conn.close()
@@ -830,18 +830,56 @@ class SlotManagerTest(unittest.TestCase):
         for more, want in (({}, "chat"), ({"priority": "chat"}, "chat"), ({"priority": "agent"}, "agent")):
             status, data = self.chat("a", **more)
             self.assertEqual((status, data["request"]["session_class"], "priority" in data["request"]), (200, want, False))
-        self.assertEqual(self.chat("a", priority="high")[0], 400)
+        for bad in ("high", ["agent"], 1):
+            self.assertEqual(self.chat("a", priority=bad)[0], 400)
+        body = {"model": "a", "priority": "chat", "session_id": "core4:3c7ae27c-2218", "messages": []}
+        status, data = self.call("POST", "/v1/chat/completions", body, X_Priority="agent")  # An agent if one of the two says so.
+        self.assertEqual((status, data["mock"]["request"]["session_class"], data["mock"]["request"]["session_id"]), (200, "agent", "core4:3c7ae27c-2218"))
         image = [{"role": "user", "content": [{"type": "text", "text": "What is this?"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}]
         status, data = self.call("POST", "/v1/chat/completions", {"model": "a", "messages": image})
         self.assertEqual((status, data["error"]["type"]), (400, "images_not_supported"))
         self.m.specs["a"]["images"] = True
-        self.assertEqual(self.call("POST", "/v1/chat/completions", {"model": "a", "messages": image})[0], 200)
+        image[0]["content"][1]["image_url"]["url"] += "A" * 3_000_000
+        self.m.specs["a"]["env"]["MOCK_KV_TOKENS"] = "20000"
+        planned, join = [], self.m.join
+        self.m.join = lambda model, session, user, tokens, agent: (planned.append(tokens), join(model, session, user, tokens, agent))[1]
+        self.call("POST", "/v1/chat/completions", {"model": "a", "messages": image})  # The mock counts the data as text and refuses it.
+        self.assertLess(planned[0], 10_000)  # The data of an image is not text.
+        self.m.join = join
         self.m.agent_rules["wait_minutes"] = 0
         conn = http.client.HTTPConnection(*self.server.server_address, timeout=40)
         conn.request("POST", "/v1/chat/completions", json.dumps({"model": "b", "priority": "agent", "messages": []}), {"Authorization": f"Bearer {KEY}"})
         resp = conn.getresponse()
         self.assertEqual((resp.status, resp.getheader("Retry-After")), (503, "60"))
         conn.close()
+
+    def test_load_and_unload_calls_of_an_agent(self):
+        paths, lines, waits = self.boot_with_one_slot()
+        load = lambda m, **more: self.call("POST", "/manager/load", {"model": m, **more}, X_Priority="agent")
+        self.assertEqual(load("a")[0], 200)
+        self.assertEqual(load("b")[1]["error"]["type"], "confirm_needed")
+        self.assertEqual((load("b", confirm=True)[0], self.slots()[0]), (200, "b"))  # No person used a.
+        self.assertEqual(self.chat("b")[0], 200)
+        for status, data in (load("a", confirm=True), self.call("POST", "/manager/unload", {"model": "b", "confirm": True}, X_Priority="agent")):
+            self.assertEqual((status, data["error"]["type"]), (503, "try_again"))
+        self.assertEqual(self.slots()[0], "b")
+        # A load that waits stops a test only if a person asked for it.
+        self.call("POST", "/manager/unload", {"model": "b"})
+        with open(self.m.gpu_lock_path, "w") as other:
+            fcntl.flock(other, fcntl.LOCK_EX)
+            self.assertEqual(load("a", wait_for_cards=True)[1]["result"], "waiting")
+            self.assertFalse(waits())
+            self.assertEqual(self.call("POST", "/manager/load", {"model": "a", "wait_for_cards": True})[1]["result"], "waiting")
+            self.assertTrue(waits())
+        self.until(lambda: self.model("a")["state"] == "ready")
+
+    def test_names_of_two_models_stay_apart(self):
+        spec = lambda **k: {**SMALL, "variants": {"w8": {}}, **k}
+        c = catalog.Catalog({"models": {"q": spec(aliases=["q-1"]), "q-abliterated": spec(abliterated=True)}})
+        self.assertEqual([c.find(n) for n in ("q", "Q-1", "q:w8", "q-abliterated", "q-ab")], [["q:w8"], ["q:w8"], ["q:w8"], ["q-abliterated:w8"], []])
+        self.assertEqual([c.entry(i)["abliterated"] for i in c.specs], [False, True])
+        with self.assertRaises(ValueError):
+            catalog.Catalog({"models": {"q": spec(), "q-abliterated": spec(aliases=["Q"])}})
 
     def test_shared_slots_are_the_last_choice(self):
         self.tearDown()
