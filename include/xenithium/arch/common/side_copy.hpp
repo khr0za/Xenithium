@@ -28,6 +28,8 @@ class SideCopy {
 
   void read(int card, const std::vector<model::KvRun> &from, char *to) { copy(card, from, to, true); }
   void write(int card, const std::vector<model::KvRun> &to, const char *from) { copy(card, to, const_cast<char *>(from), false); }
+  // The end of the server: no copy starts any more (it throws), and the running ones are done when this returns.
+  void close();
   // Step thread: a function that waits (any thread) for what the cards' compute queues hold now.
   std::function<void()> fence();
 
@@ -43,6 +45,7 @@ class SideCopy {
   Fabric &fab_;
   std::mutex mu_;
   std::condition_variable cv_;
+  bool closed_ = false;
   std::vector<std::vector<Lane>> lanes_;  // [card]
 };
 

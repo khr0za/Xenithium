@@ -606,6 +606,9 @@ class Model {
   static size_t snap_meta_bytes();
   void snap_set_meta(int id, const std::string &meta);
   SideCopy &side_copy();
+  void store_close() {  // the end of the server: the store copies nothing any more
+    if (side_copy_) side_copy_->close();
+  }
   void snap_sync();  // every snapshot's host copy done (they run beside the calls; probes time them)
   bool kv_fork_shares() const;  // snap_fork shares the pages below the snapshot (StepModel::kv_fork_shares)
   // Trained-QSA residency (StepModel::prefix_tracked): continuing the slot from snapshot id (-1: its live state) keeps the

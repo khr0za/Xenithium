@@ -883,6 +883,11 @@ void Model::store_write(int stage, const std::vector<model::KvRun> &to, const ch
   for (int c = 0; c < m.nc_; ++c) m.prefix_->side->write(c, {to.begin() + c * per_card, to.begin() + (c + 1) * per_card}, from);
 }
 
+void Model::store_close() {
+  for (int i = 0; i < store_stages(); ++i)
+    if (const auto &p = store_stage(i).prefix_; p && p->side) p->side->close();
+}
+
 size_t Model::snap_meta_bytes() { return sizeof(StoreMeta); }
 
 model::SnapBytes Model::snap_bytes_of(int id) {

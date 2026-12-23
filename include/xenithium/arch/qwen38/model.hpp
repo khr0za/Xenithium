@@ -631,6 +631,9 @@ class Model {
   static size_t snap_meta_bytes();
   void snap_set_meta(int id, const std::string &meta);
   SideCopy &side_copy();
+  void store_close() {  // the end of the server: the store copies nothing any more
+    if (side_copy_) side_copy_->close();
+  }
   // The KV tokens up to which every expert has a place in VRAM (the lend limit at load); the whole pool when lending is
   // off or some experts have none at any KV size.
   int64_t kv_full_speed_tokens() const { return static_cast<int64_t>(lend_full_pages_ > 0 ? lend_full_pages_ : kvp_.pool_pages()) * model::KvPages::kPageTokens; }

@@ -329,6 +329,7 @@ class Model {
   std::function<void()> store_fence();
   void store_read(int stage, const std::vector<model::KvRun> &from, char *to);
   void store_write(int stage, const std::vector<model::KvRun> &to, const char *from);
+  void store_close();  // the end of the server: the store copies nothing any more
   static size_t snap_meta_bytes();
   model::SnapBytes snap_bytes_of(int id);
   model::SnapBytes snap_new();

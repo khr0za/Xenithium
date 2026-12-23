@@ -304,7 +304,9 @@ class Backend final : public serve::Backend {
   }
 
   void drain() override {
-    if (model_) model_->drain();
+    if (!model_) return;
+    model_->store_close();
+    model_->drain();
   }
   // The last request's counts, the wire error words (sticky, OR of both cards; 0 = none) and the CPU pool's counts.
   ~Backend() override {
