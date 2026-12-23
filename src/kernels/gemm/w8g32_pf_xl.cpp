@@ -132,8 +132,9 @@ sycl::event launch_a8(sycl::queue &q, const Job &job, const PfA8 &a8, const floa
       for (int tt = 0; tt < NT; ++tt) acc[tt] = 0.f;
       for (int g = 0; g < J.full; ++g) {
         const uint32_t buf = static_cast<uint32_t>((g & 1) * NT * kOps * kPair);
-        for (int u = lid; u < NT * kOps; u += WG) {
-          const int t = tile(u / kOps);
+#pragma unroll  // IGC 2026.2 crashes on the rolled loop in the GLU form
+        for (int i = 0; i < NT * kOps / WG; ++i) {
+          const int u = lid + i * WG, t = tile(u / kOps);
           if (t >= 0) esimd::slm_block_store<int8_t, kPair>(buf + static_cast<uint32_t>(u * kPair), s8_operand(load_codes(J, code_at(J, g, t, u % kOps))));
         }
         esimd::barrier();
