@@ -726,6 +726,123 @@ class SlotManagerTest(unittest.TestCase):
             self.assertEqual(out[0][0], 200)
         self.assertEqual((self.slots()[0], self.m.claims, self.m.kept), ("a", {}, {}))
 
+    def test_agent_takes_a_free_slot_but_not_the_slot_of_a_chat(self):
+        """Rules 1, 2 and 5: an agent waits, no test must stop for it, and it gets a clear error at its limit."""
+        paths, lines, waits = self.boot_with_one_slot()
+        self.assertEqual(self.chat("a", priority="agent")[0], 200)  # Slot 0 is free.
+        self.assertEqual(self.chat("b", priority="agent")[0], 200)  # Only an agent used a, so b can have the slot.
+        self.assertEqual(self.chat("b")[0], 200)
+        self.assertEqual((self.model("b")["load_state"], self.model("a")["load_state"], self.model("soon")["load_state"]), ("loaded", "waits", "unavailable"))
+        self.m.agent_rules["wait_minutes"] = 1.5 / 60
+        t, out = self.hold("a", 0, priority="agent")
+        self.until(lambda: self.m.waiting("a"))
+        time.sleep(0.3)
+        self.assertFalse(waits())
+        self.assertEqual([q["priority"] for q in self.call("GET", "/manager/state")[1]["queue"]], ["agent"])
+        self.assertEqual(self.chat("b", priority="agent")[0], 200)  # It can use the model that is there.
+        t.join()
+        error = out[0][1]["error"]
+        self.assertEqual((out[0][0], error["type"], error["code"], error["retry_after"], self.slots()[0]), (503, "try_again", 503, 60, "b"))
+        self.assertIn("priority=agent", [x for x in lines if "end=try_again" in x][0])  # Rule 6
+        self.m.agent_rules["chat_minutes"] = 0
+        self.assertEqual((self.model("a")["load_state"], self.chat("a", priority="agent")[0], self.slots()[0]), ("free_to_load", 200, "a"))
+        # A model that a person loaded, without a chat until now.
+        self.m.agent_rules["chat_minutes"] = 15
+        self.assertEqual(self.call("POST", "/manager/load", {"model": "c", "confirm": True})[0], 200)
+        self.assertEqual(self.chat("a", priority="agent")[0], 503)
+
+    def test_chats_go_first_and_agents_leave_streams_free(self):
+        self.m.agent_rules.update(streams=2, kv_share=0.75)
+        done = []
+        def ask(name, **more):
+            t = threading.Thread(target=lambda: done.append((name, self.chat("a", 0.6, **more)[0])))
+            t.start()
+            self.addCleanup(t.join)
+        self.chat("a")
+        for i in range(4):
+            ask(f"agent{i}", priority="agent")
+        self.until(lambda: self.m.demand("a") == 4)
+        time.sleep(0.2)
+        self.assertEqual((self.m.replicas[0].agents, len(self.m.waiting("a"))), (2, 2))
+        ask("chat")
+        self.until(lambda: self.m.replicas[0].inflight == 3, 1)  # The chat does not wait behind the agents.
+        self.until(lambda: len(done) == 5)
+        self.assertEqual({s for _, s in done}, {200})
+        self.assertEqual(self.slots().count("a"), 1)  # Agents get no second copy.
+        with self.m.lock:  # In the queue, a chat is before an agent that came first.
+            line = [self.m.join("a", None, u, 1, agent) for u, agent in (("x", True), ("y", False), ("z", True))]
+            self.assertEqual([t.user for t in self.m.waiting("a")], ["y", "x", "z"])
+        for t in line:
+            self.m.leave(t)
+
+    def test_agent_requests_leave_kv_memory_for_chats(self):
+        r = slot_manager.Replica("a", (0,), 1, {})
+        r.kv, r.inflight, r.agents, r.tokens, r.agent_tokens = {"pool_tokens": 1000}, 1, 1, 500, 500
+        self.assertEqual([self.m.fits(r, n, agent) for n, agent in ((250, True), (251, True), (500, False), (501, False))], [True, False, True, False])
+
+    def test_chat_takes_the_cards_of_agents(self):
+        """Rule 4, streamed and not: the agents get some time, then a clear error."""
+        paths, lines, waits = self.boot_with_one_slot()
+        self.m.agent_rules["end_s"] = 1
+        self.assertEqual(self.chat("a", priority="agent")[0], 200)
+        t, out = self.hold("a", 0.8, priority="agent")  # It ends in time.
+        t2, out2 = self.hold("a", 20, priority="agent")
+        t3, out3 = self.hold("a", 20, priority="agent", stream=True)
+        self.until(lambda: self.m.replicas[0].agents == 3)
+        began = time.time()
+        t4, out4 = self.hold("b", 0)
+        self.until(lambda: self.m.claims)
+        said = waits()
+        late = self.hold("a", 0, priority="agent")  # No new agent request there.
+        t4.join()
+        self.assertEqual((out4[0][0], self.slots()[0], said), (200, "b", False))
+        self.assertLess(time.time() - began, 6)
+        for x in (t, t2, t3):
+            x.join()
+        self.assertEqual(out[0][0], 200)
+        for o in (out2, out3):
+            self.assertEqual((o[0][0], o[0][1]["error"]["type"], o[0][1]["error"]["retry_after"]), (503, "try_again", 30))
+        self.assertEqual(len([x for x in lines if "end=try_again" in x]), 2)
+        self.assertEqual(self.m.waiting("a")[0].agent, True)
+        self.m.agent_rules["wait_minutes"] = 0
+        late[0].join()
+        self.assertEqual(late[1][0][0], 503)
+
+    def test_stream_of_an_agent_ends_with_a_clear_error(self):
+        self.boot_with_one_slot()
+        self.m.agent_rules["end_s"] = 0
+        for r in self.m.specs.values():
+            r["env"]["MOCK_TOK_S"] = "3"
+        conn = http.client.HTTPConnection(*self.server.server_address, timeout=40)
+        conn.request("POST", "/v1/chat/completions", json.dumps({"model": "a", "stream": True, "messages": [{"role": "user", "content": "x"}]}),
+                     {"Authorization": f"Bearer {KEY}", "X-Priority": "agent"})
+        resp = conn.getresponse()
+        while b'"content"' not in resp.readline():
+            pass
+        t, out = self.hold("b", 0, max_tokens=1)
+        rest = resp.read().decode()  # The end is a complete HTTP answer.
+        error = json.loads(rest.strip().rsplit("data: ", 1)[1])["error"]
+        self.assertEqual((resp.status, error["type"], error["code"], error["retry_after"]), (200, "try_again", 503, 30))
+        t.join()
+        self.assertEqual(out[0][0], 200)
+
+    def test_class_and_images_of_a_request(self):
+        for more, want in (({}, "chat"), ({"priority": "chat"}, "chat"), ({"priority": "agent"}, "agent")):
+            status, data = self.chat("a", **more)
+            self.assertEqual((status, data["request"]["priority"]), (200, want))
+        self.assertEqual(self.chat("a", priority="high")[0], 400)
+        image = [{"role": "user", "content": [{"type": "text", "text": "What is this?"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}]
+        status, data = self.call("POST", "/v1/chat/completions", {"model": "a", "messages": image})
+        self.assertEqual((status, data["error"]["type"]), (400, "images_not_supported"))
+        self.m.specs["a"]["images"] = True
+        self.assertEqual(self.call("POST", "/v1/chat/completions", {"model": "a", "messages": image})[0], 200)
+        self.m.agent_rules["wait_minutes"] = 0
+        conn = http.client.HTTPConnection(*self.server.server_address, timeout=40)
+        conn.request("POST", "/v1/chat/completions", json.dumps({"model": "b", "priority": "agent", "messages": []}), {"Authorization": f"Bearer {KEY}"})
+        resp = conn.getresponse()
+        self.assertEqual((resp.status, resp.getheader("Retry-After")), (503, "60"))
+        conn.close()
+
     def test_shared_slots_are_the_last_choice(self):
         self.tearDown()
         self.boot(config_extra={"shared_slots": [2, 3]})
