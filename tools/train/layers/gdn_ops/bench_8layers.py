@@ -12,6 +12,7 @@ A variant is <checkpoint mode>:<scan>.
   stack   gated_delta_net with the torch scan
   kernel  gated_delta_net with scan_fn.scan (SYCL kernel, forward and backward)
   core    core_fn.gated_delta_core (the kernel, and a hand-written backward for the whole operator)
+  norms   core, and the two RMS norms of norm_fn
 To add a form, add one line to forms().
 
 Modes: --rounds N (speed), --check (loss and gradients against the first variant), --loss (training on
@@ -29,6 +30,7 @@ from types import SimpleNamespace
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [HERE, os.environ.get("SPEED_DIR", "/home/agents/asrock-train/speed")]
 import measure  # noqa: E402
+import norm_fn  # noqa: E402
 
 measure.HERE = HERE  # samples go here, not in the folder of the speed session
 measure.others = lambda: (time.time(), {})  # do not read the energy counters of the other cards
@@ -48,7 +50,7 @@ def forms():
         assert initial_state is None and not output_final_state and use_qk_l2norm_in_kernel
         return gated_delta_core(query, key, value, g, beta), None
     return {"hf": M.torch_chunk_gated_delta_rule, "stack": partial(gated_delta_net, torch_scan=True), "kernel": gated_delta_net,
-            "core": core}
+            "core": core, "norms": core}
 
 
 def watch_kernel():
@@ -90,6 +92,7 @@ class Model:
     def __init__(self, layers, dtype=None):
         from transformers.models.qwen3_5 import modeling_qwen3_5 as M
         self.M, self.fns = M, forms()
+        self.norms = {c: c.forward for c in (M.Qwen3_5RMSNorm, M.Qwen3_5RMSNormGated)}
         self.m, self.cfg, _ = measure.build(SimpleNamespace(model="27b", gdn="hf", cmd="layers"), layers, True, dtype)
 
     def use(self, variant):
@@ -97,6 +100,10 @@ class Model:
         from torch.utils.checkpoint import checkpoint
         mode, scan = variant.split(":")
         fn = self.fns[scan]
+        for c, forward in self.norms.items():
+            c.forward = forward
+        if scan == "norms":
+            norm_fn.connect_norms(self.M)
         if mode == "nr":
             self.m.gradient_checkpointing_enable({"use_reentrant": False})
         elif mode == "keep":
