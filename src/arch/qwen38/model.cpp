@@ -126,7 +126,9 @@ std::optional<std::string> experts_option_conflict(const Config &cfg, const Mode
   if (!cfg.w8_experts()) return prompt_form_conflict(cfg, opt);
   const int cards = opt.expert_spans.cards;
   const bool i8 = cfg.int8_experts();  // its prompt reads also run W8A8 (prefill_moe_a8; the server's XEN_W8_EXPERT_ACT=int8)
-  const std::string fp8 = i8 ? "int8 experts run the W8A16 kernels (prompt reads also W8A8)" : "FP8 experts run the W8A16 kernels only";
+  const std::string fp8 = i8                      ? "int8 experts run the W8A16 kernels (prompt reads also W8A8)"
+                          : cfg.int8g32_experts() ? "int8 experts with group scales (w8g32) run the W8A16 kernels only"
+                                                  : "FP8 experts run the W8A16 kernels only";
   if (!opt.moe_tp) return fp8 + ": they need the expert TP layout (moe_tp), not EP";
   if (cfg.hidden % kernels::kFp8Block)
     return fp8 + ": hidden_size must be whole " + std::to_string(kernels::kFp8Block) + "-column blocks (" + std::to_string(cfg.hidden) + ")";
@@ -933,7 +935,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   so.hash = opt.verify_experts;
   // A baked model's prepacked TP blobs (native_blob_dir), when they match this load (two cards' equal halves:
   // prepacked_experts_fit); otherwise the GPTQ tensors are read and packed.
-  if (prepacked_experts_fit(cfg_, opt.moe_tp, ms_.shape.spans)) so.native_dir = native_blob_dir(dir, cfg_.int8_experts()).value_or("");
+  if (prepacked_experts_fit(cfg_, opt.moe_tp, ms_.shape.spans)) so.native_dir = native_blob_dir(dir, cfg_.experts_format).value_or("");
   if (!opt.hot_rank.empty()) so.rank = &opt.hot_rank;
   if (!opt.rank_file.empty()) {  // the ranking recorded by earlier runs places the hot set
     rec_ = std::make_unique<model::RouteRecord>(L, cfg_.experts, opt.rank_file, opt.rank_every_s);

@@ -1699,7 +1699,7 @@ int cmd_store(const Options &o) {
   so.hot_per_card = hot;
   so.pack_threads = o.threads;
   so.hash = o.verify != 0;
-  if (q38::prepacked_experts_fit(cfg, o.moe_tp, store_spans)) so.native_dir = xenithium::arch::qwen38::native_blob_dir(o.model, cfg.int8_experts()).value_or("");
+  if (q38::prepacked_experts_fit(cfg, o.moe_tp, store_spans)) so.native_dir = xenithium::arch::qwen38::native_blob_dir(o.model, cfg.experts_format).value_or("");
   std::printf("experts: %s, %s\n", o.moe_tp ? ("TP (" + q38::expert_spans_text(cfg, store_spans) + ")").c_str() : "EP",
               so.native_dir.empty() ? "packed at load" : "prepacked (native/)");
   std::printf("placement: %.2f GiB free (live), reserve %.2f GiB, context %lld x %d slot(s), KV %s%s -> budget: %.3f GiB non-expert per card, %lld of %lld experts hot per card%s\n",

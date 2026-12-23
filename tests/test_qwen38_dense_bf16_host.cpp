@@ -1,13 +1,16 @@
+// Changed by khr0za.
 // Host gate for Qwen4-35B-A3B BF16 dense-trunk mode (--dense-bytes 2 / XEN_DENSE_BYTES=2):
 // synthetic Qwen4-35B-A3B w8r1 checkpoint validation, dense_plan store switches (dense_bytes=1 vs 2),
 // exact per-card VRAM delta at TP1/TP2/TP4, settings parser/env resolution, and BF16 DPAS tile /
-// shared-expert numerical parity against FP32 references.
+// shared-expert numerical parity against FP32 references. The same checkpoint with w8g32 experts (one bf16 scale per 32
+// inputs): the config's parse, its refusals, the validator and the budget's bytes per expert.
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <random>
 #include <sstream>
@@ -41,9 +44,13 @@ void expect(bool ok, const std::string &what) {
   ok ? ++g_pass : ++g_fail;
 }
 
-fs::path make_synthetic_qwen4_w8r1() {
+const std::string kW8r1Config = R"("quant_method": "xenithium-int8-row", "bits": 8, "sym": true, "packing_format": "xenithium:w8r1")";
+const std::string kW8g32Config = R"("quant_method": "xenithium-int8-group", "bits": 8, "group_size": 32, "sym": true, "packing_format": "xenithium:w8g32")";
+
+// g32: the experts in format w8g32, else w8r1.
+fs::path make_synthetic_qwen4(bool g32) {
   const char *tmp = std::getenv("TMPDIR");
-  const fs::path dir = fs::path(tmp ? tmp : "/tmp") / ("xen-test-qwen4-bf16-" + std::to_string(::getpid()));
+  const fs::path dir = fs::path(tmp ? tmp : "/tmp") / ((g32 ? "xen-test-qwen4-w8g32-" : "xen-test-qwen4-bf16-") + std::to_string(::getpid()));
   fs::remove_all(dir);
   fs::create_directories(dir);
 
@@ -56,12 +63,7 @@ fs::path make_synthetic_qwen4_w8r1() {
   std::ofstream(dir / "config.json") << R"({
     "architectures": ["Qwen4MoeForConditionalGeneration"],
     "model_type": "qwen4_moe",
-    "quantization_config": {
-      "quant_method": "xenithium-int8-row",
-      "bits": 8,
-      "sym": true,
-      "packing_format": "xenithium:w8r1"
-    },
+    "quantization_config": {)" << (g32 ? kW8g32Config : kW8r1Config) << R"(},
     "text_config": {
       "model_type": "qwen4_moe_text",
       "hidden_size": 2048,
@@ -172,12 +174,16 @@ fs::path make_synthetic_qwen4_w8r1() {
     bf(L + "mlp.shared_expert_gate.weight", {1, H});
     for (int e = 0; e < 256; ++e) {
       const std::string ep = L + "mlp.experts." + std::to_string(e) + ".";
+      auto scale = [&](const char *proj, int64_t rows, int64_t cols) {
+        if (g32) bf(ep + proj + ".weight_scale", {rows, cols / 32});
+        else f32(ep + proj + ".weight_scale", {rows});
+      };
       i8(ep + "gate_proj.weight", {512, H});
-      f32(ep + "gate_proj.weight_scale", {512});
+      scale("gate_proj", 512, H);
       i8(ep + "up_proj.weight", {512, H});
-      f32(ep + "up_proj.weight_scale", {512});
+      scale("up_proj", 512, H);
       i8(ep + "down_proj.weight", {H, 512});
-      f32(ep + "down_proj.weight_scale", {H});
+      scale("down_proj", H, 512);
     }
   }
   const std::string PL = T + "layers.1.ple.";
@@ -408,14 +414,50 @@ void test_settings_wiring(const fs::path &model_dir) {
   expect(diag_ok, "catalog registers the Track B2 hidden diagnostic switches");
 }
 
+void test_w8g32_checkpoint() {
+  using Config = xenithium::arch::qwen38::Config;
+  const fs::path dir = make_synthetic_qwen4(true);
+  const Config c = Config::parse(m::ModelConfig::load(dir.string()));
+  expect(c.int8g32_experts() && c.w8_experts() && !c.int8_experts() && c.w_group == 128, "w8g32: the config parses as int8g32 experts");
+  const auto ck = m::Checkpoint::open(dir.string());
+  const auto arch = m::open_arch(m::ModelConfig::load(dir.string()));
+  const auto bad = arch->validate(ck, nullptr);
+  expect(bad.empty(), "w8g32: the synthetic checkpoint validates cleanly (" + std::to_string(bad.size()) + " errors)");
+  m::DeployParams p;
+  p.cards = 2;
+  const double want = 3.0 * 2048 * 512 * (1 + 2.0 / 32);
+  expect(arch->budget(ck, p).expert_bytes == want, "w8g32: the budget counts codes and scales, 3,342,336 bytes per expert");
+
+  std::ifstream in(dir / "config.json");
+  const std::string text((std::istreambuf_iterator<char>(in)), {});
+  auto refused = [&](const std::string &from, const std::string &to) {
+    std::string changed = text;
+    changed.replace(changed.find(from), from.size(), to);
+    std::ofstream(dir / "config.json") << changed;
+    try {
+      Config::parse(m::ModelConfig::load(dir.string()));
+    } catch (const std::exception &e) {
+      return std::string(e.what()).find("xenithium-int8-group") != std::string::npos;
+    }
+    return false;
+  };
+  expect(refused("\"group_size\": 32", "\"group_size\": 64") && refused("xenithium:w8g32", "xenithium:w8r1"), "w8g32: another group size or packing is refused");
+  std::string as_r1 = text;
+  as_r1.replace(as_r1.find(kW8g32Config), kW8g32Config.size(), kW8r1Config);
+  std::ofstream(dir / "config.json") << as_r1;
+  expect(!m::open_arch(m::ModelConfig::load(dir.string()))->validate(ck, nullptr).empty(), "w8g32: its tensors under a w8r1 config do not validate");
+  fs::remove_all(dir);
+}
+
 }  // namespace
 
 int main() {
-  const fs::path dir = make_synthetic_qwen4_w8r1();
+  const fs::path dir = make_synthetic_qwen4(false);
   test_plan_and_vram(dir);
   test_bf16_dense_pack_and_shared_parity();
   test_settings_wiring(dir);
   fs::remove_all(dir);
+  test_w8g32_checkpoint();
   std::printf("SUMMARY: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }

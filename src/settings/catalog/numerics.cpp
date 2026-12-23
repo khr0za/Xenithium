@@ -82,7 +82,7 @@ constexpr Setting kEntries[] = {
          "multiply on integer XMX\n"
          "\n"
          "Takes (int8): - exactness: the output changes slightly; VRAM for the codes and scales.\n"
-         "Note: the server refuses `int8` on a checkpoint whose experts are not int8. Generation always runs W8A16.\n"
+         "Note: the server refuses `int8` on a checkpoint whose experts are not int8 with one scale per row (`w8r1`). Generation always runs W8A16.\n"
          "Output: a numerics change with `int8`."},
     {.key = "XEN_DENSE_BYTES", .flag = "--dense-bytes", .label = "Dense trunk precision", .group = Group::numerics, .kind = Kind::choice,
      .bounds = {.choices = kDenseBytesChoices}, .bind = bind<&serve::Options::dense_bytes>(), .value_hint = "1|2",
