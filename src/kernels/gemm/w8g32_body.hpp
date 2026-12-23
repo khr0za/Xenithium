@@ -106,6 +106,22 @@ inline void fold(esimd::simd<float, N> &acc, int at, esimd::simd<float, R * kW> 
   }
 }
 
+constexpr float kMagic = 12582912.f;
+constexpr int32_t kMagicBits = 0x4B400000;
+
+// The two stored 16-k VNNI-2 blocks of a 32-k group as one VNNI-4 s8 operand (pf_dense.cpp's to_s8_operand_dw).
+inline esimd::simd<int8_t, kPair> s8_operand(esimd::simd<int8_t, kPair> codes) SYCL_ESIMD_FUNCTION {
+  esimd::simd<uint16_t, kPair / 2> raw = codes.template bit_cast_view<uint16_t>().read();
+  esimd::simd<uint32_t, kPair / 4> out;
+#pragma unroll
+  for (int k4 = 0; k4 < 8; ++k4) {
+    const esimd::simd<uint32_t, 16> lo = raw.template select<16, 1>(2 * k4 * 16);
+    const esimd::simd<uint32_t, 16> hi = raw.template select<16, 1>((2 * k4 + 1) * 16);
+    out.template select<16, 1>(k4 * 16) = lo | (hi << 16);
+  }
+  return out.template bit_cast_view<int8_t>().read();
+}
+
 inline void store_row(const Job &J, int row, int t, esimd::simd<float, kW> v) SYCL_ESIMD_FUNCTION {
   const size_t at = static_cast<size_t>(row) * J.ld + static_cast<size_t>(t) * kW;
   if (J.f32) v.copy_to(J.f32 + at);
@@ -139,5 +155,8 @@ inline Job job_of(const DenseWeights &w, const bf16 *a, int lda, int m) {
 inline constexpr int kPfXlMinRows = 256;
 sycl::event w8g32_pf_xl(sycl::queue &q, int m, const DenseWeights &w, const sycl::ext::oneapi::bfloat16 *a, int lda, const PfOut &out,
                         const float *tab = nullptr, sycl::ext::oneapi::bfloat16 *h = nullptr);
+// The same for launch_pf_a8 (a8 holds the call's codes; its q is 64-byte aligned).
+sycl::event w8g32_pf_a8_xl(sycl::queue &q, int m, const DenseWeights &w, const PfA8 &a8, const PfOut &out, const float *tab = nullptr,
+                           sycl::ext::oneapi::bfloat16 *h = nullptr);
 
 }  // namespace xenithium::kernels

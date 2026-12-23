@@ -31,7 +31,7 @@ sycl::event w8g32_pf(sycl::queue &q, int m, const DenseWeights &w, const sycl::e
                      const PfA8 *a8 = nullptr);
 
 // w8g32_gemm_swiglu for a prefill call: h [m][ldh] = kernels::swiglu of w8g32_pf's [gate | up] bit for bit, in one launch. Only where
-// _fits says so (many rows, whole 128-k groups, bf16 activations).
+// _fits says so (many rows, whole 128-k groups).
 bool w8g32_pf_swiglu_fits(int m, const DenseWeights &w, const sycl::ext::oneapi::bfloat16 *a, int lda);
 sycl::event w8g32_pf_swiglu(sycl::queue &q, int m, const DenseWeights &w, const sycl::ext::oneapi::bfloat16 *a, int lda, const float *silu_tab,
                             sycl::ext::oneapi::bfloat16 *h, int ldh);

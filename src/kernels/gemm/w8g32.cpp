@@ -244,25 +244,10 @@ sycl::event launch_pf(sycl::queue &q, const Job &job, bool rows_first) {
 // The int32 sums reach fp32 without a convert (it would cost the fold as much again as the fma does): each DPAS starts at
 // the bits of kMagic = 1.5 x 2^23, and |sum| <= 32 x 127 x 127 < 2^22, so its int32 result read as fp32 is kMagic + sum
 // exactly; t starts at -kMagic x (the group's weight scales summed) and the fmas cancel it. What rounds is t near
-// 4 kMagic x scale: at most 2 units of the int32 sum per fma, far under the activations' own rounding.
+// 4 kMagic x scale: at most 2 units of the int32 sum per fma, far under the activations' own rounding. (kMagic, s8_operand:
+// w8g32_body.hpp.)
 // Registers of 128 (modeled, NT = 2): acc 32, t 32, sum 8, A 8 + the next group's 8, one SLM operand 8, the next block's
 // codes 8, scales 2 = 106.
-constexpr float kMagic = 12582912.f;
-constexpr int32_t kMagicBits = 0x4B400000;
-
-// The two stored 16-k VNNI-2 blocks of a 32-k group as one VNNI-4 s8 operand (pf_dense.cpp's to_s8_operand_dw).
-inline esimd::simd<int8_t, kPair> s8_operand(esimd::simd<int8_t, kPair> codes) SYCL_ESIMD_FUNCTION {
-  esimd::simd<uint16_t, kPair / 2> raw = codes.template bit_cast_view<uint16_t>().read();
-  esimd::simd<uint32_t, kPair / 4> out;
-#pragma unroll
-  for (int k4 = 0; k4 < 8; ++k4) {
-    const esimd::simd<uint32_t, 16> lo = raw.template select<16, 1>(2 * k4 * 16);
-    const esimd::simd<uint32_t, 16> hi = raw.template select<16, 1>((2 * k4 + 1) * 16);
-    out.template select<16, 1>(k4 * 16) = lo | (hi << 16);
-  }
-  return out.template bit_cast_view<int8_t>().read();
-}
-
 template <int NT>
 sycl::event launch_pf_a8(sycl::queue &q, const Job &job, const PfA8 &a8, bool rows_first) {
   constexpr int kWg = 16, MB = 16, kAcc = MB * kW, kOps = kGroup / kI8G32;
@@ -443,6 +428,7 @@ sycl::event w8g32_pf(sycl::queue &q, int m, const DenseWeights &w, const bf16 *a
     const PfA8 d = a8 ? *a8 : own_a8(q, m, w.k, mode == W8PfA8::row);
     if (!d.s) throw std::invalid_argument("w8g32_pf: a PfA8 without scales");
     if (!d.ready) pf_a8_quantize(q, m, a, lda, w.k, d);
+    if (m >= kPfXlMinRows && J.tail == 0 && reinterpret_cast<uintptr_t>(d.q) % 64 == 0) return w8g32_pf_a8_xl(q, m, w, d, out);
     const bool rows_first = m > w.n;
     return wgs2 >= 128 ? launch_pf_a8<2>(q, J, d, rows_first) : launch_pf_a8<1>(q, J, d, rows_first);
   }
@@ -453,14 +439,18 @@ sycl::event w8g32_pf(sycl::queue &q, int m, const DenseWeights &w, const bf16 *a
 }
 
 bool w8g32_pf_swiglu_fits(int m, const DenseWeights &w, const bf16 *a, int lda) {
-  if (w.kind != DenseKind::i8g32 || m < kPfXlMinRows || w.n % (2 * kW) || pf_a8_mode() != W8PfA8::off) return false;
+  if (w.kind != DenseKind::i8g32 || m < kPfXlMinRows || w.n % (2 * kW)) return false;
   const Job J = job_of(w, a, lda, m);
   return J.tail == 0 && J.a2d;
 }
 
 sycl::event w8g32_pf_swiglu(sycl::queue &q, int m, const DenseWeights &w, const bf16 *a, int lda, const float *silu_tab, bf16 *h, int ldh) {
   if (!w8g32_pf_swiglu_fits(m, w, a, lda) || !silu_tab || !h || ldh < w.n / 2) throw std::invalid_argument("w8g32_pf_swiglu");
-  return w8g32_pf_xl(q, m, w, a, lda, {.ld = ldh}, silu_tab, h);
+  const W8PfA8 mode = pf_a8_mode();
+  if (mode == W8PfA8::off) return w8g32_pf_xl(q, m, w, a, lda, {.ld = ldh}, silu_tab, h);
+  const PfA8 d = own_a8(q, m, w.k, mode == W8PfA8::row);
+  pf_a8_quantize(q, m, a, lda, w.k, d);
+  return w8g32_pf_a8_xl(q, m, w, d, {.ld = ldh}, silu_tab, h);
 }
 
 }  // namespace xenithium::kernels
