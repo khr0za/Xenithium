@@ -29,17 +29,17 @@ def sizes(target, args):
     return forms
 
 
-def ask(args, server, hint, target):
+def ask(args, server, point, hint, target):
     with open(os.path.join(os.path.dirname(args.targets), target["image"]), "rb") as f:
         image = image_part(f.read())
-    body = server.body([{"role": "system", "content": SYSTEM}, {"role": "user", "content": [image, text_part(target["question"])]}], tools=[click_tool(hint)], temperature=0, max_tokens=args.max_tokens)
+    body = server.body([{"role": "system", "content": SYSTEM}, {"role": "user", "content": [image, text_part(target["question"])]}], tools=[click_tool(hint, point)], temperature=0, max_tokens=args.max_tokens)
     r = chat(server, body)
-    row = {"hint": hint, **target, "status": r["status"], "error": r["error"], "seconds": r["seconds"], "usage": r["usage"], "message": r["message"], "raw": None, "raw_from": None, "forms": {}}
+    row = {"hint": (hint or "says nothing about the form") + (", one argument coordinate [x, y]" if point else ""), **target, "status": r["status"], "error": r["error"], "seconds": r["seconds"], "usage": r["usage"], "message": r["message"], "raw": None, "raw_from": None, "forms": {}}
     calls = (r["message"] or {}).get("tool_calls") or []
     text = calls[0]["function"]["arguments"] if calls else (r["message"] or {}).get("content") or ""
     try:
         arguments = json.loads(text)
-        row["raw"], row["raw_from"] = [float(arguments["x"]), float(arguments["y"])], "tool call"
+        row["raw"], row["raw_from"] = [float(v) for v in (arguments["coordinate"] if point else (arguments["x"], arguments["y"]))][:2], "tool call"
     except (ValueError, TypeError, LookupError):
         listed = re.search(r"\[([^\[\]]*\d[^\[\]]*)\]", text)  # {"point_2d": [393, 703]}: not the 2 of the name
         numbers = re.findall(r"-?\d+(?:\.\d+)?", listed[1] if listed else text)
@@ -59,7 +59,7 @@ def report(args, rows):
         for size in dict.fromkeys((r["width"], r["height"]) for r in rows):
             part = [r for r in rows if r["hint"] == hint and (r["width"], r["height"]) == size]
             raw = [r["raw"] for r in part if r["raw"]]
-            print(f"\n{size[0]}x{size[1]}, tool text: {hint or 'says nothing about the form'}")
+            print(f"\n{size[0]}x{size[1]}, tool text: {hint}")
             print(f"  {len(raw)} of {len(part)} answers have a position ({sum(r['raw_from'] == 'tool call' for r in part)} in a correct tool call), {sum(bool(r['error']) for r in part)} errors")
             if not raw:
                 continue
@@ -80,6 +80,7 @@ def main():
     p.add_argument("--extra-json", type=json.loads, default={}, help="fields for each request body")
     p.add_argument("--max-tokens", type=int, default=4096)
     p.add_argument("--coord-hint", help="ask a second time with this form in the tool text, for example \"pixels of the screenshot\"")
+    p.add_argument("--point", action="store_true", help="ask again with a click tool that takes one argument coordinate [x, y]")
     p.add_argument("--size", type=wh, help="only the pages of this size, for example 1280x800")
     p.add_argument("--scaled", type=wh, help="WxH of the image that the model sees (use it with --size)")
     p.add_argument("--factor", type=int, nargs="+", default=[32, 28])
@@ -103,7 +104,7 @@ def main():
     if args.mock:
         args.base_url = start_mock(mock_answer)
     server = Server(args.base_url, args.model, os.environ[args.api_key_env] if args.api_key_env else "", extra=args.extra_json)
-    work = [(hint, t) for hint in [None] + ([args.coord_hint] if args.coord_hint else []) for t in targets]
+    work = [(point, hint, t) for point in ([False, True] if args.point else [False]) for hint in [None] + ([args.coord_hint] if args.coord_hint else []) for t in targets]
     with concurrent.futures.ThreadPoolExecutor(args.parallel) as pool:
         rows = list(pool.map(lambda w: ask(args, server, *w), work))
     with open(args.out, "w") as f:

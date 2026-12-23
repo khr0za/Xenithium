@@ -149,14 +149,19 @@ def tool(name, description, **parameters):
         "required": list(parameters), "additionalProperties": False}}}
 
 
-def click_tool(coord_hint=None):
+def click_tool(coord_hint=None, point=False):
+    """point: one argument `coordinate` [x, y], the form that Qwen models write by themselves"""
     form = f", as {coord_hint}" if coord_hint else ""
+    if point:
+        t = tool("click", "Click a position on the screenshot.", coordinate=("array", "[x, y] of the position to click" + form))
+        t["function"]["parameters"]["properties"]["coordinate"].update(items={"type": "number"}, minItems=2, maxItems=2)
+        return t
     return tool("click", f"Click a position on the screenshot. x, y: position to click{form}.",
                 x=("number", "position from the left" + form), y=("number", "position from the top" + form))
 
 
-def loop_tools(coord_hint):
-    return [click_tool(coord_hint),
+def loop_tools(coord_hint, point=False):
+    return [click_tool(coord_hint, point),
             tool("type_text", "Type text into the field that has the focus. Click the field first.", text=("string", "the text")),
             tool("scroll", "Scroll the page.", dy=("number", "distance in pixels, a positive number scrolls down")),
             tool("read_page", "Return the text of the page."),
@@ -182,7 +187,8 @@ def check_call(call, tools):
         want = schema["properties"].get(key, {}).get("type")
         if want is None:
             return name, arguments, f"unknown argument {key!r}"
-        good = isinstance(value, str) if want == "string" else isinstance(value, (int, float)) and not isinstance(value, bool)
+        number = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
+        good = isinstance(value, str) if want == "string" else isinstance(value, list) and len(value) == 2 and all(map(number, value)) if want == "array" else number(value)
         if not good:
             return name, arguments, f"argument {key!r} is not a {want}"
     return name, arguments, None
@@ -295,7 +301,7 @@ def run_loop(args, server, browser, seed, tools, to_page):
         for call in calls:
             name, arguments, problem = check_call(call, tools)
             if name == "click" and not problem:
-                x, y = to_page(arguments["x"], arguments["y"])
+                x, y = to_page(*(arguments["coordinate"] if "coordinate" in arguments else (arguments["x"], arguments["y"])))
                 if not (0 <= x < width and 0 <= y < height):
                     problem = "the position is outside of the screenshot"
             entry = {"name": name, "arguments": arguments, "problem": problem}
@@ -683,6 +689,7 @@ def main():
     p.add_argument("--jpeg", type=int, default=0, help="screenshots as JPEG of this quality (default: PNG)")
     p.add_argument("--coord", choices=["pixel", "rel1000", "scaled"], default="pixel", help="form of the x, y that the model gives")
     p.add_argument("--coord-hint", help="text for the tool description (default: made from --coord; '' says nothing)")
+    p.add_argument("--point", action="store_true", help="click takes one argument coordinate [x, y] and not x and y")
     p.add_argument("--scaled", type=wh, help="WxH of the image that the model sees, for --coord scaled")
     p.add_argument("--factor", type=int, default=32)
     p.add_argument("--max-pixels", type=int, help="pixel limit of the server, for --coord scaled without --scaled")
@@ -718,7 +725,7 @@ def main():
     browser = Browser(args)
     start = time.time()
     with concurrent.futures.ThreadPoolExecutor(args.loops) as pool:
-        runs = list(pool.map(lambda i: run_loop(args, server, browser, args.seed + i, loop_tools(hint), to_page), range(args.loops)))
+        runs = list(pool.map(lambda i: run_loop(args, server, browser, args.seed + i, loop_tools(hint, args.point), to_page), range(args.loops)))
     browser.close()
     good = [summary(run, args.steps) for run in runs]
     print(f"\n{sum(good)} of {len(good)} loops are all right, {time.time() - start:.0f} s in total")
