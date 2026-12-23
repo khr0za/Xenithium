@@ -16,9 +16,12 @@ Function raises if a backward is requested; call it under torch.no_grad for now.
 """
 import torch
 
+from vnni_pack import vnni_pack
+
 BLK = 8  # rows of one expert per block; matches the planned XMX M-tile
 
 _EXT = None
+_XMX = None
 
 
 def _ext():
@@ -27,6 +30,14 @@ def _ext():
         from build import load_ext
         _EXT = load_ext(verbose=False)
     return _EXT
+
+
+def _xmx():
+    global _XMX
+    if _XMX is None:
+        from build import load_xmx
+        _XMX = load_xmx(verbose=False)
+    return _XMX
 
 
 def _segment(top_k_index, E):
@@ -60,4 +71,28 @@ def qwen4moe_experts_forward_xpu(hidden, top_k_index, top_k_weights,
         order.contiguous(), counts, eoff, boff,
         block_expert, block_first, block_n, topw,
         int(K), int(maxB), int(BLK))
+    return out.to(hidden.dtype)
+
+
+def qwen4moe_experts_forward_xmx(hidden, top_k_index, top_k_weights,
+                                 gate_up_proj, down_proj, gate_up_p=None,
+                                 down_p=None):
+    """XMX (ESIMD DPAS) forward. Weights are VNNI-packed; pass pre-packed
+    gate_up_p/down_p to avoid re-packing each call (training amortizes the pack
+    over forward + recompute + backward)."""
+    E = gate_up_proj.size(0)
+    D = hidden.size(1)
+    I = down_proj.size(2)
+    if gate_up_p is None:
+        gate_up_p = vnni_pack(gate_up_proj.contiguous())   # [E, 2I, D] -> [E, 2I*D]
+    if down_p is None:
+        down_p = vnni_pack(down_proj.contiguous())         # [E, D, I]  -> [E, D*I]
+    (order, counts, eoff, boff, block_expert, block_first, block_n,
+     maxB, K) = _segment(top_k_index, E)
+    topw = top_k_weights.reshape(-1).to(torch.float32).contiguous()
+    out = _xmx().experts_forward_xmx(
+        hidden.contiguous(), gate_up_p.contiguous(), down_p.contiguous(),
+        order.contiguous(), counts, eoff, boff,
+        block_expert, block_first, block_n, topw,
+        int(D), int(I), int(K), int(maxB))
     return out.to(hidden.dtype)

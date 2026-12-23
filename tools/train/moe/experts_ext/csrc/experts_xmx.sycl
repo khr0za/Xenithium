@@ -1,0 +1,177 @@
+// BF16 MoE experts forward with ESIMD XMX (DPAS) for Intel Arc Pro B70 (Xe2).
+//
+// v2 of the experts kernel. Same fused shape as v1 (gather -> gate_up GEMM ->
+// SwiGLU -> down GEMM -> weighted scatter-add) but the two GEMMs use the XMX
+// matrix engine via esimd::xmx::dpas instead of scalar FMA. Weights must be
+// VNNI-packed on the host (see vnni_pack.py). One ESIMD work-item per block of
+// up to BLK=8 routed rows of a single expert.
+//
+// Layout:
+//   x          [N, D]   bf16 row-major
+//   gate_up_p  [E, 2I*D] bf16 VNNI packed (from gate_up [E, 2I, D])
+//   down_p     [E, D*I]  bf16 VNNI packed (from down    [E, D, I])
+//   out        [N, D]   fp32, zero-init, atomic fadd
+//
+// DPAS: xmx::dpas<8, 8, float, float, bf16, bf16>(acc, B, A). A = simd<bf16,128>
+// (8 rows x 16 K, row r at r*16). B = simd<bf16,256> (one 16K x 16N VNNI call).
+// acc = simd<float,128> (8 rows x 16 N). Call(g,t,j) base in packed weight =
+// ((g*(N/16)+t)*8 + j)*256 elements.
+//
+// v2.0 keeps BLK=8 (no weight reuse yet) to validate the DPAS + VNNI path; the
+// 64-row weight-reuse chaining is the follow-up.
+
+#include <torch/extension.h>
+#include <c10/xpu/XPUStream.h>
+#include <sycl/sycl.hpp>
+#include <sycl/ext/intel/esimd.hpp>
+
+namespace esimd = sycl::ext::intel::esimd;
+namespace xmx = esimd::xmx;
+using bf16 = sycl::ext::oneapi::bfloat16;
+
+static inline const bf16 *bptr(const torch::Tensor &t) {
+  return reinterpret_cast<const bf16 *>(t.data_ptr<at::BFloat16>());
+}
+
+// block descriptor builder (same as the plain-SYCL v1; plain SYCL kernel)
+static void build_blocks(sycl::queue &q, const int *counts, const int *eoff,
+                         const int *boff, int E, int BLK,
+                         int *block_expert, int *block_first, int *block_n) {
+  q.parallel_for<class XmxBuildBlocks>(sycl::range<1>(E), [=](sycl::id<1> idx) {
+    const int e = static_cast<int>(idx[0]);
+    const int c = counts[e];
+    const int nb = (c + BLK - 1) / BLK;
+    const int base = boff[e];
+    for (int j = 0; j < nb; ++j) {
+      const int b = base + j;
+      block_expert[b] = e;
+      block_first[b] = eoff[e] + j * BLK;
+      int n = c - j * BLK;
+      block_n[b] = n > BLK ? BLK : n;
+    }
+  }).wait();
+}
+
+static void xmx_forward(sycl::queue &q, const bf16 *x, const bf16 *gate_up_p,
+                        const bf16 *down_p, const long *order,
+                        const int *block_expert, const int *block_first,
+                        const int *block_n, const float *topw, float *out,
+                        int N, int D, int I, int K, int maxB) {
+  constexpr int BLK = 8;
+  const int I2 = 2 * I;
+  const int gu_tiles = I2 / 16;   // gate_up output tiles (N-dim)
+  const int d_tiles = D / 16;     // down output tiles
+  const int gk = D / 128;         // gate_up K groups
+  const int dk = I / 128;         // down K groups
+  // SLM: gu [BLK*I2] bf16 then h [BLK*I] bf16.
+  const uint32_t gu_bytes = static_cast<uint32_t>(BLK * I2 * 2);
+  q.submit([&](sycl::handler &cgh) {
+    cgh.parallel_for<class XmxExpertsForward>(
+        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(maxB)),
+                          sycl::range<1>(1)),
+        [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+          esimd::slm_init<96 * 1024>();  // >= BLK*(I2+I)*2 = 24 KB
+          const int b = static_cast<int>(it.get_group(0));
+          const int e = block_expert[b];
+          if (e < 0) return;
+          const int first = block_first[b];
+          const int n = block_n[b];
+          int tok[BLK];
+          float wgt[BLK];
+          for (int r = 0; r < n; ++r) {
+            const long slot = order[first + r];
+            tok[r] = static_cast<int>(slot / K);
+            wgt[r] = topw[slot];
+          }
+
+          const bf16 *Wgu = gate_up_p + static_cast<long>(e) * I2 * D;
+          const bf16 *Wd = down_p + static_cast<long>(e) * D * I;
+          const uint32_t h_off = gu_bytes;  // byte base of h in SLM
+
+          // ---- gate_up: gu[r, c] = sum_k x[tok_r,k] * Wgu[c,k] ----
+          for (int t = 0; t < gu_tiles; ++t) {
+            esimd::simd<float, BLK * 16> acc(0.f);
+            for (int g = 0; g < gk; ++g) {
+              for (int j = 0; j < 8; ++j) {
+                const int k0 = g * 128 + j * 16;
+                const bf16 *bp = Wgu + (static_cast<long>(g * gu_tiles + t) * 8 + j) * 256;
+                esimd::simd<bf16, 256> B = esimd::block_load<bf16, 256>(bp);
+                esimd::simd<bf16, BLK * 16> A(bf16(0.f));
+                for (int r = 0; r < n; ++r)
+                  A.template select<16, 1>(r * 16) =
+                      esimd::block_load<bf16, 16>(x + static_cast<long>(tok[r]) * D + k0);
+                acc = xmx::dpas<8, BLK, float, float, bf16, bf16>(acc, B, A);
+              }
+            }
+            for (int r = 0; r < n; ++r) {
+              esimd::simd<float, 16> v = acc.template select<16, 1>(r * 16);
+              esimd::slm_block_store<bf16, 16>(
+                  static_cast<uint32_t>((r * I2 + t * 16) * 2), esimd::simd<bf16, 16>(v));
+            }
+          }
+
+          // ---- SwiGLU: h[r,i] = silu(gu[r,i]) * gu[r,I+i] ----
+          for (int r = 0; r < n; ++r) {
+            for (int i = 0; i < I; i += 16) {
+              esimd::simd<float, 16> gv = esimd::slm_block_load<bf16, 16>(
+                  static_cast<uint32_t>((r * I2 + i) * 2));
+              esimd::simd<float, 16> uv = esimd::slm_block_load<bf16, 16>(
+                  static_cast<uint32_t>((r * I2 + I + i) * 2));
+              esimd::simd<float, 16> s = gv / (1.f + esimd::exp(-gv));
+              esimd::slm_block_store<bf16, 16>(
+                  h_off + static_cast<uint32_t>((r * I + i) * 2), esimd::simd<bf16, 16>(s * uv));
+            }
+          }
+
+          // ---- down: y[r,d] = (sum_i h[r,i] * Wd[d,i]) * wgt_r, atomic add ----
+          for (int t = 0; t < d_tiles; ++t) {
+            esimd::simd<float, BLK * 16> acc(0.f);
+            for (int g = 0; g < dk; ++g) {
+              for (int j = 0; j < 8; ++j) {
+                const int k0 = g * 128 + j * 16;
+                const bf16 *bp = Wd + (static_cast<long>(g * d_tiles + t) * 8 + j) * 256;
+                esimd::simd<bf16, 256> B = esimd::block_load<bf16, 256>(bp);
+                esimd::simd<bf16, BLK * 16> A(bf16(0.f));
+                for (int r = 0; r < n; ++r)
+                  A.template select<16, 1>(r * 16) = esimd::slm_block_load<bf16, 16>(
+                      h_off + static_cast<uint32_t>((r * I + k0) * 2));
+                acc = xmx::dpas<8, BLK, float, float, bf16, bf16>(acc, B, A);
+              }
+            }
+            esimd::simd<uint32_t, 16> lane(0, 1);  // 0,1,..,15
+            for (int r = 0; r < n; ++r) {
+              esimd::simd<float, 16> y = acc.template select<16, 1>(r * 16) * wgt[r];
+              esimd::simd<uint32_t, 16> off = (static_cast<uint32_t>(tok[r]) * D + t * 16 + lane) * 4u;
+              esimd::atomic_update<esimd::atomic_op::fadd, float, 16>(
+                  out, off, y, esimd::simd_mask<16>(1));
+            }
+          }
+        });
+  }).wait();
+}
+
+torch::Tensor experts_forward_xmx(torch::Tensor x, torch::Tensor gate_up_p,
+                                  torch::Tensor down_p, torch::Tensor order,
+                                  torch::Tensor counts, torch::Tensor eoff,
+                                  torch::Tensor boff, torch::Tensor block_expert,
+                                  torch::Tensor block_first, torch::Tensor block_n,
+                                  torch::Tensor topw, int64_t D, int64_t I,
+                                  int64_t K, int64_t maxB) {
+  const int N = static_cast<int>(x.size(0));
+  const int E = static_cast<int>(counts.size(0));
+  auto out = torch::zeros({N, static_cast<long>(D)}, x.options().dtype(torch::kFloat32));
+  sycl::queue &q = c10::xpu::getCurrentXPUStream().queue();
+  build_blocks(q, counts.data_ptr<int>(), eoff.data_ptr<int>(),
+               boff.data_ptr<int>(), E, 8, block_expert.data_ptr<int>(),
+               block_first.data_ptr<int>(), block_n.data_ptr<int>());
+  xmx_forward(q, bptr(x), bptr(gate_up_p), bptr(down_p), order.data_ptr<long>(),
+              block_expert.data_ptr<int>(), block_first.data_ptr<int>(),
+              block_n.data_ptr<int>(), topw.data_ptr<float>(),
+              out.data_ptr<float>(), N, static_cast<int>(D), static_cast<int>(I),
+              static_cast<int>(K), static_cast<int>(maxB));
+  return out;
+}
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("experts_forward_xmx", &experts_forward_xmx, "MoE experts forward (XPU ESIMD DPAS, bf16)");
+}
