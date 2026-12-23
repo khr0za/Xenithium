@@ -20,7 +20,7 @@ Measured on Arc Pro B70 cards with a limit of 150 W for each card. The speeds ar
 | Model | Cards | Weights | KV cache | 1 stream | 16 streams | Reading a 16K prompt | KLD |
 | :--- | ---: | :--- | :--- | ---: | ---: | ---: | ---: |
 | **Qwen4-35B-A3B** | 2 | FP8 experts, int8 for the rest | BF16 | 282 | 857 | 8,395 | 0.0179 |
-| **NemoChonk-Nano-95B** | 2 | MXFP4 (4-bit) experts, int8 for the rest | int8 | 162 | 623 | 5,187 | 0.0028 |
+| **NemoChonk-Nano-95B** | 2 | MXFP4 (4-bit) experts, int8 for the rest | int8 | 162 | 623&nbsp;³ | 5,187 | 0.0028&nbsp;³ |
 | **Qwen3.8-27B** | 2 | int8 | BF16 | 100 | 448 | 2,190 | 0.0044 |
 | **Muse-Glimmer-1.5-30B** | 2 | int8 | BF16 | 56 | 394 | 2,234 | 0.0008 |
 | **DeepSeek-V4.1-Flash**&nbsp;¹ | 8 | GGUF UD-IQ3_XXS (3-bit) | BF16 | 98 | 686 | 5,313 | 0.0200&nbsp;² |
@@ -29,7 +29,8 @@ Measured on Arc Pro B70 cards with a limit of 150 W for each card. The speeds ar
 **KLD** is the distance from the full-precision model. Lower is better, and our limit is 0.02. DeepSeek UD-IQ3_XXS is at that limit, and the other rows are below it.
 
 ¹ Measured on December 22, 2026, with older builds and a [different test](#how-we-measured). We did not measure DeepSeek again with the present code, and we do not know yet if it runs on 8 cards ([limits](#limits)). Do not compare these rows with the other rows. "–" means that we have no value.<br>
-² Published by Unsloth, not measured in Blueshift. UD-IQ3_XXS is compared with BF16. UD-Q4_K_XL is compared with UD-Q8_K_XL, and Unsloth measured it with a lossless Engram table. The file has a Q8_0 table.
+² Published by Unsloth, not measured in Blueshift. UD-IQ3_XXS is compared with BF16. UD-Q4_K_XL is compared with UD-Q8_K_XL, and Unsloth measured it with a lossless Engram table. The file has a Q8_0 table.<br>
+³ **Known issue: use one request at a time with NemoChonk until the next update. With several requests, text can mix between them.** We will measure the NemoChonk speeds with more than one stream again after the correction, and the KLD, which we measured at 16 streams.
 
 The table shows short tests at temperature 0. A normal chat is slower: with 1 stream, Qwen4-35B-A3B wrote about 235 tokens per second (mean of 3 chats).
 
@@ -42,7 +43,7 @@ The table shows short tests at temperature 0. A normal chat is slower: with 1 st
 | Model | 4 streams | 8 streams |
 | :--- | ---: | ---: |
 | Qwen4-35B-A3B | 631 | 739 |
-| NemoChonk-Nano-95B | 349 | 512 |
+| NemoChonk-Nano-95B&nbsp;³ | 349 | 512 |
 | Qwen3.8-27B | 263 | 341 |
 | Muse-Glimmer-1.5-30B | 187 | 262 |
 
@@ -146,13 +147,13 @@ curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/
 
 Put these lines into `server.env` in place of the ones above. Keep `XEN_HOST` and `XEN_MODELS_DIR`.
 
-**NemoChonk-Nano-95B.** The drafter is part of the checkpoint.
+**NemoChonk-Nano-95B.** The drafter is part of the checkpoint. Keep `XEN_SLOTS=1` until the next update, because of the [known issue](#results). Then the server answers one request at a time, and the others wait. Our test used 16.
 
 ```ini
 XEN_MODEL_ENV=
 XEN_MODEL=~/models/NemoChonk-Nano-95B-A7B-Preview
 XEN_SERVED_NAME=nemochonk
-XEN_SLOTS=16
+XEN_SLOTS=1
 XEN_CONTEXT=409600
 XEN_KV=int8
 XEN_KV_POOL_TOKENS=720896
@@ -334,7 +335,7 @@ To measure your own computer, build the test program with `scripts/build-host.sh
 - **DeepSeek-V4.1-Flash and GLM-5.3-Flash are not tested with the present code.** The code is there, but we did not run it on cards since the merge with Xenithium of December 23, 2026. Our DeepSeek values come from older builds. [How we measured](#how-we-measured) names them.
 - **Tested hardware:** only Arc Pro B70 cards in one machine.
 - **Long prompts:** if the chats need more KV cache than the cards have, some of them wait.
-- **NemoChonk:** `prompt_logprobs` is not supported.
+- **NemoChonk:** one request at a time ([known issue](#results)). `prompt_logprobs` is not supported.
 
 ## Credits and licence
 
