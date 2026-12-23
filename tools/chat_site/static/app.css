@@ -103,7 +103,7 @@ details.thinking div { border-left: 3px solid var(--line); padding-left: 14px; w
 #models td { padding-top: 12px; padding-bottom: 12px; }
 #models td.act { padding-right: 0; text-align: right; }
 #models td b { font-size: 19px; }
-#models small { display: block; font-size: 16px; }
+#models small { display: block; font-size: 16px; white-space: pre-line; }
 #models small:not([class]) { color: var(--soft); }
 progress { width: 100%; height: 10px; accent-color: var(--accent); }
 

@@ -34,11 +34,12 @@ def plain(text, names):
         n, state, note = int(m[1]), m[2], m[3] or ""
         what = {"external": "another program uses them", "reserved": f"reserved: {note}" if note else "reserved"}.get(state, f"{names.get(note, note)} {state}".strip())
         return f"cards {2 * n} and {2 * n + 1}: {what}"
+    text = re.sub(r"^no (?:slot|cards) .*?\. (?=slot \d)", "", text)  # The site's own words before the list say this.
     text = re.sub(r"slot (\d): (\w+)(?: \((.*?)\))?(?=;|$)", slot, text)
     for model, name in names.items():
         text = text.replace(model, name)
     text = re.sub(r"\bslot\b", "pair of cards", text)
-    return re.sub(r"(^|\. )([a-z])", lambda m: m[1] + m[2].upper(), text.replace(". cards", ".\nCards").replace("; cards", "\nCards"))
+    return re.sub(r"(^|\. )([a-z])", lambda m: m[1] + m[2].upper(), re.sub(r"[;.] cards (?=\d)", "\nCards ", text))
 
 
 def api_error(body, names=None):
@@ -46,7 +47,8 @@ def api_error(body, names=None):
     error = error if isinstance(error, dict) else {}
     kind, message = str(error.get("type", "error")), str(error.get("message") or "The inference API had an error.")
     if kind in WITH_REASON:
-        message = f"{WITH_REASON[kind]} {plain(message, names or {})}"
+        reason = plain(message, names or {})
+        message = WITH_REASON[kind] + ("\n" if re.match(r"Cards \d", reason) else " ") + reason
     return ApiError(MESSAGES.get(kind, message), kind, body if isinstance(body, dict) else None)
 
 
@@ -55,8 +57,8 @@ def status_text(status, names):
     name = names.get(status.get("model"), status.get("model") or "The model")
     if status.get("state") == "queued":
         return f"Your place in the queue: {status.get('place')} of {status.get('of')}."
-    if status.get("stage") in ("waiting", "unloading"):
-        return f"{name} waits for free cards and then starts by itself. {plain(status.get('detail') or '', names)}".strip()
+    if status.get("stage") in ("waiting", "waiting_for_cards", "unloading"):
+        return f"{name} waits for free cards and then starts by itself.\n{plain(status.get('detail') or '', names)}".strip()
     percent, left = status.get("percent"), status.get("left_s")
     return f"{name} loads now." + (f" {percent:.0f} %." if percent is not None else "") + (f" About {left:.0f} seconds left." if left else "")
 
@@ -172,8 +174,8 @@ class Api:
         except ApiError as e:  # `not_found`: a model server without these calls runs on the port.
             return {"ok": False, "message": DOWN if e.kind in ("error", "not_found") else str(e), "models": [], "cards": []}
         slots = state["slots"]
-        models = [self.model(m, [s for s in slots if s["model"] == m["id"]]) for m in state["models"]]
-        self.names = {m["id"]: m["name"] for m in models}
+        self.names = {m["id"]: f"{m['name']} {m['weight_quant']} {m['kv_format']}" for m in state["models"]}
+        models = [self.model(m, [s for s in slots if s["model"] == m["id"]], self.names) for m in state["models"]]
         notes = {s["slot"]: s for s in slots}
         cards = [{"n": c["card"], "model": c["model"], "vram_used": c["vram_used_gib"], "vram_total": c["vram_total_gib"],
                   "watts": c["watts"], "note": self.slot_note(notes.get(c["slot"], {}))} for c in state["cards"]]
@@ -192,12 +194,12 @@ class Api:
         return "Another program" if slot.get("state") == "external" else None
 
     @staticmethod
-    def model(m, slots):
+    def model(m, slots, names):
         progress, speed = m.get("progress"), (m.get("speed") or {}).get("streams") or {}
         words = {"waiting": "It waits for running requests", "unloading": "Another model unloads", "loading": "It loads"}
         ends = [s["unload_in_s"] for s in slots if s.get("unload_in_s") is not None]
         return {
-            "id": m["id"], "root": m.get("root", m["id"]), "title": m["name"], "name": f"{m['name']} {m['weight_quant']} {m['kv_format']}",
+            "id": m["id"], "root": m.get("root", m["id"]), "title": m["name"], "name": names[m["id"]],
             "quant": m["weight_quant"], "kv": m["kv_format"], "default": m.get("default", False),
             "context": m["context"], "drafter": m.get("drafter"), "images": bool(m.get("images")),
             "kld": (m.get("kld") or {}).get("value"), "kld_unit": (m.get("kld") or {}).get("unit"), "speed": speed.get("1"),
@@ -206,9 +208,10 @@ class Api:
             "cards_needed": m["cards_needed"], "cards": sorted(c for s in slots for c in s["cards"]), "state": m["state"],
             "loads_on_request": m.get("loads_on_request", True),
             "available": m["available"], "why": m.get("unavailable_reason"), "waiting": m.get("waiting", 0),
-            "unload_in_s": max(ends, default=None), "error": (m.get("last_error") or {}).get("message"),
+            "unload_in_s": max(ends, default=None), "error": plain((m.get("last_error") or {}).get("message") or "", names),
             "progress": progress and {"percent": progress["percent"], "left_s": progress["left_s"],
-                                      "text": progress.get("detail") or words.get(progress["stage"], progress["stage"])}}
+                                      "waits_for_cards": progress["stage"] == "waiting_for_cards",
+                                      "text": plain(progress.get("detail") or "", names) or words.get(progress["stage"], progress["stage"])}}
 
     @staticmethod
     def option(o):
@@ -237,10 +240,16 @@ class Api:
 
     # ---- models
 
+    def cancel(self, data):
+        """End a load that waits for cards."""
+        answer = self.call("POST", "/manager/cancel", {"model": data.get("model")}, 30)
+        self.changed()
+        return {"result": answer.get("result")}
+
     def load(self, data):
-        """Start a load. Without `confirm` it answers with the models that must unload first, and changes nothing."""
+        """Start a load. With `wait_for_cards` it waits while another program has the cards. Without `confirm` it answers with the models that must unload first, and changes nothing."""
         body = {**data.get("options", {}), "model": data.get("model"), "confirm": data.get("confirm") is True, "wait": False,
-                "dry_run": data.get("dry_run") is True}
+                "dry_run": data.get("dry_run") is True, "wait_for_cards": data.get("wait_for_cards") is True}
         try:
             answer = self.call("POST", "/manager/load", body, 30)
         except ApiError as e:

@@ -267,6 +267,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.answer(200, self.api.load(data))
             case ["models", "unload"]:
                 self.answer(200, self.api.unload(data))
+            case ["models", "cancel"]:
+                self.answer(200, self.api.cancel(data))
             case ["defaults"]:
                 self.store.set_defaults(data.get("options", {}))
                 self.answer(200, {})

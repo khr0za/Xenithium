@@ -178,8 +178,7 @@ class WordsTest(unittest.TestCase):
     def test_a_message_about_slots_becomes_plain(self):
         text = ("no slot is free for q:a, and no loaded model is idle. slot 0: external (cards held by PID 12 (server, /home/x)); slot 1: ready (m:b);"
                 " slot 2: reserved (video, until 1 PM)")
-        self.assertEqual(plain(text, {"q:a": "Qwen", "m:b": "Muse"}), "No pair of cards is free for Qwen, and no loaded model is idle.\n"
-                         "Cards 0 and 1: another program uses them\nCards 2 and 3: Muse ready\nCards 4 and 5: reserved: video, until 1 PM")
+        self.assertEqual(plain(text, {"q:a": "Qwen", "m:b": "Muse"}), "Cards 0 and 1: another program uses them\nCards 2 and 3: Muse ready\nCards 4 and 5: reserved: video, until 1 PM")
 
 
 class StoreTest(unittest.TestCase):

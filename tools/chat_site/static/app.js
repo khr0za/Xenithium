@@ -69,6 +69,7 @@ const cardsText = cards => (cards.length === 1 ? 'card ' : 'cards ') + (cards.le
   ? `${cards[0]} to ${cards.at(-1)}` : cards.join(', '));
 const SOURCES = { cards: ' on the cards', ram: ' in the computer’s memory', disk: ' on the disk' };
 const STATES = { ready: 'Ready', loading: 'Loading', stopping: 'Unloading', unloaded: 'Not loaded' };
+const stateText = m => m.progress?.waits_for_cards && m.state !== 'ready' ? 'Waits for cards' : STATES[m.state];
 const modelOf = id => state.models.find(m => m.id === id);
 const settings = () => chat || draft;
 const chosen = () => modelOf(settings().model) || state.models.find(m => m.state === 'ready') || state.models.find(m => m.available);
@@ -245,12 +246,12 @@ function follow(id) {
 const unloadsText = list => `This unloads ${list.map(m => m.name + (m.running ? ` after its ${m.running} running or waiting requests` : '')).join(' and ')}.`;
 
 /** Starts a load. It asks first if other models must unload that the owner did not see yet. False after Cancel. */
-async function startLoad(model, options, seen = []) {
-  const first = await call('models/load', { model: model.id, options });
+async function startLoad(model, options, seen = [], wait_for_cards = false) {
+  const first = await call('models/load', { model: model.id, options, wait_for_cards });
   if (first.result === 'confirm_needed') {
     const known = first.unloads.every(m => seen.includes(m.id));
     if (!known && !await ask(`Load ${model.name}?`, el('p', {}, unloadsText(first.unloads)), 'Load it')) return false;
-    await call('models/load', { model: model.id, options, confirm: true });
+    await call('models/load', { model: model.id, options, wait_for_cards, confirm: true });
   }
   poll();
   return true;
@@ -375,7 +376,7 @@ function showBar() {
   $('bar').replaceChildren(...shown.map(m => {
     const { vram, watts } = facts(m);
     return el('div', { class: 'loaded' }, el('b', {}, m.title), el('span', { class: 'kind' }, `${m.quant}, ${m.kv} cache`),
-      m.state === 'ready' ? null : el('span', { class: 'wait now' }, `${STATES[m.state]} ${progressText(m.progress)}`),
+      m.state === 'ready' ? null : el('span', { class: 'wait now' }, m.progress?.waits_for_cards ? stateText(m) : `${STATES[m.state]} ${progressText(m.progress)}`),
       m.cards.length ? el('span', {}, cardsText(m.cards)) : null,
       vram === null ? null : el('span', {}, `${number(vram)} GB`),
       watts === null ? null : el('span', {}, `${number(watts)} W`),
@@ -388,22 +389,24 @@ const cell = (name, value) => value === null || value === undefined ? el('td', {
 const COLUMNS = ['Model', 'Weights', 'KV cache', 'Context, tokens', 'Long chats at once', 'KLD', 'Tokens per second', 'Cards needed', 'Memory now, GB', 'Watts now', ''];
 
 function modelRow(m) {
-  const buttons = m.state === 'unloaded'
+  const waits = m.progress?.waits_for_cards;
+  const buttons = waits && m.state !== 'ready' ? null : m.state === 'unloaded'
     ? el('button', { type: 'button', class: 'main', disabled: !m.available, onclick: () => act(() => load(m)), ariaLabel: `Load ${m.name}` }, 'Load')
     : el('button', { type: 'button', disabled: m.state === 'stopping', onclick: () => act(() => unload(m)), ariaLabel: `Unload ${m.name}` }, 'Unload');
   const { vram, watts } = facts(m);
   const colour = { ready: 'good', loading: 'wait', stopping: 'wait' }[m.state] || 'soft';
   return el('tr', {},
     el('td', { class: 'name' }, el('b', {}, m.title),
-      el('small', { class: colour }, m.available ? STATES[m.state] + (m.cards.length ? ` on ${cardsText(m.cards)}` : '') : `Not available: ${m.why}`),
+      el('small', { class: colour }, m.available ? stateText(m) + (m.cards.length ? ` on ${cardsText(m.cards)}` : '') : `Not available: ${m.why}`),
       m.unload_in_s !== null && el('small', {}, `Unloads in ${Math.max(1, Math.round(m.unload_in_s / 60))} minutes without a request`),
       m.waiting > 0 && el('small', {}, m.waiting === 1 ? '1 request waits' : `${m.waiting} requests wait`), m.error && el('small', { class: 'bad' }, `The last load failed: ${m.error}`),
-      m.progress && el('small', {}, `${m.progress.text}. ${progressText(m.progress)}`), m.progress && m.progress.percent !== null && el('progress', { max: 100, value: m.progress.percent })),
+      waits && el('small', {}, `${m.state === 'ready' ? 'One more copy waits for cards. ' : ''}${m.progress.text}`),
+      m.progress && !waits && el('small', {}, `${m.progress.text}. ${progressText(m.progress)}`), m.progress && !waits && m.progress.percent !== null && el('progress', { max: 100, value: m.progress.percent })),
     cell('Weights', m.quant), cell('KV cache', m.kv), cell('Context, tokens', m.context && number(m.context)),
     cell('Long chats at once', m.long_chats && el('span', {}, number(m.long_chats.count), el('small', {}, `of ${number(m.long_chats.tokens_each)} tokens`))),
     cell('KLD', m.kld === null ? null : String(m.kld)), cell('Tokens per second', m.speed && number(m.speed)), cell('Cards needed', m.cards_needed),
     cell('Memory now, GB', vram && number(vram, 1)), cell('Watts now', watts && number(watts)),
-    el('td', { class: 'act' }, buttons));
+    el('td', { class: 'act' }, waits && el('button', { type: 'button', onclick: () => act(() => cancelLoad(m)), ariaLabel: `Cancel the load of ${m.name}` }, 'Cancel'), buttons));
 }
 
 function showModels() {
@@ -430,10 +433,22 @@ async function load(m) {
     unloads = answer.unloads;
     text.className = unloads.length ? 'wait' : '';
     text.textContent = unloads.length ? unloadsText(unloads) : 'No other model must unload.';
-  }, e => { text.className = 'bad'; text.textContent = e.message; });
+  }, e => {
+    unloads = [];
+    const busy = ['slots_busy', 'gpus_locked'].includes(e.kind);
+    text.className = busy ? 'wait' : 'bad';
+    text.textContent = e.message + (busy ? '\n\nYou can press Load in any case. The page then shows if the load waits for the cards.' : '');
+  });
   await check();
   if (!await ask(`Load ${m.name}?`, el('div', {}, text, el('details', {}, el('summary', {}, 'Context, drafter, cards, copies'), fields.map(o => option(o, values, check)))), 'Load')) return;
-  await startLoad(m, values, unloads.map(u => u.id));
+  await startLoad(m, values, unloads.map(u => u.id), true);
+  $('models').scrollTop = 0;  // The model is at the top of the list now.
+}
+
+async function cancelLoad(m) {
+  const { result } = await call('models/cancel', { model: m.id });
+  await poll();
+  if (result === 'not_waiting') say(`${m.name} does not wait now. If it loads, press Unload to stop it.`);
 }
 
 async function unload(m) {
@@ -527,7 +542,7 @@ async function showOptions() {
 function showSettings() {
   const model = chosen();
   $('model').replaceChildren(...state.models.filter(m => m.available || m.id === settings().model).map(m =>
-    el('option', { value: m.id }, m.state === 'ready' ? m.name : `${m.name} (${m.state === 'unloaded' ? 'loads first' : STATES[m.state].toLowerCase()})`)));
+    el('option', { value: m.id }, m.state === 'ready' ? m.name : `${m.name} (${m.state === 'unloaded' ? 'loads first' : stateText(m).toLowerCase()})`)));
   $('model').value = model?.id ?? '';
   $('attach').hidden = !model?.images;
   if (!model?.images && pictures.length) { pictures = []; showPictures(); }
