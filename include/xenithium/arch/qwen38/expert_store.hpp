@@ -64,10 +64,9 @@ class ExpertStore {
  public:
   // shape: the load's MoE shape (moe_shape / model_moe_shape) for the fabric's cards.
   // Under its tp every card holds its span of every expert (kernels::moe_tp_layout of shape.spans), hot or cold together.
-  // FP8 experts (Config::fp8_experts): each card's blob packed straight from the checkpoint's per-expert tensors
-  // (pack_expert_fp8, kernels::fp8_expert_layout); TP only, no prepacked native blobs.
-  // int8 experts (Config::int8_experts): the same from pack_expert_i8 / kernels::i8_expert_layout; TP only; on two
-  // cards' equal halves also from prepacked native blobs (experts-LNN.w8r1.tp2).
+  // 8-bit experts (Config::w8_experts): each card's blob packed straight from the checkpoint's per-expert tensors
+  // (pack_expert_w8, w8_expert_layout); TP only; the int8 formats on two cards' equal halves also from prepacked native
+  // blobs (native_expert_file).
   ExpertStore(Fabric &fabric, const Config &cfg, const kernels::MoeShape &shape);
   ExpertStore(const ExpertStore &) = delete;
   ExpertStore &operator=(const ExpertStore &) = delete;
@@ -131,9 +130,8 @@ class ExpertStore {
   ExpertLayout lay_;
   bool tp_ = false;
   util::CardSpans spans_;                          // tp: every card's span of the expert columns (the shape's)
-  bool fp8_ = false, i8_ = false;                  // Config::fp8_experts / int8_experts
   std::vector<kernels::MoeBlobLayout> tp_lay_;     // tp, int4 experts: [card] the blob layout of its span
-  std::vector<kernels::Fp8ExpertLayout> fp8_lay_;  // tp, FP8 / int8 experts: [card] the same (i8: kernels::i8_expert_layout, the same sections)
+  std::vector<kernels::Fp8ExpertLayout> w8_lay_;   // tp, 8-bit experts: [card] the same (w8_expert_layout)
   std::vector<size_t> stride_;                     // [card] bytes per blob (expert_card_strides)
   int cards_ = 0, layers_ = 0, experts_ = 0, per_card_ = 0;
   std::vector<int> hot_;                 // [card][layer] hot count

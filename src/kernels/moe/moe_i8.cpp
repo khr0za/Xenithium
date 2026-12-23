@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · signed int8 routed experts (moe_i8.hpp): the decode slot pair, the moe_rows segment pair on W8A16 and
 // the moe_rows segment pair on W8A8. Compiled with -fp-model=precise (src/kernels/CMakeLists.txt).
 #include "xenithium/kernels/moe/moe_i8.hpp"
@@ -223,14 +224,6 @@ StepGrid dec_grid(const char *who, int shape, int &step_rows, int live, bool sha
 }
 
 }  // namespace
-
-MoeBlobLayout moe_i8_blob(int hidden, int inter, util::CardSpan span, size_t *stride) {
-  const I8ExpertLayout l = i8_expert_layout(hidden, inter, span);
-  MoeBlobLayout b;
-  b.gu_codes = l.gu_codes, b.dn_codes = l.dn_codes, b.gu_scales = l.gu_scales, b.dn_scales = l.dn_scales;
-  if (stride) *stride = l.stride;
-  return b;
-}
 
 sycl::event moe_i8_gate_up(sycl::queue &q, const MoeShape &s, int shape, int live, const bf16 *x, const MoeWeights &w, const MoeScratch &sc, int ksplit,
                            int step_rows, bool shared) {
