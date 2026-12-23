@@ -1,3 +1,4 @@
+// Changed by khr0za: Muse's sizes, and content keys over whole pictures.
 // Gate for the vision input's host side (xenithium/model/vision.hpp): smart_resize, the uint8 antialiased bicubic
 // resize against the reference image processor's output pixels (tests/data/vision/pp.json + <image>.<cap>.u8: its
 // pixel_values mapped back to 8-bit, exact), the normalisation + patch layout, the position / rotary tables, the same
@@ -9,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "xenithium/arch/muse_glimmer/vision.hpp"
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/model/vision.hpp"
 #include "xenithium/util/json.hpp"
@@ -251,10 +253,27 @@ void threads_cases() {
   }
 }
 
+// Muse Glimmer 1.5: the sizes of Transformers' image processor (28-pixel cells, 1,337 tokens), and its patch order.
+void muse_cases() {
+  namespace mg = xenithium::arch::muse_glimmer;
+  struct Size {
+    int w, h, want_w, want_h;
+  };
+  for (const Size z : {Size{1280, 800, 1260, 784}, {1600, 1064, 1232, 812}, {1000, 700, 1008, 700}, {2560, 1080, 1568, 644}, {780, 1688, 700, 1484}}) {
+    int h = 0, w = 0;
+    mg::smart_resize(z.h, z.w, 28, 1337, h, w);
+    CHECK(w == z.want_w && h == z.want_h, "muse %dx%d -> %dx%d, the reference has %dx%d", z.w, z.h, w, h, z.want_w, z.want_h);
+  }
+  const mg::PatchOrder o = mg::patch_order(40, 70, 32);  // windows of 32x32, 32x32, 32x6, 8x32, 8x32, 8x6
+  CHECK((o.windows == std::vector<int32_t>{0, 1024, 2048, 2240, 2496, 2752, 2800}), "muse: %zu window marks", o.windows.size());
+  CHECK(o.source[32] == 70 && o.source[1024] == 32 && o.slot[70] == 32, "muse: a window's rows follow each other");
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
   resize_cases();
+  muse_cases();
   threads_cases();
   const std::string data = XENITHIUM_SOURCE_DIR "/tests/data/vision";
   golden_cases(data, data, "pp.json");
