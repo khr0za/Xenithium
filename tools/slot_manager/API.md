@@ -214,6 +214,11 @@ The queue is fair between sessions: a session with many requests cannot hold bac
 ## Other calls
 
 - `GET /health`: `{"status": "ok"}`, no key.
+- **Tests on core5 and this server** keep out of each other's way with lock files in `/home/agents/asrock-llm/`:
+  - A test on some cards takes the lock of each slot that it touches, for example `flock --no-fork slot0.lock <command>`. Slot 2 is `slot2.lock`, and also `gpu4.lock`. The other slots stay in service.
+  - A test on all cards takes `gpu.lock`. Then no model can load anywhere.
+  - A loaded model holds the lock of its slot, and shares `gpu.lock`. So a test waits until the model unloads.
+  - The state shows such a slot as `external`, and `note` says which program has it. A program that takes no lock is also seen, when it holds more than 1 GiB on a card.
 - `POST /manager/reserve {"slots": [2, 3], "note": "training"}` keeps slots free of models. `POST /manager/release {"slots": [2, 3]}` ends that.
 - `GET /manager/status` is the same as `/manager/state`.
 

@@ -4,6 +4,21 @@
   "load_timeout_s": 1200,
   "base_port": 8011,
   "gpu_lock": "/home/agents/asrock-llm/gpu.lock",
+  "slot_locks": [
+    [
+      "/home/agents/asrock-llm/slot0.lock"
+    ],
+    [
+      "/home/agents/asrock-llm/slot1.lock"
+    ],
+    [
+      "/home/agents/asrock-llm/slot2.lock",
+      "/home/agents/asrock-llm/gpu4.lock"
+    ],
+    [
+      "/home/agents/asrock-llm/slot3.lock"
+    ]
+  ],
   "session_days": 14,
   "kv_store_dir": null,
   "max_waiting": 64,

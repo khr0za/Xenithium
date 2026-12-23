@@ -47,7 +47,7 @@ def main():
     with open(os.path.join(HERE, "models.json")) as f:
         config = json.load(f)
     tmp = tempfile.mkdtemp(prefix="mock-manager-")
-    config.update(server=[sys.executable, os.path.join(HERE, "mock_server.py")], pin=False, idle_minutes=A.idle_minutes, base_port=A.port + 11, gpu_lock=None)
+    config.update(server=[sys.executable, os.path.join(HERE, "mock_server.py")], pin=False, idle_minutes=A.idle_minutes, base_port=A.port + 11, gpu_lock=None, slot_locks=None)
     for spec in config["models"].values():
         spec.pop("server", None)
         if A.all_models:

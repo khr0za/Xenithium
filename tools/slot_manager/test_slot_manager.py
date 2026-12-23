@@ -390,7 +390,7 @@ class SlotManagerTest(unittest.TestCase):
     def test_real_models_file(self):
         """Each option has what the site needs, and each variant starts with its own flags."""
         with open(os.path.join(HERE, "models.json")) as f:
-            config = {**json.load(f), "pin": False, "gpu_lock": None}
+            config = {**json.load(f), "pin": False, "gpu_lock": None, "slot_locks": None}
         m = Manager(config, os.path.join(self.tmp, "real"))
         for i, spec in m.specs.items():
             for o in m.catalog.option_list(i):
@@ -498,6 +498,31 @@ class SlotManagerTest(unittest.TestCase):
             return True
         except BlockingIOError:
             return False
+
+    def test_slot_locks(self):
+        self.tearDown()
+        tmp = tempfile.mkdtemp()
+        paths = [os.path.join(tmp, f"slot{s}.lock") for s in range(4)]
+        self.boot(tmp=tmp, config_extra={"slot_locks": [[p] for p in paths]})
+        def lock(path):
+            p = subprocess.Popen(["flock", "--no-fork", "-w", "5", path, "sleep", "60"])
+            self.addCleanup(p.wait)
+            self.addCleanup(p.kill)
+            return p
+        test = lock(paths[0])
+        self.until(lambda: self.slots()[0] == "external")
+        self.assertIn(f"slot0.lock: PID {test.pid} (sleep", self.call("GET", "/manager/state")[1]["slots"][0]["note"])
+        self.assertEqual([self.chat(m)[1]["cards"] for m in "abc"], ["4,5", "2,3", "6,7"])  # The other slots stay in service.
+        self.assertEqual(self.call("POST", "/manager/load", {"model": "big", "confirm": True})[1]["error"]["type"], "slots_busy")
+        # A test that wants the slot of a loaded model waits until it unloads.
+        self.assertEqual(subprocess.run(["flock", "-n", paths[2], "true"]).returncode, 1)
+        self.call("POST", "/manager/unload", {"model": "a"})
+        self.assertEqual(subprocess.run(["flock", "-n", paths[2], "true"]).returncode, 0)
+        lock(self.m.gpu_lock_path)  # It cannot get the lock now, because models are loaded.
+        self.call("POST", "/manager/unload", {"model": "b"})
+        self.call("POST", "/manager/unload", {"model": "c"})
+        self.until(lambda: self.slots() == ["external"] * 4)
+        self.assertEqual(self.chat("a")[1]["error"]["type"], "gpus_locked")
 
     def test_port_in_use(self):
         with socket.create_server(("127.0.0.1", self.base_port)):

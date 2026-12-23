@@ -48,7 +48,7 @@ class Replica:
         self.draining = None  # Since when it takes no new requests.
         self.started = self.last_used = time.monotonic()
         self.inflight = self.tokens = 0  # The running requests, and the KV tokens that they can need.
-        self.healthy = True
+        self.healthy, self.locks = True, []
         self.keeps_sessions = False  # The engine has a KV store with session keys.
         self.kv, self.engine_slots, self.counters, self.rates = {}, ENGINE_SLOTS, None, {"answer": None, "prompt": None}
 
@@ -120,6 +120,7 @@ class Manager:
         self.card_cache = (0.0, {}, {})
         self.gpu_lock_path = config.get("gpu_lock")
         self.gpu_lock = None
+        self.slot_locks = config.get("slot_locks") or [[]] * 4  # The lock files of each slot. A test on some cards takes only theirs.
         self.reserved_file = os.path.join(self.run, "reserved.json")
         self.reserved = {}
         if os.path.exists(self.reserved_file):
@@ -287,6 +288,45 @@ class Manager:
             os.close(self.gpu_lock)
             self.gpu_lock = None
 
+    def take_slot_locks(self, slots):
+        """A model holds the locks of its slots alone, from its start until its server is gone."""
+        fds = []
+        for path in [p for s in slots for p in self.slot_locks[s]]:
+            fds.append(os.open(path, os.O_RDONLY | os.O_CREAT, 0o664))
+            try:
+                fcntl.flock(fds[-1], fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                self.free_locks(fds)
+                raise Refused(503, "slots_busy", f"another program holds {path}")
+        return fds
+
+    @staticmethod
+    def free_locks(fds):
+        while fds:
+            os.close(fds.pop())
+
+    @staticmethod
+    def lock_holder(path, kinds=("READ", "WRITE")):
+        """The PID of another process that holds this lock file, or None. This reads /proc/locks, so it does not take the lock."""
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        inode = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
+        with open("/proc/locks") as f:
+            for line in f:
+                _, kind, _, mode, pid, where, *_ = [*line.split(), *[""] * 7]
+                if (kind, where) == ("FLOCK", inode) and mode in kinds and int(pid) != os.getpid():
+                    return int(pid)
+        return None
+
+    def tested(self, slot):
+        """Why a test keeps this slot, or None."""
+        for path in self.slot_locks[slot]:
+            if pid := self.lock_holder(path):
+                return f"a test holds {os.path.basename(path)}: PID {self.holder(pid)}"
+        return None
+
     # ---- slots
 
     def live(self, model):
@@ -358,7 +398,7 @@ class Manager:
         return f"{pid} ({', '.join(about)})" if about else str(pid)
 
     def closed(self, slot):
-        return slot in self.reserved or slot in self.claims or slot in self.foreign()
+        return slot in self.reserved or slot in self.claims or slot in self.foreign() or self.tested(slot) is not None
 
     def pick_free(self, model, n):
         """A group of n slots that are free or already the model's own. None if there is no such group."""
@@ -678,11 +718,13 @@ class Manager:
                 if probe.connect_ex(("127.0.0.1", r.port)) == 0:
                     raise Refused(502, "load_failed", f"port {r.port} is in use by another process")
             cmd, env = self.command(r)
+            r.locks = self.take_slot_locks(slots)
             with open(f"{self.logs}/replica_{r.key}.log", "w") as log:
                 try:
                     r.proc = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=log,
                                               stderr=subprocess.STDOUT, start_new_session=True)
                 except OSError as e:
+                    self.free_locks(r.locks)
                     raise Refused(502, "load_failed", f"{model} did not start: {e}")
             pid = r.proc.pid
             for _ in range(100 if cmd[0] == "bwrap" else 0):  # stop_dp4.sh must stop the server, not only bwrap.
@@ -764,6 +806,7 @@ class Manager:
             return
         with self.lock:
             self.replicas.remove(r)
+            self.free_locks(r.locks)
             with contextlib.suppress(FileNotFoundError):
                 os.remove(self.pid_file(r))
             self.log(f"stopped {r.model} on slots {list(r.slots)}")
@@ -786,7 +829,7 @@ class Manager:
     def lower_power(self, slot):
         """The script skips a card that has the setting, or that a process has open. It finds that in /proc and does not open the card."""
         with self.lock:
-            if self.closing or slot in self.power_failed or self.on_slot(slot):
+            if self.closing or slot in self.power_failed or self.on_slot(slot) or self.tested(slot):
                 return
             self.power_lock.acquire()
         try:
@@ -960,6 +1003,7 @@ class Manager:
 
     def slot_status(self):
         foreign, now, out = self.foreign(), time.monotonic(), []
+        all_cards = self.lock_holder(self.gpu_lock_path, ("WRITE",)) if self.gpu_lock_path else None
         for s in ALL:
             r = self.on_slot(s)
             row = {"slot": s, "cards": [2 * s, 2 * s + 1], "socket": SOCKETS[s], "state": "free", "model": None, "claimed_by": self.claims.get(s),
@@ -975,6 +1019,10 @@ class Manager:
                 row.update(state="reserved", note=self.reserved[s])
             elif s in foreign:
                 row.update(state="external", note="cards held by PID " + ", ".join(map(self.holder, foreign[s])))
+            elif why := self.tested(s):
+                row.update(state="external", note=why)
+            elif all_cards:
+                row.update(state="external", note=f"a test holds all cards: PID {self.holder(all_cards)}")
             out.append(row)
         return out
 

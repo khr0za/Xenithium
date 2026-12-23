@@ -6,6 +6,7 @@ busy      all loaded models answer, and a chat for one more model gets a refusal
 session   a second turn with cached tokens on the same slot
 queue     20 streams on one copy: the last ones see their place
 confirm   a load on a busy slot: refusal, confirm, the running answer ends whole, then progress. Loads Qwen4 fp8-int8-v4
+models    Muse and Qwen3.8, one after the other
 drafter   Qwen4 with the drafter off
 copies    two copies of Qwen4, and each of two sessions stays on its slot
 unload    unload with a running answer, then all, and no card is open
@@ -26,7 +27,7 @@ RUN = os.path.join(HERE, "run-manager")
 FOUR = ["qwen4-35b:fp8-bf16", "qwen4-35b:fp8-int8", "muse-1.5:w8-bf16", "qwen38-27b:w8-bf16"]
 BF16, INT8, MUSE, Q38 = FOUR
 V4 = "qwen4-35b:fp8-int8-v4"
-LIMITS = {"four": 420, "busy": 60, "session": 90, "queue": 120, "confirm": 240, "drafter": 180, "copies": 240, "unload": 120}
+LIMITS = {"four": 420, "busy": 60, "session": 90, "queue": 120, "confirm": 240, "models": 300, "drafter": 180, "copies": 240, "unload": 120}
 STORY = "Write a story of about 900 words about a lighthouse."
 
 ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -229,6 +230,15 @@ def step_four():
             say("   slot", s["slot"], s["state"], s["model"], "kv", s["kv"], "unload in", s["unload_in_s"], "s")
 
 
+def step_models():
+    """The dense models one after the other, on a slot that the test may use."""
+    for m in (MUSE, Q38):
+        if load(m):
+            word(m)
+            if not A.mock:
+                own_cards()
+
+
 def step_busy():
     ready = [s["model"] for s in slots() if s["state"] == "ready"]
     if any(s["state"] == "free" for s in slots()):
@@ -345,7 +355,7 @@ def start():
         config = json.load(f)
     config.update(gpu_lock="", base_port=A.port + 11)
     if A.mock:
-        config.update(server=[sys.executable, os.path.join(HERE, "mock_server.py")], pin=not A.no_pin)
+        config.update(server=[sys.executable, os.path.join(HERE, "mock_server.py")], pin=not A.no_pin, slot_locks=None)
         for s in config["models"].values():
             s.pop("server", None)
             s.update(path=HERE, env={"MOCK_LOAD_S": "4", "MOCK_TOK_S": "25", "MOCK_STORE": os.path.join(RUN, "mock-store")}, load_s=4)
