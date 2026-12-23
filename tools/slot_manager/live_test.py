@@ -88,11 +88,30 @@ def server_pids():
             for i, s in enumerate(call("GET", "/manager/status")[1]["slots"]) if "pid" in s}
 
 
+VRAM = r"""
+import glob, sys
+best = {}
+for p in glob.glob(f"/proc/{sys.argv[1]}/fdinfo/*"):
+    try:
+        d = dict(l.split(":", 1) for l in open(p).read().splitlines() if ":" in l)
+    except OSError:
+        continue
+    if "drm-resident-vram0" in d:
+        k = d["drm-pdev"].strip(), d["drm-client-id"].strip()
+        best[k] = max(best.get(k, 0), int(d["drm-resident-vram0"].split()[0]))
+cards = {}
+for (pdev, _), kib in best.items():
+    cards[pdev] = cards.get(pdev, 0) + kib
+print(", ".join(f"{c} {k / 2**20:.2f} GiB" for c, k in sorted(cards.items())))
+"""  # the driver's own count, so no sensor read
+
+
 def servers():
     """Peak resident memory and the open cards of each model server, and the load times from the manager's log."""
     nodes = ssh("for d in /sys/bus/pci/drivers/xe/0000:*/drm/renderD*; do basename $d; done").split()  # in PCI order
     for i, (model, pid) in server_pids().items():
         print("peak RAM", model, ssh(f"grep VmHWM /proc/{pid}/status", check=False), flush=True)
+        print("card memory now", model, ssh(f"python3 -I -c {shlex.quote(VRAM)} {pid}", check=False), flush=True)
         name, *cards = ssh(f"cat /proc/{pid}/comm; ls -l /proc/{pid}/fd | grep -o 'renderD.*' | sort -u", check=False).split()
         good = name.startswith("xenithium") and cards == sorted(nodes[2 * i:2 * i + 2])
         print("PASS" if good else "FAIL", f"slot {i}, {name} {pid} has only its own cards open: {cards}", flush=True)
