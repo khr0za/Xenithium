@@ -5,7 +5,11 @@ set -euo pipefail
 NEW=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 SERVE=$1
 . "$NEW/local.env"
-: "${SERVICE:?local.env must name the systemd service, for example SERVICE=\"llm-slots\"}"
+if [ -z "${SERVICE:-}" ]; then
+  unit=$(grep -lF -- "$SERVE/" /etc/systemd/system/*.service 2>/dev/null | head -1)  # the service that runs from this folder now
+  echo "nothing changed: local.env has no SERVICE. Add this line to the local.env beside deploy.sh:" >&2
+  echo "SERVICE=\"$(basename "${unit:-llm-slots}" .service)\"" >&2; exit 1
+fi
 curl -sf -m 5 -H @<(printf 'Authorization: Bearer %s' "$(cat "$KEY_FILE")") http://127.0.0.1:8000/manager/state | python3 -I -c '
 import json, sys
 s = json.load(sys.stdin)
