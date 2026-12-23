@@ -4388,6 +4388,10 @@ void BatchEngine::loop() {
           cohort_max_id_ = max_pf_id;
         }
       }
+      const auto rank_now = clock::now();
+      auto prompt_rank = [&](const Req &r) {
+        return static_cast<double>(r.prompt.size() - r.prefilled) - cfg_.prefill_age_rows_s * dsec(rank_now - r.t_admit).count();
+      };
       for (size_t i = 0; i < active_.size(); ++i) {
         const Req &r = *active_[i];
         if (r.prefilled == r.prompt.size()) continue;
@@ -4395,7 +4399,7 @@ void BatchEngine::loop() {
         if (best == active_.size()) best = i;
         else {
           const Req &b = *active_[best];
-          const size_t lr = r.prompt.size() - r.prefilled, lb = b.prompt.size() - b.prefilled;
+          const double lr = prompt_rank(r), lb = prompt_rank(b);
           if (lr < lb || (lr == lb && r.t_admit < b.t_admit)) best = i;
         }
       }
@@ -4649,6 +4653,8 @@ void BatchEngine::loop() {
       static const double env_pf_share = util::env_real_or("XEN_PREFILL_SHARE", 0.0);
       double pf_share = cfg_.prefill_share > 0 && cfg_.prefill_share < 1 ? cfg_.prefill_share : env_pf_share;
       if (cfg_.itl_guard && !(pf_share > 0 && pf_share < 1)) pf_share = 0.5;
+      if (cfg_.prefill_share_max > pf_share && n_decoding > 0)  // each session gets its part: those that wait and those that decode
+        pf_share = std::clamp(static_cast<double>(pf_waiting) / (pf_waiting + n_decoding), pf_share, cfg_.prefill_share_max);
       const bool pf_shared = pf_decoding && pf_share > 0 && pf_share < 1;
       const bool pf_waiting_now = pf_pend_.active || best < active_.size();
       const auto pf_now = clock::now();

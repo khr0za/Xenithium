@@ -685,6 +685,10 @@ struct BatchConfig {
   // floor via prefill_share (default 0.50 when itl_guard is on), and attribute decode gaps above itl_gap_warn_ms.
   bool itl_guard = false;
   double prefill_share = 0.0;       // (0, 1); 0 = XEN_PREFILL_SHARE env, else 0.50 when itl_guard is on
+  // Above prefill_share: with W prompts waiting and D requests decoding the share is W / (W + D), between the two.
+  double prefill_share_max = 0.0;
+  // The prompt with the fewest tokens left is read first; each second that a prompt waits counts as this many tokens less.
+  double prefill_age_rows_s = 0.0;
   int itl_max_prefill_rows = 1024;  // hard single-call row cap while others decode when itl_guard is on
   double itl_gap_warn_ms = 200.0;   // GapWarnings ITL attribution threshold in ms (0 = off)
 };
