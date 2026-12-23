@@ -15,7 +15,7 @@ greedy tokens with top-20 log-probs into REF/served.json, `hf --force` scores ex
 (IMAGE.forced.npy), and `score` without a server gives KLD(P_ref || P_server) in nats per token. Before the forced
 run, `score` takes the rows up to the first token that differs from the reference's own.
 
-The text model runs in bf16 on the fp32 tower's rows; its head is applied in fp32 (bf16 logits near 10 are 1/16 apart).
+The text model calculates in fp32 on its bf16 weights and the fp32 tower's rows.
 --trust-remote-code runs the Python files of the model folder: read them first. Qwen4 needs it for its processor.
 """
 import argparse
@@ -88,6 +88,10 @@ def bf16_through_fp32():
 
     def fast_linear(x, w, bias=None):
         nonlocal buffer
+        if x.dtype == torch.float32 and w.dtype == bf16:  # the text model in fp32 (text_in_fp32): bf16 weights, no rounding of the result
+            if buffer.numel() < w.numel():
+                buffer = torch.empty(w.numel())
+            return linear(x, buffer[: w.numel()].view(w.shape).copy_(w), None if bias is None else bias.float())
         if x.dtype != bf16 or w.dtype != bf16 or x.numel() == x.shape[-1]:
             return linear(x, w, bias)
         if buffer.numel() < w.numel():
@@ -108,6 +112,18 @@ def bf16_through_fp32():
         return sdpa(q.float(), k.float(), v.float(), attn_mask=attn_mask, **kw).to(bf16)
 
     F.linear, F.conv1d, F.scaled_dot_product_attention = fast_linear, fast_conv1d, fast_sdpa
+
+
+def text_in_fp32(model):
+    """The text model calculates in fp32 on its bf16 weights: its embeddings come out in fp32, and its convolutions, which round
+    their input to their weights' type, get fp32 weights. In bf16 the rounding alone moves Qwen4's answers by 0.1 nats."""
+    import torch
+
+    for m in model.modules():
+        if isinstance(m, torch.nn.Embedding):
+            m.register_forward_hook(lambda m, args, out: out.float())
+        elif isinstance(m, torch.nn.Conv1d):
+            m.float()
 
 
 class Reference:
@@ -146,6 +162,7 @@ class Reference:
             muse.get_vision_interpolation_indices_and_weights = lambda grid, **kw: taps(grid[:, [0, 2, 1]], **kw)
         t = time.time()
         self.m = AutoModelForImageTextToText.from_pretrained(a.model, dtype=torch.bfloat16, device_map=None, trust_remote_code=False).eval()
+        text_in_fp32(self.m.model.language_model)
         rounded = [n for n, b in self.m.named_buffers() if b.dtype == torch.bfloat16]
         say(f"loaded in {time.time() - t:.0f} s; buffers in bf16: {rounded or 'none'}")
         self.towers = {torch.bfloat16: {n: c for n, c in self.m.model.named_children() if n in VISION}}
