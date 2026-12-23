@@ -16,6 +16,7 @@ ap.add_argument("--host", help="core5's address for the API (default: its LAN ad
 ap.add_argument("--port", type=int, default=8000)
 ap.add_argument("--serve", default="/home/agents/asrock-llm/serve")
 ap.add_argument("--lock", default="/home/agents/asrock-llm/gpu.lock")
+ap.add_argument("--lock4", default="/home/agents/asrock-llm/gpu4.lock", help="the lock of card 4, taken after --lock. context does not take it")
 ap.add_argument("--models", default="qwen4-35b,muse-1.5")
 ap.add_argument("--other", help="idle: a second computer that also asks for an answer, through `coordinator run`")
 ap.add_argument("--wait", type=int, default=0, help="seconds to wait for gpu.lock. The 10 minutes start when the step gets it")
@@ -129,16 +130,22 @@ def start(**change):
         "for m,v in o.pop('context',{}).items(): c['models'][m]['context']=v\n"
         "c.update(o); json.dump(c,open(sys.argv[3],'w'))") +
         f" {A.serve}/models.json {shlex.quote(over)} {A.serve}/run-manager/live_models.json")
-    PID = ssh(f"cd {A.serve}; : >logs/manager.log; PORT={A.port} setsid nohup flock --no-fork -w {A.wait} -E 75 {A.lock} timeout {A.hold} "
+    PID = ssh(f"cd {A.serve}; : >logs/manager.log; PORT={A.port} setsid nohup flock --no-fork -w {A.wait} -E 75 {A.lock} "
+              + ("" if A.step == "context" else f"flock --no-fork -w 300 -E 75 {A.lock4} ") + f"timeout {A.hold} "
               "./start_manager.sh run-manager/live_models.json >logs/manager.log 2>&1 </dev/null & echo $!")
-    print(f"PID {PID} on core5 waits for gpu.lock, {A.wait} s at most", flush=True)
-    end = time.time() + A.wait + 30
+    print(f"PID {PID} on core5 waits for the lock, {A.wait} s at most", flush=True)
+    end = time.time() + A.wait + 330
     while time.time() < end:
         time.sleep(3)
         try:
             KEY = ssh('cat "${KEY_FILE:-$HOME/.config/asrock-llm/api.key}"', check=False)
             if KEY and call("GET", "/manager/status", timeout=5)[0] == 200:
                 BEGAN = time.time()
+                # context uses cards 0 and 1 only. A reservation stays in a file, so each step sets its own.
+                keep = [1, 2, 3] if A.step == "context" else []
+                call("POST", "/manager/release", {"slots": [0, 1, 2, 3]})
+                if keep and call("POST", "/manager/reserve", {"slots": keep, "note": "not for this test"})[0] != 200:
+                    sys.exit("FAIL: cannot reserve the other slots")
                 return print(time.strftime("%H:%M:%SZ", time.gmtime()), "manager runs:", slots(), flush=True)
         except (OSError, subprocess.SubprocessError):
             pass
@@ -148,6 +155,11 @@ def start(**change):
 
 
 def stop():
+    if KEY:
+        try:
+            call("POST", "/manager/release", {"slots": [0, 1, 2, 3]}, timeout=10)
+        except OSError:
+            pass
     # SIGTERM stops the manager, which stops its model servers first. A step that still waits for the lock leaves the queue.
     if PID:
         ssh(f"kill {PID} 2>/dev/null; for i in $(seq 100); do kill -0 {PID} 2>/dev/null || break; sleep 1; done", check=False)
