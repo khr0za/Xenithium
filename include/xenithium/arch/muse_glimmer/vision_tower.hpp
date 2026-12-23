@@ -2,10 +2,9 @@
 // 14 x 14 patches, every 4th block (and the last) attends the whole image, the others windows of 32 x 32 patches; then 2 x 2
 // patches folded into the channels, a two-layer adapter and the projection to the text model's width.
 //
-// The hidden states stay in window order (vision.hpp, PatchOrder) from the first layer to the last. An image of at least two
-// slices of kMinSliceRows patches is cut by rows over the cards, as arch::VisionTower does: each card runs its own rows, and
-// before the attention the cards copy each other the k / v rows that they need (every row for a whole-image layer, the
-// window that a cut divides for the others). The last step runs on the first card, which copies the rows to the others.
+// The hidden states stay in window order (vision.hpp, PatchOrder) from the first layer to the last. An image runs on one card,
+// and each card can have one: cut over two cards, the copies of the k / v rows took longer than the work they saved (on two
+// B70s, 5,040 patches: 640 ms on both, 320 ms on one). The last step copies the rows to the other cards.
 //
 // The blocks' weights stay in host RAM and come to the cards one after the other (arch::BlockStream).
 //
@@ -36,20 +35,19 @@ class Tower final : public ImageTower {
   Tower &operator=(const Tower &) = delete;
   ~Tower() override;
 
-  static constexpr int kMinSliceRows = 16384;
-  // Bytes on each card of `cards` (weights + scratch).
-  static size_t bytes_on(const VisionConfig &vc, int max_patches, int cards);
+  // Bytes on each card (weights + scratch).
+  static size_t bytes_on(const VisionConfig &vc, int max_patches);
 
   bool resize(const util::Image &img, int64_t max_pixels, util::Image &out, std::string &err) const override;
   void patchify(std::span<const util::Image> frames, model::VisionInput &out) const override;
 
-  // One image at a time. encode_advance runs whole units: the embedding, a block, the merge.
-  [[nodiscard]] bool can_begin(int) const override { return !job_; }
+  // encode_advance runs whole units: the embedding, a block, the merge.
+  [[nodiscard]] bool can_begin(int) const override { return free_card() < cards_.size(); }
   void encode_begin(const model::VisionInput &in, const std::vector<void *> &dst, uint64_t tag) override;
   [[nodiscard]] bool encode_advance(double budget_ms) override;
   [[nodiscard]] std::vector<Finished> take_finished() override;
   void encode_drop() override;
-  [[nodiscard]] int encodes_under_way() const override { return job_ ? 1 : 0; }
+  [[nodiscard]] int encodes_under_way() const override { return static_cast<int>(jobs_.size()); }
 
  private:
   struct Card;
@@ -60,9 +58,9 @@ class Tower final : public ImageTower {
   void prepare_linears();
   void *device_alloc(size_t c, size_t bytes);
   void wait_cards();
-  Block block_on(size_t i, int layer);
-  // Rows [first, last) of `rows_of(card)`: each card copies the part it owns to the other cards' (the engine's peer copies).
-  void share_rows(const Job &j, int first, int last);
+  Block block_at(const char *bytes) const;  // its tensors in a block's bytes
+  [[nodiscard]] size_t free_card() const;   // cards_.size(): none
+  void unit(Job &j);
   void embed(Job &j);
   void block(Job &j, int layer);
   void merge(Job &j);
@@ -73,7 +71,7 @@ class Tower final : public ImageTower {
   std::vector<std::unique_ptr<Card>> cards_;
   std::vector<void *> owned_;
   std::unique_ptr<BlockStream> stream_;
-  std::unique_ptr<Job> job_;
+  std::vector<std::unique_ptr<Job>> jobs_;  // one per card at most
   std::vector<Finished> finished_;
 };
 

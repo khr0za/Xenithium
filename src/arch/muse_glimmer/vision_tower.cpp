@@ -26,7 +26,6 @@ namespace {
 using Clock = std::chrono::steady_clock;
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
-constexpr int kSliceAlign = 16;  // a cut between the cards at a multiple of these rows
 constexpr size_t kAllocSlack = 4096;
 
 struct Linears {
@@ -45,59 +44,30 @@ Linears linears_of(const VisionConfig &v) {
           .projection = {.n = v.text_hidden, .k = P, .lda = P, .ldo = v.text_hidden}};
 }
 
-int cards_for(int patches, int cards) { return patches >= cards * Tower::kMinSliceRows ? cards : 1; }
-
-// The most rows one card runs over every image of up to max_patches patches.
-int slice_rows_max(int max_patches, int cards) {
-  if (cards == 1) return max_patches;
-  const int whole = std::min(max_patches, cards * Tower::kMinSliceRows - 1);
-  return std::max(whole, max_patches / cards + 2 * kSliceAlign);
-}
-
-// The buffers of one card: rows = its slice's, patches = the image's.
+// The buffers of one card, for an image of n patches.
 struct Sizes {
-  size_t hidden = 0;   // [rows][hidden]: x twice, the norm's output, q, the attention's output
-  size_t kv = 0;       // [patches][2 x hidden]
-  size_t mlp = 0;      // [rows][max(inter, 3 x hidden)]
-  size_t patches = 0;  // [rows][patch_dim]
+  size_t hidden = 0;   // [n][hidden]: x twice, the norm's output, q, the attention's output
+  size_t kv = 0;       // [n][2 x hidden]
+  size_t mlp = 0;      // [n][max(inter, 3 x hidden)]
+  size_t patches = 0;  // [n][patch_dim]
   size_t rope = 0;     // each of cos / sin
-  size_t pos = 0;      // each of the table's rows and weights: [rows][4]
-  size_t slots = 0;    // [patches] int32
+  size_t pos = 0;      // each of the table's rows and weights: [n][4]
+  size_t slots = 0;    // [n] int32
   size_t merged = 0, adapter = 0;  // [tokens][merged]; each of two [tokens][projector]
   [[nodiscard]] size_t total() const { return 5 * hidden + kv + mlp + patches + 2 * rope + 2 * pos + slots + merged + 2 * adapter + 18 * kAllocSlack; }
 };
-Sizes sizes_of(const VisionConfig &v, int max_patches, int cards) {
-  const size_t r = static_cast<size_t>(slice_rows_max(max_patches, cards)), n = static_cast<size_t>(max_patches), H = static_cast<size_t>(v.hidden);
+Sizes sizes_of(const VisionConfig &v, int max_patches) {
+  const size_t n = static_cast<size_t>(max_patches), H = static_cast<size_t>(v.hidden);
   const size_t tokens = n / static_cast<size_t>(v.merge * v.merge);
-  return {.hidden = r * H * 2,
+  return {.hidden = n * H * 2,
           .kv = n * 2 * H * 2,
-          .mlp = r * static_cast<size_t>(std::max(v.inter, 3 * v.hidden)) * 2,
-          .patches = r * static_cast<size_t>(v.patch_dim()) * 2,
-          .rope = r * static_cast<size_t>(v.head_dim() / 2) * 4,
-          .pos = r * 4 * 4,
+          .mlp = n * static_cast<size_t>(std::max(v.inter, 3 * v.hidden)) * 2,
+          .patches = n * static_cast<size_t>(v.patch_dim()) * 2,
+          .rope = n * static_cast<size_t>(v.head_dim() / 2) * 4,
+          .pos = n * 4 * 4,
           .slots = n * 4,
           .merged = tokens * static_cast<size_t>(v.merged) * 2,
           .adapter = tokens * static_cast<size_t>(v.projector) * 2};
-}
-
-// Where a block's tensors are in its bytes.
-struct BlockLayout {
-  std::array<size_t, 4> norms;  // fp32 [hidden]: norm 1's gain and bias, norm 2's
-  std::array<size_t, 4> attn_w, attn_b;  // q, k, v, proj
-  size_t fc1_w, fc1_b, fc2_w, fc2_b;
-  size_t bytes = 0;
-};
-BlockLayout block_layout(const VisionConfig &v) {
-  BlockLayout b{};
-  BlockPlaces places;
-  const auto take = [&](size_t bytes) { return places.take(bytes); };
-  const size_t H = static_cast<size_t>(v.hidden), I = static_cast<size_t>(v.inter);
-  for (size_t &at : b.norms) at = take(H * 4);
-  for (size_t &at : b.attn_w) at = take(H * H * 2);
-  for (size_t &at : b.attn_b) at = take(H * 2);
-  b.fc1_w = take(I * H * 2), b.fc1_b = take(I * 2), b.fc2_w = take(H * I * 2), b.fc2_b = take(H * 2);
-  b.bytes = places.bytes();
-  return b;
 }
 
 size_t weight_bytes(const VisionConfig &v) {
@@ -145,20 +115,18 @@ struct Tower::Card {
 };
 
 struct Tower::Job {
+  size_t card = 0;
   const model::VisionInput *in = nullptr;
   std::vector<void *> dst;
   uint64_t tag = 0;
   PatchOrder order;
   PatchTables tables;
-  std::vector<int> cut;  // card i runs rows [cut[i], cut[i + 1])
-  int next = -1;         // -1 the embedding, then the blocks, then the merge
+  int next = -1;  // -1 the embedding, then the blocks, then the merge
   EncodeTimes times{};
   double built0_ms = 0;
-  [[nodiscard]] size_t used() const { return cut.size() - 1; }
-  [[nodiscard]] int rows(size_t i) const { return cut[i + 1] - cut[i]; }
 };
 
-size_t Tower::bytes_on(const VisionConfig &vc, int max_patches, int cards) { return weight_bytes(vc) + sizes_of(vc, max_patches, cards).total(); }
+size_t Tower::bytes_on(const VisionConfig &vc, int max_patches) { return weight_bytes(vc) + sizes_of(vc, max_patches).total(); }
 
 Tower::Tower(Fabric &fab, const model::Checkpoint &ck, const VisionConfig &vc, int max_patches) : fab_(fab), vc_(vc), max_patches_(max_patches) {
   for (size_t c = 0; c < fab.size(); ++c) cards_.push_back(std::make_unique<Card>());
@@ -239,9 +207,8 @@ void Tower::load_weights(const model::Checkpoint &ck) {
   matrix("model.vision_projection.weight", int64_t{vc_.text_hidden} * P, [](Card &C) -> bf16 *& { return C.projection; });
 }
 
-Tower::Block Tower::block_on(size_t i, int layer) {
+Tower::Block Tower::block_at(const char *w) const {
   const BlockLayout at = block_layout(vc_);
-  const char *w = stream_->bring(i, layer);
   const auto norm = [&](size_t k) { return reinterpret_cast<const float *>(w + at.norms[k]); };
   const auto words = [&](size_t where) { return reinterpret_cast<const bf16 *>(w + where); };
   Block b{.n1g = norm(0), .n1b = norm(1), .n2g = norm(2), .n2b = norm(3), .attn_w = {}, .attn_b = {},
@@ -251,7 +218,7 @@ Tower::Block Tower::block_on(size_t i, int layer) {
 }
 
 void Tower::alloc_scratch() {
-  const Sizes s = sizes_of(vc_, max_patches_, static_cast<int>(cards_.size()));
+  const Sizes s = sizes_of(vc_, max_patches_);
   const float scale = 1.0f / std::sqrt(static_cast<float>(vc_.head_dim()));
   for (size_t c = 0; c < cards_.size(); ++c) {
     Card &C = *cards_[c];
@@ -265,8 +232,6 @@ void Tower::alloc_scratch() {
     C.scale = floats(kAllocSlack);
     fab_.compute(c).memcpy(C.scale, &scale, sizeof scale).wait();
   }
-  if (cards_.size() > 1)  // the other cards copy their rows into these
-    for (size_t c = 0; c < cards_.size(); ++c) fab_.ready_for_peer_copies(c, cards_[c]->kv);
 }
 
 // oneDNN's kernels for every row count an image can give, made at load (as VisionTower::prepare_linears).
@@ -281,8 +246,8 @@ void Tower::prepare_linears() {
     for (size_t c = 0; c < cards_.size(); ++c)
       threads.emplace_back([&, c] {
         try {
-          k::vit_linear_prepare(fab_.compute(c), trunk, slice_rows_max(max_patches_, static_cast<int>(cards_.size())));
-          if (c == 0) k::vit_linear_prepare(fab_.compute(c), merger, max_patches_ / (vc_.merge * vc_.merge));
+          k::vit_linear_prepare(fab_.compute(c), trunk, max_patches_);
+          k::vit_linear_prepare(fab_.compute(c), merger, max_patches_ / (vc_.merge * vc_.merge));
         } catch (...) {
           errors[c] = std::current_exception();
         }
@@ -305,84 +270,78 @@ bool Tower::resize(const util::Image &img, int64_t max_pixels, util::Image &out,
 
 void Tower::patchify(std::span<const util::Image> frames, model::VisionInput &out) const { muse_glimmer::patchify(vc_, frames[0], out); }
 
+size_t Tower::free_card() const {
+  for (size_t c = 0; c < cards_.size(); ++c)
+    if (std::ranges::none_of(jobs_, [c](const auto &j) { return j->card == c; })) return c;
+  return cards_.size();
+}
+
 void Tower::encode_begin(const model::VisionInput &in, const std::vector<void *> &dst, uint64_t tag) {
-  if (job_) throw std::logic_error("muse vision tower: an encode is under way");
-  const int n = in.patches_n(), used = cards_for(n, static_cast<int>(cards_.size()));
+  const int n = in.patches_n();
+  if (!can_begin(n)) throw std::logic_error("muse vision tower: every card has an encode under way");
   if (n < 1 || n > max_patches_) throw std::invalid_argument("muse vision tower: " + std::to_string(n) + " patches (at most " + std::to_string(max_patches_) + ")");
   auto j = std::make_unique<Job>();
+  j->card = free_card();
   j->in = &in, j->dst = dst, j->tag = tag;
   j->order = patch_order(in.gh, in.gw, vc_.side);
   j->tables = patch_tables(vc_, in.gh, in.gw, j->order);
-  for (int i = 0; i < used; ++i) j->cut.push_back(static_cast<int>(int64_t{n} * i / used / kSliceAlign * kSliceAlign));
-  j->cut.push_back(n);
-  j->times.cards = used;
+  j->times.cards = 1;
   j->built0_ms = k::vit_build_totals().ms;
-  job_ = std::move(j);
+  jobs_.push_back(std::move(j));
+}
+
+void Tower::unit(Job &j) {
+  if (j.next < 0) embed(j);
+  else if (j.next < vc_.layers) block(j, j.next);
+  else merge(j);
+  ++j.next;
 }
 
 bool Tower::encode_advance(double budget_ms) {
-  if (!job_) throw std::logic_error("muse vision tower: encode_advance without an encode under way");
+  if (jobs_.empty()) throw std::logic_error("muse vision tower: encode_advance without an encode under way");
   const auto t0 = Clock::now();
-  Job &j = *job_;
-  ++j.times.parts;
-  for (;;) {
+  const auto over = [&](const auto &j) { return j->next > vc_.layers; };
+  while (!std::ranges::all_of(jobs_, over)) {
     const auto unit_t0 = Clock::now();
-    if (j.next < 0) embed(j);
-    else if (j.next < vc_.layers) block(j, j.next);
-    else merge(j);
-    if (++j.next > vc_.layers) break;
+    for (const auto &j : jobs_)  // the host queues one card's unit while the others run theirs
+      if (!over(j)) unit(*j);
     if (budget_ms <= 0) continue;
-    wait_cards();  // a part ends with the cards idle, and the unit's time says whether another one fits
-    if (ms_since(t0) + ms_since(unit_t0) > budget_ms) {
-      j.times.total_ms += ms_since(t0);
-      return false;
-    }
+    wait_cards();  // a part ends with the cards idle, and the units' time says whether others fit
+    if (ms_since(t0) + ms_since(unit_t0) > budget_ms) break;
   }
-  j.times.total_ms += ms_since(t0);
-  j.times.build_ms = k::vit_build_totals().ms - j.built0_ms;
-  finished_.push_back({.tag = j.tag, .times = j.times});
-  job_.reset();
-  return true;
+  const double part_ms = ms_since(t0);
+  for (const auto &j : jobs_) {
+    j->times.total_ms += part_ms, ++j->times.parts;
+    if (!over(j)) continue;
+    j->times.build_ms = k::vit_build_totals().ms - j->built0_ms;
+    finished_.push_back({.tag = j->tag, .times = j->times});
+  }
+  std::erase_if(jobs_, over);
+  return jobs_.empty();
 }
 
 std::vector<ImageTower::Finished> Tower::take_finished() { return std::exchange(finished_, {}); }
 
 void Tower::encode_drop() {
-  if (!job_) return;
+  if (jobs_.empty()) return;
   wait_cards();
-  job_.reset();
-}
-
-void Tower::share_rows(const Job &j, int first, int last) {
-  const size_t row_words = static_cast<size_t>(2) * vc_.hidden, n = j.used();
-  wait_cards();
-  const auto t0 = Clock::now();
-  for (size_t i = 0; i < n; ++i) {
-    const int a = std::max(first, j.cut[i]), b = std::min(last, j.cut[i + 1]);
-    if (a >= b) continue;
-    const size_t at = static_cast<size_t>(a) * row_words, bytes = static_cast<size_t>(b - a) * row_words * 2;
-    for (size_t d = 1; d < n; ++d) fab_.compute(i).memcpy(cards_[(i + d) % n]->kv + at, cards_[i]->kv + at, bytes);
-  }
-  wait_cards();
-  job_->times.exchange_ms += ms_since(t0);
+  jobs_.clear();
 }
 
 void Tower::embed(Job &j) {
-  const size_t half = static_cast<size_t>(vc_.head_dim() / 2), pd = static_cast<size_t>(vc_.patch_dim());
-  for (size_t i = 0; i < j.used(); ++i) {
-    Card &C = *cards_[i];
-    sycl::queue &q = fab_.compute(i);
-    const size_t at = static_cast<size_t>(j.cut[i]), rows = static_cast<size_t>(j.rows(i));
-    q.memcpy(C.patches, j.in->patches.data() + at * pd, rows * pd * 2);
-    q.memcpy(C.pos_idx, j.tables.pos_idx.data() + at * 4, rows * 4 * 4);
-    q.memcpy(C.pos_w, j.tables.pos_w.data() + at * 4, rows * 4 * 4);
-    q.memcpy(C.cos, j.tables.cos.data() + at * half, rows * half * 4);
-    q.memcpy(C.sin, j.tables.sin.data() + at * half, rows * half * 4);
-    if (i == 0) q.memcpy(C.slots, j.tables.merge.data(), j.tables.merge.size() * 4);
-    k::vit_linear(q, j.rows(i), linears_of(vc_).embed, C.patches, C.patch_w, nullptr, nullptr, C.x[1]);
-    add_positions(q, j.rows(i), vc_.hidden, C.pos_table, C.pos_idx, C.pos_w, C.x[1]);
-    k::vit_layer_norm(q, j.rows(i), vc_.hidden, C.x[1], C.pre_g, C.pre_b, static_cast<float>(vc_.eps), C.x[0]);
-  }
+  const size_t half = static_cast<size_t>(vc_.head_dim() / 2), n = static_cast<size_t>(j.in->patches_n());
+  const int rows = j.in->patches_n();
+  Card &C = *cards_[j.card];
+  sycl::queue &q = fab_.compute(j.card);
+  q.memcpy(C.patches, j.in->patches.data(), n * static_cast<size_t>(vc_.patch_dim()) * 2);
+  q.memcpy(C.pos_idx, j.tables.pos_idx.data(), n * 4 * 4);
+  q.memcpy(C.pos_w, j.tables.pos_w.data(), n * 4 * 4);
+  q.memcpy(C.cos, j.tables.cos.data(), n * half * 4);
+  q.memcpy(C.sin, j.tables.sin.data(), n * half * 4);
+  q.memcpy(C.slots, j.tables.merge.data(), j.tables.merge.size() * 4);
+  k::vit_linear(q, rows, linears_of(vc_).embed, C.patches, C.patch_w, nullptr, nullptr, C.x[1]);
+  add_positions(q, rows, vc_.hidden, C.pos_table, C.pos_idx, C.pos_w, C.x[1]);
+  k::vit_layer_norm(q, rows, vc_.hidden, C.x[1], C.pre_g, C.pre_b, static_cast<float>(vc_.eps), C.x[0]);
 }
 
 void Tower::block(Job &j, int layer) {
@@ -390,65 +349,40 @@ void Tower::block(Job &j, int layer) {
   const int H = vc_.hidden, heads = vc_.heads, hd = vc_.head_dim(), n = j.in->patches_n();
   const float eps = static_cast<float>(vc_.eps);
   const size_t h = static_cast<size_t>(H);
-  std::vector<Block> blocks;
-  for (size_t i = 0; i < j.used(); ++i) blocks.push_back(block_on(i, layer));
-  for (size_t i = 0; i < j.used(); ++i) {
-    Card &C = *cards_[i];
-    sycl::queue &q = fab_.compute(i);
-    const Block &B = blocks[i];
-    k::vit_layer_norm(q, j.rows(i), H, C.x[0], B.n1g, B.n1b, eps, C.xn);
-    for (size_t p = 0; p < 3; ++p) k::vit_linear(q, j.rows(i), L.qkv, C.xn, B.attn_w[p], B.attn_b[p], nullptr, C.mlp + p * h);
-    k::vit_rope(q, j.rows(i), heads, hd, C.cos, C.sin, {.data = C.mlp, .row_words = 3 * H}, {.data = C.q, .row_words = H},
-                {.data = C.kv + static_cast<size_t>(j.cut[i]) * 2 * h, .row_words = 2 * H});
-  }
+  Card &C = *cards_[j.card];
+  sycl::queue &q = fab_.compute(j.card);
+  const Block B = block_at(stream_->bring(j.card, layer));
+  k::vit_layer_norm(q, n, H, C.x[0], B.n1g, B.n1b, eps, C.xn);
+  for (size_t p = 0; p < 3; ++p) k::vit_linear(q, n, L.qkv, C.xn, B.attn_w[p], B.attn_b[p], nullptr, C.mlp + p * h);
+  k::vit_rope(q, n, heads, hd, C.cos, C.sin, {.data = C.mlp, .row_words = 3 * H}, {.data = C.q, .row_words = H}, {.data = C.kv, .row_words = 2 * H});
   const std::vector<int32_t> whole{0, n};
   const std::vector<int32_t> &windows = vc_.full[static_cast<size_t>(layer)] ? whole : j.order.windows;
-  for (size_t w = 0; w + 1 < windows.size(); ++w)
-    for (size_t i = 1; i < j.used(); ++i)
-      if (windows[w] < j.cut[i] && j.cut[i] < windows[w + 1]) {  // a cut divides it
-        share_rows(j, windows[w], windows[w + 1]);
-        break;
-      }
-  for (size_t i = 0; i < j.used(); ++i) {
-    Card &C = *cards_[i];
-    sycl::queue &q = fab_.compute(i);
-    const Block &B = blocks[i];
-    for (size_t w = 0; w + 1 < windows.size(); ++w) {
-      const int a = std::max(windows[w], j.cut[i]), b = std::min(windows[w + 1], j.cut[i + 1]);
-      if (a >= b) continue;
-      const size_t own = static_cast<size_t>(a - j.cut[i]) * h;
-      k::vit_attention(q, b - a, windows[w + 1] - windows[w], heads, hd, {.data = C.q + own, .row_words = H},
-                       {.data = C.kv + static_cast<size_t>(windows[w]) * 2 * h, .row_words = 2 * H}, C.scale, C.o + own);
-    }
-    k::vit_linear(q, j.rows(i), L.proj, C.o, B.attn_w[3], B.attn_b[3], C.x[0], C.x[1]);
-    k::vit_layer_norm(q, j.rows(i), H, C.x[1], B.n2g, B.n2b, eps, C.xn);
-    k::vit_linear(q, j.rows(i), L.fc1, C.xn, B.fc1_w, B.fc1_b, nullptr, C.mlp);
-    stream_->done(i, layer, k::vit_linear(q, j.rows(i), L.fc2, C.mlp, B.fc2_w, B.fc2_b, C.x[1], C.x[0]));
+  for (size_t w = 0; w + 1 < windows.size(); ++w) {
+    const size_t at = static_cast<size_t>(windows[w]) * h;
+    const int rows = windows[w + 1] - windows[w];
+    k::vit_attention(q, rows, rows, heads, hd, {.data = C.q + at, .row_words = H}, {.data = C.kv + 2 * at, .row_words = 2 * H}, C.scale, C.o + at);
   }
+  k::vit_linear(q, n, L.proj, C.o, B.attn_w[3], B.attn_b[3], C.x[0], C.x[1]);
+  k::vit_layer_norm(q, n, H, C.x[1], B.n2g, B.n2b, eps, C.xn);
+  k::vit_linear(q, n, L.fc1, C.xn, B.fc1_w, B.fc1_b, nullptr, C.mlp);
+  stream_->done(j.card, layer, k::vit_linear(q, n, L.fc2, C.mlp, B.fc2_w, B.fc2_b, C.x[1], C.x[0]));
 }
 
 void Tower::merge(Job &j) {
   const Linears L = linears_of(vc_);
-  const int group = vc_.merge * vc_.merge, tokens = j.in->patches_n() / group;
-  const size_t h = static_cast<size_t>(vc_.hidden);
-  Card &first = *cards_[0];
-  for (size_t i = 0; i < j.used(); ++i) {  // every row's last norm, gathered in the first card's kv buffer as [patches][hidden]
-    Card &C = *cards_[i];
-    sycl::queue &q = fab_.compute(i);
-    k::vit_layer_norm(q, j.rows(i), vc_.hidden, C.x[0], C.post_g, C.post_b, static_cast<float>(vc_.eps), C.xn);
-    q.wait();
-    q.memcpy(first.kv + static_cast<size_t>(j.cut[i]) * h, C.xn, static_cast<size_t>(j.rows(i)) * h * 2);
-  }
-  wait_cards();
-  sycl::queue &q = fab_.compute(0);
-  bf16 *out = static_cast<bf16 *>(j.dst[0]);
-  fold_patches(q, tokens, vc_.hidden, group, first.slots, first.kv, first.merged);
-  k::vit_linear(q, tokens, L.adapter1, first.merged, first.adapter1, nullptr, nullptr, first.a[0]);
-  k::vit_linear(q, tokens, L.adapter2, first.a[0], first.adapter2, nullptr, nullptr, first.a[1]);
-  k::vit_linear(q, tokens, L.projection, first.a[1], first.projection, nullptr, nullptr, out);
+  const int n = j.in->patches_n(), group = vc_.merge * vc_.merge, tokens = n / group;
+  Card &C = *cards_[j.card];
+  sycl::queue &q = fab_.compute(j.card);
+  bf16 *out = static_cast<bf16 *>(j.dst[j.card]);
+  k::vit_layer_norm(q, n, vc_.hidden, C.x[0], C.post_g, C.post_b, static_cast<float>(vc_.eps), C.xn);
+  fold_patches(q, tokens, vc_.hidden, group, C.slots, C.xn, C.merged);
+  k::vit_linear(q, tokens, L.adapter1, C.merged, C.adapter1, nullptr, nullptr, C.a[0]);
+  k::vit_linear(q, tokens, L.adapter2, C.a[0], C.adapter2, nullptr, nullptr, C.a[1]);
+  k::vit_linear(q, tokens, L.projection, C.a[1], C.projection, nullptr, nullptr, out);
   q.wait();
   const auto t0 = Clock::now();
-  for (size_t c = 1; c < j.dst.size(); ++c) q.memcpy(j.dst[c], out, static_cast<size_t>(tokens) * static_cast<size_t>(vc_.text_hidden) * 2);
+  for (size_t c = 0; c < j.dst.size(); ++c)
+    if (c != j.card) q.memcpy(j.dst[c], out, static_cast<size_t>(tokens) * static_cast<size_t>(vc_.text_hidden) * 2);
   q.wait();
   j.times.gather_ms = ms_since(t0);
 }

@@ -395,7 +395,7 @@ VisionPlan vision_plan(const Options &o, const model::ModelConfig &cfg, int card
   // One prompt call reads the rows of every image that it names, the two at its ends included, beside the next token's
   v.rows = std::max<int64_t>(o.vision_images * max_tokens, (o.prefill_chunk > 0 ? o.prefill_chunk : 8192) + 3 * max_tokens);
   for (int c = 0; c < cards; ++c) {  // the tower and the image rows on every card
-    v.bytes.push_back((v.muse.present ? arch::muse_glimmer::Tower::bytes_on(v.muse, v.max_patches, cards) : arch::VisionTower::bytes_on(v.vc, v.max_patches, cards, c)) +
+    v.bytes.push_back((v.muse.present ? arch::muse_glimmer::Tower::bytes_on(v.muse, v.max_patches) : arch::VisionTower::bytes_on(v.vc, v.max_patches, cards, c)) +
                       arch::VisionStore::pool_bytes(v.vc, v.rows));
     v.gib.push_back(static_cast<double>(v.bytes.back()) / 1073741824.0);
   }

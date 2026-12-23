@@ -110,9 +110,9 @@ class ImageTower {
 struct VisionTowerOptions {
   bool profile = false;  // EncodeTimes::op_ms: a host wait after every op (slows the encode)
   // The fewest patches a card takes when an image is split over the cards (VisionTower::cards_for): below it a card's
-  // share of a block is shorter than the block's copies and waits between the cards (measured on B70s: 1,024 patches
-  // take 14.6 ms on one card, 17.9 ms on two; 4,096 patches 67.0 ms on one, 42.5 ms on four). Tests lower it to split
-  // small images.
+  // share of a block is shorter than the block's copies and waits between the cards. It depends on the links between the
+  // cards. Two B70s in an EPYC server, 4,000 patches: 80 ms on one card, 100-190 ms on two. Four B70s in another machine,
+  // 4,096 patches: 67 ms on one, 42.5 ms on four. Tests lower it to split small images.
   int min_patches_per_card = 16384;
 };
 
