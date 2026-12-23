@@ -204,6 +204,8 @@ class SlotManagerTest(unittest.TestCase):
         self.assertEqual(self.chat("a")[0], 200)
         self.m.nodes = [("/dev/dri/not-there", 0)] * 8
         card = lambda: self.call("GET", "/manager/state")[1]["cards"][0]
+        ended = lambda: not self.m.replicas[0].inflight  # A client has its answer a moment earlier.
+        self.until(ended)
         self.m.read_watts()  # The last read, if the loop saw the first request.
         reads.clear()
         self.m.read_watts()
@@ -215,6 +217,7 @@ class SlotManagerTest(unittest.TestCase):
         now = card()
         self.assertEqual((now["asleep"], now["watts_note"], now["watts"] > 0), (False, None, True))
         t.join()
+        self.until(ended)
         self.m.read_watts()  # One time after the end.
         count, last = len(reads), card()
         self.m.read_watts()
