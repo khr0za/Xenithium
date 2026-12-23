@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · Mistral 5 NemoChonk-Nano-95B-A7B-Preview multi-card model (TP=2).
 #include "xenithium/arch/nemochonk/model.hpp"
 #include "xenithium/arch/nemochonk/prefill_kernels.hpp"
@@ -487,14 +488,16 @@ void Model::prof_flush(const char *tag, int rows, int64_t pos, Clock::time_point
   std::fprintf(stderr, "\n");
 }
 
+void Model::drain() {
+  fab_.drain();
+  for (int c = 0; c < nc_; ++c)
+    if (card_[c] && card_[c]->side) card_[c]->side->wait();
+}
+
 Model::~Model() {
   if (prof_) log_launches(nullptr);
   graphs_.reset();
-  for (int c = 0; c < nc_; ++c) {
-    if (card_[c]) {
-      fab_.compute(static_cast<size_t>(c)).wait();
-    }
-  }
+  drain();
   cands_.reset();
   for (int c = 0; c < nc_; ++c) {
     if (card_[c]) {
