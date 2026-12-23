@@ -11,7 +11,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import server
-from api import plain
+from api import plain, api_error
 from store import Store
 
 HOST = "chat.test"
@@ -180,6 +180,12 @@ class WordsTest(unittest.TestCase):
         text = ("no slot is free for q:a, and no loaded model is idle. slot 0: external (cards held by PID 12 (server, /home/x)); slot 1: ready (m:b);"
                 " slot 2: reserved (video, until 1 PM)")
         self.assertEqual(plain(text, {"q:a": "Qwen", "m:b": "Muse"}), "Cards 0 and 1: another program uses them\nCards 2 and 3: Muse ready\nCards 4 and 5: reserved: video, until 1 PM")
+
+    def test_a_chosen_pair_in_use_is_not_no_cards(self):
+        def text(other):
+            return str(api_error({"error": {"type": "slots_busy", "message": f"no slot is free for q:a. slot 0: external (x); slot 1: {other}"}}))
+        self.assertTrue(text("free").startswith("The cards that you chose are in use.\nCards 0 and 1"))
+        self.assertTrue(text("external (x)").startswith("No cards are free for this model.\nCards 0 and 1"))
 
 
 class StoreTest(unittest.TestCase):

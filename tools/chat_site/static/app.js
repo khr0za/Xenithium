@@ -437,7 +437,7 @@ async function load(m) {
     unloads = [];
     const busy = ['slots_busy', 'gpus_locked'].includes(e.kind);
     text.className = busy ? 'wait' : 'bad';
-    text.textContent = e.message + (busy ? '\n\nYou can press Load in any case. The page then shows if the load waits for the cards.' : '');
+    text.textContent = e.message + (busy ? '\n\nYou can press Load now. The model then waits, and it starts by itself when the other program releases the cards.' : '');
   });
   await check();
   if (!await ask(`Load ${m.name}?`, el('div', {}, text, el('details', {}, el('summary', {}, 'Context, drafter, cards, copies'), fields.map(o => option(o, values, check)))), 'Load')) return;

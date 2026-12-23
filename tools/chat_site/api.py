@@ -48,7 +48,8 @@ def api_error(body, names=None):
     kind, message = str(error.get("type", "error")), str(error.get("message") or "The inference API had an error.")
     if kind in WITH_REASON:
         reason = plain(message, names or {})
-        message = WITH_REASON[kind] + ("\n" if re.match(r"Cards \d", reason) else " ") + reason
+        chosen = kind == "slots_busy" and re.search(r"^Cards .*: free$", reason, re.M)
+        message = ("The cards that you chose are in use." if chosen else WITH_REASON[kind]) + ("\n" if re.match(r"Cards \d", reason) else " ") + reason
     return ApiError(MESSAGES.get(kind, message), kind, body if isinstance(body, dict) else None)
 
 
