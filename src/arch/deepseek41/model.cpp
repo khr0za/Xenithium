@@ -23,6 +23,7 @@
 #include "engram_table.hpp"
 #include "model_internal.hpp"
 #include "csa_kv_tier_rt.hpp"
+#include "xenithium/arch/deepseek41/prefix_cache.hpp"
 #include "step_graph.hpp"
 #include "xenithium/arch/common/iq_expert_store.hpp"
 #include "xenithium/arch/deepseek41/engram_table.hpp"
@@ -727,9 +728,15 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
   const int full_layers = cfg_.layers;
   if (opt.layers > 0) cfg_ = cfg_.truncated(opt.layers);
   cap_ = std::max<int64_t>(k::kCsaPage, (opt.context + k::kCsaPage - 1) / k::kCsaPage * k::kCsaPage);
-  // csa_index takes at most 32,767 candidate blocks (a ratio-1 source would need cap_ / kCsaBlock of them)
-  constexpr int64_t kMaxContext = int64_t{32767} * k::kCsaBlock / k::kCsaPage * k::kCsaPage;
+  // csa_index ranks at most kCsaMaxBlocks candidate blocks (a ratio-1 source would need cap_ / kCsaBlock of them)
+  constexpr int64_t kMaxContext = int64_t{k::kCsaMaxBlocks} * k::kCsaBlock / k::kCsaPage * k::kCsaPage;
   if (cap_ > kMaxContext) throw std::invalid_argument("deepseek41 model: context too large (at most " + std::to_string(kMaxContext) + " tokens)");
+  if (opt.kv_pool_tokens > 0) {
+    if (opt.host_attention) throw std::invalid_argument("deepseek41 model: a KV pool needs the device attention");
+    pool_cap_ = std::clamp((opt.kv_pool_tokens + kPrefixAlign - 1) / kPrefixAlign * kPrefixAlign,
+                           (cap_ + kPrefixAlign - 1) / kPrefixAlign * kPrefixAlign,
+                           slots_ * ((cap_ + kPrefixAlign - 1) / kPrefixAlign * kPrefixAlign));
+  }
   const int H = cfg_.hidden, L = cfg_.layers, M = cfg_.moe_layers(), E = cfg_.experts;
 
   if (!opt.dspark_path.empty()) {
@@ -828,7 +835,7 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
       tier_cfg.r1_sources = owned_r1;
       tier_cfg.fmt = csa_tier_fmt_from_kernel(kv_fmt_);
       tier_cfg.vram_lat_budget_per_card = 0;  // auto: 0-overhead pass-through when full lat <= 1 GiB/card
-      tier_budget = csa_kv_tier_plan_budget(tier_cfg);
+      if (pool_cap_ == 0) tier_budget = csa_kv_tier_plan_budget(tier_cfg);
     }
   }
   int max_rows_all = k::kCsaPage;  // the most compressed rows of any kv source
@@ -940,7 +947,8 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
       }
       {
         std::vector<int32_t> ident(NS * P);
-        for (size_t i = 0; i < ident.size(); ++i) ident[i] = static_cast<int32_t>(i);
+        // with a pool the prefix cache's tables replace this one; until then every slot maps to page 0
+        for (size_t i = 0; i < ident.size(); ++i) ident[i] = pool_cap_ > 0 ? 0 : static_cast<int32_t>(i);
         K.pages = static_cast<int32_t *>(dev(ident.size() * 4));
         q.memcpy(K.pages, ident.data(), ident.size() * 4).wait();
       }
@@ -953,10 +961,12 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
         const size_t pg = static_cast<size_t>(rows / k::kCsaPage);
         const size_t lat_pgs = tier_budget.tiering
                                    ? static_cast<size_t>(ratio > 1 ? tier_budget.vram_lat_pages_r2 : tier_budget.vram_lat_pages_r1)
-                                   : NS * pg;
+                               : pool_cap_ > 0 ? static_cast<size_t>(pool_cap_ / ratio / k::kCsaPage)
+                                               : NS * pg;
         const size_t ik_pgs = tier_budget.tiering
                                   ? static_cast<size_t>(ratio > 1 ? tier_budget.total_ik_pages_r2 : tier_budget.total_ik_pages_r1)
-                                  : NS * pg;
+                              : pool_cap_ > 0 ? static_cast<size_t>(pool_cap_ / ratio / k::kCsaPage)
+                                              : NS * pg;
         k::CsaKv &kv = K.kv[static_cast<size_t>(l)];
         kv.fmt = kv_fmt_;
         if (kv_fmt_ == k::CsaKvFmt::bf16) {

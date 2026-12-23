@@ -633,11 +633,11 @@ sycl::event qsa_trained_dec_xmx_score(sycl::queue &q, const float *query, const 
   });
 }
 
-int qsa_select_chunk(int bound) { return bound <= kQsaSelWholeMax ? bound : kQsaChunk; }
+int qsa_select_chunk(int bound) { return bound <= kQsaSelWholeMax || bound > kQsaMaxBlocks ? bound : kQsaChunk; }
 
 sycl::event qsa_select(sycl::queue &q, int rows, const uint32_t *score, int stride, const int32_t *nblk, int bound, const QsaScratch &sc,
                        sycl::event *merge, int chunk) {
-  if (rows<1 || bound<1 || bound>kQsaMaxBlocks || stride<bound || !score || !nblk || !sc.sel || !sc.sel_n)
+  if (rows<1 || bound<1 || bound>kQsaSelMaxKeys || stride<bound || !score || !nblk || !sc.sel || !sc.sel_n)
     throw std::invalid_argument("qsa_select: invalid rows, score bounds or output buffers");
   if (chunk <= 0) chunk = qsa_select_chunk(bound);
   if (chunk >= bound) {  // one work-group per row
@@ -690,7 +690,7 @@ sycl::event qsa_select(sycl::queue &q, int rows, const uint32_t *score, int stri
 }
 
 sycl::event qsa_select_rows(sycl::queue &q, int rows, const uint32_t *score, int stride, const int32_t *nblk, int bound, const QsaScratch &sc) {
-  if (rows < 1 || bound < 1 || bound > kQsaMaxBlocks || stride < bound || !score || !nblk || !sc.sel || !sc.sel_n)
+  if (rows < 1 || bound < 1 || bound > kQsaSelMaxKeys || stride < bound || !score || !nblk || !sc.sel || !sc.sel_n)
     throw std::invalid_argument("qsa_select_rows: invalid rows, score bounds or output buffers");
   int32_t *sel = sc.sel, *sel_n = sc.sel_n;
   constexpr int K = kQsaTopBlocks;

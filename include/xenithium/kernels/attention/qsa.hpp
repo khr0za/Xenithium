@@ -347,7 +347,8 @@ sycl::event qsa_trained_xmx_score(sycl::queue &q, const qsa_bf16 *query, const q
 // top-512 of those. `merge` gets the last launch's event.
 sycl::event qsa_select(sycl::queue &q, int rows, const uint32_t *score, int stride, const int32_t *nblk, int bound, const QsaScratch &sc,
                        sycl::event *merge = nullptr, int chunk = 0);
-// Blocks per select work-group for a bound: the whole row up to kQsaSelWholeMax (one launch, no merge), else kQsaChunk.
+// Blocks per select work-group for a bound: the whole row up to kQsaSelWholeMax or past kQsaMaxBlocks (one launch, no
+// merge), else kQsaChunk.
 // qsa_select's chunk 0 = this; a caller may ask for chunks of kQsaMinChunk .. kQsaChunk (at most kQsaMaxChunks a row).
 int qsa_select_chunk(int bound);
 // The prefill's select (qsa_rows' batches): the same selection as qsa_select (sel / sel_n only, no candidate buffers),

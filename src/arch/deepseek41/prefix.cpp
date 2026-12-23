@@ -228,7 +228,8 @@ void Model::enable_prefix_cache(double host_gib) {
   auto pc = std::make_shared<PrefixCache>(fab_, nc_);
   // Native CsaStep::tree_mask uses zero shadow KV slots, so CoW KvPages works even with opt_.tree enabled.
   const bool shared_cow = true;
-  pc->pool = Ds41KvPool(slots_, cap_, shared_cow, has_r2, has_r1);
+  pc->pool = Ds41KvPool(slots_, cap_, shared_cow, has_r2, has_r1, static_cast<int>(pool_cap_ / 2 / k::kCsaPage),
+                        static_cast<int>(pool_cap_ / k::kCsaPage));
   const int ring_rows = cards_[0]->win[static_cast<size_t>(cfg_.first_layer)].ring_rows;
   pc->state_bytes = stage_state_bytes(cfg_, ring_rows > 0 ? ring_rows : k::kCsaRing, kv_fmt_);
 

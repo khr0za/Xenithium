@@ -53,6 +53,11 @@ ModelOptions model_options(const serve::Options &o) {
   ModelOptions mo;
   mo.context = o.context;
   mo.slots = s.slots;
+  if (o.kv_pool_tokens > 0) {
+    if (!o.prefix_cache || o.prefix_cache_gib <= 0)
+      throw serve::OptionError(option_rule(), "--kv-pool-tokens: arch deepseek41 shares KV pages only with the prefix cache on");
+    mo.kv_pool_tokens = o.kv_pool_tokens;
+  }
   mo.step_rows_cap = s.step_rows;
   mo.dspark_path = s.dspark_path;
   mo.pp2_tp4 = util::env_is_one("XEN_DS41_PP2_TP4");

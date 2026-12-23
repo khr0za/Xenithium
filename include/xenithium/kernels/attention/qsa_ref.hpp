@@ -30,6 +30,8 @@ inline constexpr int kQsaMinChunk = 4096;   // fewest blocks per chunk a caller 
 inline constexpr int kQsaMaxChunks = 16;    // chunk work-groups per row (candidate lists of the merge)
 inline constexpr int kQsaMaxBlocks = 262144;               // 1,048,576 tokens
 inline constexpr int kQsaMaxTokens = kQsaMaxBlocks * kQsaCompress;
+// Keys per row of the select alone. Past kQsaMaxBlocks (a full set of chunk lists) a row takes one work-group.
+inline constexpr int kQsaSelMaxKeys = 1 << 20;
 inline constexpr int kQsaTile = 64;         // attention tokens per work-group
 inline constexpr int kQsaV4Group = 32;  // int8-v4: V dims per scale
 inline constexpr int kQsaV4Scales = kQsaDim / kQsaV4Group;  // bf16 V scales per (token, kv head)

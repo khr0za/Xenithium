@@ -12,6 +12,7 @@
 //           512th reference score; the candidate blocks likewise against the reference blocks' scores
 //   cards   XEN_CSA_CARDS=1 (default), 2, 4 or 8. TP4/8 also check distributed selection against replicated scores.
 //   XEN_CSA_CARD: with one card, the loader's device index (default 0).
+//   XEN_CSA_LONG=N: the long test at N positions only (more than 262,144: the select past the chunk lists).
 //   XEN_CSA_GGUF, XEN_CSA_GOLDEN as test_csa_host (unset: the golden test prints [SKIP]). XEN_CSA_TOKENS: only the
 //   first N positions of the golden test.
 #include <algorithm>
@@ -1097,8 +1098,12 @@ int main() {
       for (auto &d : cs)
         for (void *p : d.mem) f.release(p);
     }
-    test_long(f, cards, 70000, 50);
-    test_long(f, cards, 4096, 200);
+    if (const char *le = std::getenv("XEN_CSA_LONG"); le && *le) {
+      test_long(f, cards, std::atoi(le), 20);
+    } else {
+      test_long(f, cards, 70000, 50);
+      test_long(f, cards, 4096, 200);
+    }
   } catch (const std::exception &e) {
     std::printf("[FAIL] exception: %s\n", e.what());
     ++g_failures;

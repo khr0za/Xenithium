@@ -1234,8 +1234,9 @@ void csa_topk_f(sycl::nd_item<1> it, uint32_t *H3, int N, uint64_t v, Key key, I
     cgt += k > T;
     ceq += k == T;
   }
-  const int packed = sycl::exclusive_scan_over_group(grp, (ceq << 16) | cgt, sycl::plus<int>());
-  const int eq_before = packed >> 16, gt_before = packed & 0xFFFF;
+  const uint32_t packed =
+      sycl::exclusive_scan_over_group(grp, (static_cast<uint32_t>(ceq) << 16) | static_cast<uint32_t>(cgt), sycl::plus<uint32_t>());
+  const int eq_before = static_cast<int>(packed >> 16), gt_before = static_cast<int>(packed & 0xFFFFu);
   int o = gt_before + (eq_before < need ? eq_before : need);
   {
     int e = eq_before;
