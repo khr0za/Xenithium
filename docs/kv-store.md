@@ -1,0 +1,92 @@
+# The KV store: a chat's cache in the cards, in RAM and on disk
+
+The prefix cache keeps a finished chat in its slot on the cards. The KV store adds two levels behind it: host RAM and
+disk. A chat's cache stays for 14 days after its last message. It also stays after an unload, a restart or a change to
+other cards. It is off until `XEN_KV_STORE_DIR` names a folder.
+
+## What is stored
+
+A model continues a prompt at a position `R` from two things:
+
+- **The KV pages below `R`.** The store writes them as blocks of 1,024 tokens, one file per block.
+- **The state at `R`.** It is a snapshot of the prefix cache: the linear-attention states, the drafter's rings, the
+  sliding windows. It is one file per position. The file also holds the KV pages between the last whole block and `R`.
+
+Only rows that a prompt read wrote are stored, never rows of decode steps. So a restored cache holds the bits that the
+slot had, and the next turn continues at the same `R` as without a restart.
+
+| model, BF16 KV, 2 cards | KV per token | one state |
+|---|---:|---:|
+| Qwen4-35B-A3B | 21.9 KB (400K tokens: 8.2 GiB) | 74.5 MiB |
+| Qwen3.8-27B | 69 KB, calculated (400K tokens: 26 GiB) | the load line `prefix cache on` prints it |
+
+## Keys
+
+Each page of 64 tokens has a SHA-256 over the page before it and its own tokens. A block's key is the hash at its end
+with the YaRN tier and, with a drafter, the next token. So equal starts give equal keys: a common system prompt is
+stored one time, and a changed or shortened chat finds its longest equal part. Images: only the part before the first
+image is stored, because image ids are not the same after a restart.
+
+A **layout** is the text of everything that the bytes depend on: weights id, arch, cards, KV format, drafter, YaRN
+tiers, buffer sizes, every setting that changes numbers, and `kKvStoreVersion`. Its hash names the folder, so a cache of
+another layout is never opened. A change of the KV layout in the code must raise `kKvStoreVersion`.
+
+`session_id` in the request (1 to 128 characters) names the chat: for the list, the delete call and the time limit. A
+request without it finds its cache by the keys too.
+
+## Files
+
+```
+<dir>/<layout hash>/layout.json          the layout's text and the model's name
+<dir>/<layout hash>/kv/<key>.kv          a block or a state: header, checksums, the bytes of each card
+<dir>/<layout hash>/chats/<id>.json      one chat: session_id, tokens, last use, its keys
+```
+
+Folders have mode 700 and files mode 600. A file is written under a temporary name, synced and renamed. A file with a
+wrong checksum is deleted and read as absent. The chat record holds no text and no tokens. Logs never hold them either.
+
+## When it moves
+
+- **Cards to RAM and disk:** each prompt call queues its new whole blocks. The state follows when the answer ends. Two
+  threads copy on side queues, so the step loop does not wait. Blocks that the store has are not written again.
+- **RAM or disk to cards:** a new request takes the longest of: a slot on the cards, the store. The store wins when it
+  has at least 1,024 tokens more. The request waits in a loading state while the other streams go on.
+- **Eviction:** a parked chat leaves the cards at once, because its copy exists. A preempted stream comes back from RAM.
+  It does not read its prompt again.
+- **Limits:** 14 days after the last use, then the disk limit (the chat used least recently goes first, and is counted),
+  then 50 GiB of free disk. One chat keeps at most 4 states, one `session_id` at most 4 branches.
+
+## Admission
+
+A stream starts only when its prompt and `min(max_tokens, 8192)` fit below the KV size that keeps the model at full
+speed (`kv.full_speed_tokens`), beside what the running streams hold and reserve. For Qwen4 that is the size at which no
+expert leaves the VRAM (836,800 tokens with BF16 on two cards). Parked chats leave first. Other requests wait. A request
+with nothing beside it always starts. `XEN_KV_ADMIT=pool` gives the old rule: the full pool.
+
+## Settings
+
+| setting | default | meaning |
+|---|---|---|
+| `XEN_KV_STORE_DIR` | empty (off) | the folder. Several servers can share it. |
+| `XEN_KV_STORE_DISK_GIB` | 800 | disk limit for the whole folder, all models |
+| `XEN_KV_STORE_RAM_GIB` | 64 | RAM limit of this server |
+| `XEN_KV_STORE_DAYS` | 14 | days after the last message |
+| `XEN_KV_ADMIT` | `full-speed` | `full-speed` or `pool` |
+
+## API
+
+- Request: `"session_id"` at the top level of a chat, completion or responses body.
+- Usage: `prompt_tokens_details.cached_tokens` counts the tokens of every level. `prompt_tokens_details.cache_source` is
+  `cards`, `ram`, `disk` or `none` (the slowest level that was used). `timings.cache_n` counts them too.
+- `GET /xenithium/v1/sessions` (admin): `{"schema", "sessions": [{"id", "tokens", "bytes", "level", "branches",
+  "last_used_at_ms", "expires_at_ms"}], "unnamed": {"chats", "bytes"}, "store": {...}}`. It lists every session of this
+  layout in the folder, also those that another server wrote.
+- `DELETE /xenithium/v1/sessions/<id>` (admin): 200 `{"deleted": true}` or 404. Blocks that another chat uses stay.
+- `GET /xenithium/v1/status`: `kv.full_speed_tokens`.
+
+## What the slot manager must do
+
+- Bind the folder read-write in the sandbox, at the same path for every model.
+- Give the server 30 seconds after SIGTERM: it writes the rest of the RAM copies to disk.
+- Send a session to the replica that served it last. Another replica reads it from disk, which is slower.
+- Send DELETE to every loaded replica of the model, because each has its own RAM.

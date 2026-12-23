@@ -64,6 +64,9 @@ struct SamplingParams {
   // Prefix cache: a prompt position worth a snapshot of the sequence state (the server sets it to
   // where a chat request's generation prompt starts: the conversation's next turn shares everything before it). -1 = none.
   int32_t prefix_mark = -1;
+  // The chat this request belongs to (`session_id`; empty = none): the KV store lists, keeps and deletes by it. The cache
+  // itself is found by the prompt's tokens.
+  std::string session_id;
 
   // Plain greedy decoding: the device's own picks, no logits leave the cards.
   bool greedy() const {
@@ -96,6 +99,10 @@ bool load_generation_defaults(const std::string& model_dir, SamplingParams& sp, 
 // request's own tokens (BatchConfig::lookup).
 enum class DraftSource : uint8_t { drafter, lookup };
 
+// Where a request's cached prompt tokens came from: a slot on the cards, or the KV store (core/kv_store.hpp).
+enum class CacheSource : uint8_t { none, cards, ram, disk };
+const char* cache_source_name(CacheSource s);  // "none", "cards", "ram", "disk"
+
 // One request's output for one step. MTP depth 3 accepts at most 4 tokens per step;
 // the inline array keeps the per-step path free of allocations.
 struct Event {
@@ -115,6 +122,7 @@ struct Event {
   // Once, on the request's first event: the prompt tokens its prefill continued from the
   // prefix cache instead of computing (0 on a cold start); -1 on every other event.
   int32_t cached_tokens = -1;
+  CacheSource cache_source = CacheSource::none;  // with cached_tokens
   // Once, on the request's first event: seconds it waited for a slot (submit to admission); negative on every other.
   float queue_s = -1.0f;
   // A speculative step's verify: the draft tokens it checked for this request and how many it accepted. The accepted
@@ -199,6 +207,28 @@ struct SlotInfo {
   int64_t prefilled_tokens = 0;  // of it on the slot now, the prefix-cache hit included
 };
 
+// A chat the engine can continue (GET /xenithium/v1/sessions).
+struct SessionInfo {
+  std::string id;          // empty: the unnamed chats' sum
+  int64_t tokens = 0;      // of its longest branch
+  uint64_t bytes = 0;      // on disk, files it shares with other chats included
+  CacheSource level = CacheSource::none;  // the fastest level that holds its newest state
+  int branches = 0;
+  int64_t last_used_at_ms = 0, expires_at_ms = 0;  // Unix ms
+};
+
+// The KV store's counters (monotonic) and sizes.
+struct KvStoreStats {
+  bool on = false;
+  uint64_t ram_bytes = 0, disk_bytes = 0, pending_bytes = 0;  // disk: this layout and the others of the folder; pending: not on disk yet
+  uint64_t ram_limit = 0, disk_limit = 0;
+  uint64_t chats = 0;
+  uint64_t loads_ram = 0, loads_disk = 0, loads_failed = 0;
+  uint64_t files_written = 0, bytes_written = 0, bytes_read = 0;
+  uint64_t chats_expired = 0, chats_dropped = 0;  // past the days / for the disk limit
+  uint64_t bad_files = 0, write_errors = 0;
+};
+
 // Counters are monotonic; the server exports them as Prometheus metrics.
 struct Stats {
   uint64_t steps = 0;
@@ -221,6 +251,8 @@ struct Stats {
   // Shared KV pool (0 = none: every slot owns its context): tokens in the pool, tokens held by the
   // running requests' pages, and requests preempted to free pages (their KV dropped; they wait and recompute it).
   int64_t kv_pool_tokens = 0, kv_used_tokens = 0;
+  // The KV that runs at full speed (StepModel::kv_full_speed_tokens): admission stays below it (BatchConfig::kv_admit_full_speed).
+  int64_t kv_full_speed_tokens = 0;
   uint64_t preemptions = 0;
   uint64_t yarn_retiers = 0;  // of them, requests that grew past their YaRN tier (re-prefilled in the next)
   // Prefix cache: prompt tokens of the requests that could use it (queries) and the tokens they
@@ -244,6 +276,7 @@ struct Stats {
   uint64_t finished_by[kFinishKinds] = {};
   LoopSeconds loop_s;           // since start (LoopClock)
   StepHistogram decode_step;    // each decode step's wall time (a speculative verify with its accept, or a plain step)
+  KvStoreStats kv_store;
   uint64_t prompt_tokens_computed = 0;  // prompt rows the model prefilled: cached ones not, a recompute after a preemption again
 };
 
@@ -267,6 +300,11 @@ class Engine {
   // The occupied slots as of the last step (copied under the engine's stats lock: the step thread publishes, the
   // caller never waits on a step). An engine that does not report slots returns none.
   virtual std::vector<SlotInfo> slots() const { return {}; }
+  // The chats with a session_id that this engine can continue, the last used first; an entry with an empty id sums up the
+  // unnamed ones. Reads memory only.
+  virtual std::vector<SessionInfo> sessions() const { return {}; }
+  // Forgets a session on every level (a request of it that runs now leaves nothing behind either); false: unknown.
+  virtual bool delete_session(const std::string& id) { (void)id; return false; }
 };
 
 }  // namespace xenithium::core

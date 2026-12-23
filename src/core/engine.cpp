@@ -43,6 +43,16 @@ const char* finish_name(Finish f) {
   return "";
 }
 
+const char* cache_source_name(CacheSource s) {
+  switch (s) {
+    case CacheSource::cards: return "cards";
+    case CacheSource::ram: return "ram";
+    case CacheSource::disk: return "disk";
+    case CacheSource::none: break;
+  }
+  return "none";
+}
+
 void LoopClock::charge(LoopSeconds &to, Phase p, double seconds) {
   switch (p) {
     case Phase::prefill: to.prefill_s += seconds; break;

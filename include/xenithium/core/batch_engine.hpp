@@ -455,6 +455,43 @@ class StepModel {
     return -1;
   }
   virtual void ram_prefix_restore(int dst, int entry_id) { (void)dst, (void)entry_id; }
+  // ---- the KV store (core/kv_store.hpp): a slot's pages and snapshots as plain bytes ----
+  // The KV tokens this setup holds at full speed: past them the model gives up something it needs (qwen38: the experts
+  // lent into the pool's free pages go back to host memory). Default: the whole pool.
+  virtual int64_t kv_full_speed_tokens() const { return kv_pool_tokens(); }
+  // What a stored file holds of each card, and the text of everything but the settings that its bytes depend on. nullopt:
+  // the model has no store support. Read after the warm-up.
+  struct StoreShape {
+    std::string layout;
+    std::vector<size_t> page_bytes;   // [card]: one 64-token page over every paged buffer
+    std::vector<size_t> state_bytes;  // [card]: one snapshot
+  };
+  virtual std::optional<StoreShape> store_shape() const { return std::nullopt; }
+  // Device memory of card `card` that holds the slot's logical pages [page0, page0 + n), in the file's order: buffer by
+  // buffer, page by page (runs of neighbours joined). Step thread.
+  struct StoreRun {
+    void *dev = nullptr;
+    size_t bytes = 0;
+  };
+  virtual std::vector<StoreRun> store_runs(int card, int slot, int page0, int n) const { (void)card, (void)slot, (void)page0, (void)n; return {}; }
+  // Step thread: what the slot still owes its pages is submitted; the function returned waits (any thread) until everything
+  // submitted so far is on the cards. A store_read of those pages calls it first.
+  virtual std::function<void()> store_fence(int slot) { (void)slot; return [] {}; }
+  // Copies between the runs and host memory. Any thread, several at once; done when it returns.
+  virtual void store_read(int card, const std::vector<StoreRun> &from, char *to) { (void)card, (void)from, (void)to; }
+  virtual void store_write(int card, const std::vector<StoreRun> &to, const char *from) { (void)card, (void)to, (void)from; }
+  // A snapshot's host bytes. store_state(id): they stay until every copy of the result is gone, also when the snapshot is
+  // freed; wait() (any thread) returns when they are there. store_state_new(meta): a snapshot id for bytes from the store:
+  // after wait() the caller fills host[card], then snap_restore works as with a saved one (id -1: every snapshot in use).
+  struct StoreState {
+    int id = -1;
+    std::string meta;                // the host's part of the snapshot
+    std::vector<char *> host;        // [card], StoreShape::state_bytes each
+    std::function<void()> wait;
+    std::shared_ptr<void> hold;
+  };
+  virtual StoreState store_state(int id) { (void)id; return {}; }
+  virtual StoreState store_state_new(const std::string &meta) { (void)meta; return {}; }
 };
 
 struct BatchConfig {
@@ -533,6 +570,15 @@ struct BatchConfig {
   double lend_park_s = 3600;
   std::string lend_pressure = "kv";
   double lend_grace_s = 60;
+  // Admission: a request starts beside running ones only while its prompt and min(max_tokens, kv_admit_reply) fit below
+  // StepModel::kv_full_speed_tokens with what those hold and may still write; parked sequences leave first, whatever
+  // lend_pressure says. A request alone always starts. false = up to the whole pool.
+  bool kv_admit_full_speed = true;
+  int32_t kv_admit_reply = 8192;
+  // The KV store (core/kv_store.hpp): its folder (empty = off), limits and the settings' part of the layout.
+  std::string kv_store_dir;
+  double kv_store_disk_gib = 800, kv_store_ram_gib = 64, kv_store_days = 14;
+  std::string kv_store_layout;
   // The draft depth of a speculative step chosen from the running requests' acceptance
   // (per request: an average of each draft position's acceptance given the ones before it, over its recent steps) and the
   // engine's own step times per (sequences, rows per sequence): the depth in [0, StepModel::draft_depth(n)] with the most
