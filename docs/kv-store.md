@@ -42,6 +42,16 @@ in the page cache. Every answer was bit-identical to a run without the store. Th
 | Muse-Glimmer-1.5-30B, 56K | 27.4 s | 0.6 to 0.9 s | 0.9 s | 1.2 to 1.4 s |
 | Muse-Glimmer-1.5-30B, 224K | 159 s | 0.6 s | 1.2 s | 1.6 s |
 
+## Qwen3.8 with int8 or int8-v4 KV: two runs can differ
+
+This is a property of the engine, with and without the store. From 4,096 tokens of context, a decode step with 5 or more
+rows of one chat (9 or more from 1,024) attends on the prompt's attention body (`XEN_ATTN_DEC_FA`, on by default). That
+body adds in another order than the kernels of the shorter steps, so the last digits differ. How many rows a step has
+depends on the drafts, and those also depend on earlier answers of the server. So the same question can get a slightly
+different answer the second time. With BF16 KV, and with the other models, the second body is not used.
+
+To test the store with these two formats, start all runs with `--attn-dec-fa 0`.
+
 ## Keys
 
 Each page of 64 tokens has a SHA-256 over the page before it and its own tokens. A block's key is the hash at its end
