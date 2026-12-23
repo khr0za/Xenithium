@@ -649,6 +649,22 @@ double BatchEngine::warm_up(const std::vector<std::vector<WarmRequest>> &waves) 
   log_prefill_tokens_ = 0;
   log_prefill_s_ = 0;
   log_prefill_calls_ = 0;
+  // The adaptive depth learns from the served requests only: back to the constructor's state (the EMAs with their counts).
+  for (auto &row : step_n_) std::ranges::fill(row, -kWarmSteps);
+  for (auto &row : ver_n_) std::ranges::fill(row, -kWarmSteps);
+  for (auto &row : pass_n_) std::ranges::fill(row, -kWarmSteps);
+  for (auto &row : deep_n_) std::ranges::fill(row, -kWarmSteps);
+  for (auto &row : spec_ms_) std::ranges::fill(row, 0.0);
+  for (auto &row : ver_ms_) std::ranges::fill(row, 0.0);
+  for (auto &row : pass_ms_) std::ranges::fill(row, 0.0);
+  for (auto &row : deep_ms_) std::ranges::fill(row, 0.0);
+  for (auto &row : conf_p_) std::ranges::fill(row, -1.f);
+  std::ranges::fill(glob_p_, -1.f);
+  std::ranges::fill(cur_depth_, -1);
+  std::ranges::fill(cur_k_, -1);
+  std::ranges::fill(cur_d_, 0);
+  std::ranges::fill(cur_k2_, 0);
+  std::ranges::fill(cur_d2_, 0);
   if (!sink.error.empty()) throw std::runtime_error("warm-up: " + sink.error);
   return dsec(clock::now() - t0).count() * 1e3;
 }

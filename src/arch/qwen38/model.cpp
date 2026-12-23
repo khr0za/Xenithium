@@ -405,6 +405,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       K.mem.push_back(K.pw.inbox);
     }
     K.pw.error = static_cast<uint32_t *>(dev(z.wire_error));
+    K.pw.bf16 = opt.decode_wire_bf16 && nc_ == 2;
     K.lp = static_cast<float *>(dev(z.lp));
     // MoE
     K.msc.logits = static_cast<float *>(dev(z.moe_logits));

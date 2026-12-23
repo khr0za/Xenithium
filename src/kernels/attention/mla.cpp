@@ -620,7 +620,7 @@ MlaEvents mla_decode(sycl::queue &q, const MlaShape &s, int rows, const mla_bf16
   if (w.qb.n != s.q_n() || w.qb.k != s.q_rank || w.iqb.n != s.iq_n() || w.iqb.k != s.q_rank || w.o.n != s.hidden || w.o.k != s.o_k() ||
       w.kb.n != kL || w.kb.k != kMlaQk || w.vb.n != kMlaQk || w.vb.k != kL || !w.kb.w || !w.vb.w ||
       (w.kb.kind == DenseKind::i8) != (w.kb.scale != nullptr) || (w.vb.kind == DenseKind::i8) != (w.vb.scale != nullptr) ||
-      w.kb.kind == DenseKind::i2 || w.vb.kind == DenseKind::i2)
+      w.kb.kind == DenseKind::i2 || w.vb.kind == DenseKind::i2 || w.kb.kind == DenseKind::i8g32 || w.vb.kind == DenseKind::i8g32)
     throw std::invalid_argument("mla_decode: Wqb / Wiqb / Wkb / Wvb / Wo shapes do not match the shape");
   if ((s.cards > 1) != (wire != nullptr)) throw std::invalid_argument("mla_decode: a wire is needed exactly with more than one card");
   if (!sc.yq || !sc.yiq || !sc.qabs || !sc.part || !sc.ol || !sc.attn || !sc.partial)

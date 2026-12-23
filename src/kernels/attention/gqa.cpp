@@ -565,9 +565,13 @@ sycl::event merge_d(sycl::queue &q, const GqaShape &s, int rows, int ldy, const 
     // windowed: the row's tiles lo .. its last, tile t in split t % kGqaWinSplits (in tile order)
     const int wlo = win > 0 ? (ntok > win ? ntok - win : 0) / kTile : 0;
     const int nt = win > 0 ? (ntok - 1) / kTile - wlo + 1 : cut_nsp(ntiles, (Trained && nsel > 0) ? sel_tps(ntiles) : cut_tps(ntiles));
+    const int w0 = kBlock && win > 0 ? wlo % wide : 0;  // tile 0's split
     auto split_of = [=](int t) SYCL_ESIMD_FUNCTION {
-      if constexpr (kBlock) return win > 0 ? (wlo + t) % wide : t;
-      else return win > 0 ? (wlo + t) % kGqaWinSplits : t;
+      if constexpr (kBlock) {  // t < wide: one subtraction is the modulo
+        int sp = w0 + t;
+        if (win > 0 && sp >= wide) sp -= wide;
+        return sp;
+      } else return win > 0 ? (wlo + t) % kGqaWinSplits : t;
     };
     const float *pb = part + (static_cast<size_t>(r * hkv + kvh) * kGqaSplits * G + hh) * kPartStride;
     const uint32_t ts = static_cast<uint32_t>(G * kPartStride);  // floats between splits
@@ -578,8 +582,8 @@ sycl::event merge_d(sycl::queue &q, const GqaShape &s, int rows, int ldy, const 
       const esimd::simd_mask<kL> live = t < static_cast<uint32_t>(nt);
       esimd::simd<uint32_t, kL> tw = t;
       if constexpr (kBlock) {  // t < wide on the live lanes, so one subtraction is the modulo
-        const uint32_t w0 = win > 0 ? static_cast<uint32_t>(wlo % wide) : 0u, ws = win > 0 ? static_cast<uint32_t>(wide) : 0xffffffffu;
-        tw = t + w0;
+        const uint32_t ws = win > 0 ? static_cast<uint32_t>(wide) : 0xffffffffu;
+        tw = t + static_cast<uint32_t>(w0);
         tw.merge(esimd::simd<uint32_t, kL>(tw - ws), tw >= ws);
       } else {
         if (win > 0) tw = (t + static_cast<uint32_t>(wlo)) % static_cast<uint32_t>(kGqaWinSplits);
@@ -671,13 +675,23 @@ sycl::event merge_sp(sycl::queue &q, const GqaShape &s, int rows, int ldy, const
     const int nt = win > 0 ? (ntok - 1) / kTile - wlo + 1 : cut_nsp(ntiles, cut_tps(ntiles));
     const float *pb = part + (static_cast<size_t>(r * hkv + kvh) * kGqaSplits * G + hh) * kPS;
     const size_t ts = static_cast<size_t>(G) * kPS;
+    const int w0 = Gate && win > 0 ? wlo % wide : 0;  // tile 0's split
+    auto split_of = [=](int t) SYCL_ESIMD_FUNCTION {
+      if constexpr (Gate) {  // t < wide: one subtraction is the modulo
+        int sp = w0 + t;
+        if (win > 0 && sp >= wide) sp -= wide;
+        return sp;
+      } else {
+        return win > 0 ? (wlo + t) % kGqaWinSplits : t;
+      }
+    };
     float mj[kPer], lj[kPer], mloc = -INFINITY;
 #pragma unroll
     for (int k = 0; k < kPer; ++k) {
       const int t = i + kI * k;
       mj[k] = -INFINITY, lj[k] = 0.f;
       if (t < nt) {
-        const int sp = win > 0 ? (wlo + t) % (Gate ? wide : kGqaWinSplits) : t;
+        const int sp = split_of(t);
         const esimd::simd<float, 4> ml = esimd::block_load<float, 4>(pb + static_cast<size_t>(sp) * ts + D);
         mj[k] = ml[0], lj[k] = ml[1];
         mloc = mloc > mj[k] ? mloc : mj[k];
@@ -697,7 +711,7 @@ sycl::event merge_sp(sycl::queue &q, const GqaShape &s, int rows, int ldy, const
     for (int k = 0; k < kPer; ++k) {
       const int t = i + kI * k;
       if (t < nt) {
-        const int sp = win > 0 ? (wlo + t) % (Gate ? wide : kGqaWinSplits) : t;
+        const int sp = split_of(t);
         const esimd::simd<float, 1> e = esimd::exp(esimd::simd<float, 1>(mj[k] - M));
         o += esimd::block_load<float, D>(pb + static_cast<size_t>(sp) * ts) * e[0];
         l += lj[k] * e[0];

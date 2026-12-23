@@ -311,6 +311,11 @@ struct ModelOptions {
   // and a row's bits must not depend on the call size). A numerics change (KL-gated); false = fp32 partials. Server
   // `--prefill-wire` (qwen38's auto = fp32).
   bool prefill_wire_bf16 = false;
+  // Two cards: the decode step's GDN and QSA sums on the bf16 wire (kernels::PairWire::bf16; the MTP layer's too). The
+  // MoE sums stay fp32 (kernels::MoeWire has no bf16 form), and so does every sum on four cards (the owner sums refuse
+  // bf16). The bf16 sum is a launch of its own: it does not run inside the MLP mixer's (kernels::pair_sum_in_mixer).
+  // A numerics change; false = fp32 partials. Server `--wire`.
+  bool decode_wire_bf16 = false;
   // The int8 dense matrices' prefill calls of >= this many rows on oneDNN (kernels::pf_dense_set_onednn; the engine's
   // bits wherever oneDNN runs them under W8A16). Process-wide, set at load; -1 = leave the process setting (the probes:
   // XEN_PF_DENSE_ONEDNN), 0 = the engine's bodies. When on, its repack slots come out of the hot-expert budget

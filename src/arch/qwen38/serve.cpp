@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <memory>
 #include <span>
 #include <sstream>
@@ -117,6 +118,29 @@ void qsa_prefill_options(const serve::Options &o, const Config &c, ModelOptions 
   mo.qsa_prefill = kernels::QsaPrefillAttn::xmx;
 }
 
+// Whether this process's environment or command line names a setting (serve::Options holds values, not where they came
+// from; a settings file's value looks like the default's here).
+bool setting_named(const char *key, std::string_view flag) {
+  if (util::env_set(key)) return true;
+  std::ifstream args("/proc/self/cmdline", std::ios::binary);
+  for (std::string a; std::getline(args, a, '\0');)
+    if (a == flag) return true;
+  return false;
+}
+
+// --drafter-feature: Qwen4's drafter was trained on the attention's input, so stream-mean, the option's default, counts
+// for Qwen4 only when named.
+std::string drafter_feature_of(const serve::Options &o, const Config &c) {
+  if (c.family == Config::Family::qwen4 && !setting_named("XEN_DRAFTER_FEATURE", "--drafter-feature")) return "attention-input";
+  return o.drafter_feature;
+}
+
+// --wire for the decode sums: bf16, the option's default, is Qwen4's default too (its two-card preset names it). Flash-Next keeps
+// its fp32 sums unless the wire is named.
+bool decode_wire_bf16_of(const serve::Options &o, const Config &c) {
+  return o.wire == "bf16" && (c.family == Config::Family::qwen4 || setting_named("XEN_WIRE", "--wire"));
+}
+
 ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cfg) {
   ModelOptions mo;
   mo.slots = o.slots;
@@ -143,6 +167,7 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.prefill_dense_a8 = o.prefill_dense == "w8a8" || o.prefill_dense == "w8a8-row";
   mo.prefill_dense_a8_row = o.prefill_dense == "w8a8-row";
   mo.prefill_wire_bf16 = o.prefill_wire == "bf16";  // auto = fp32 (a numerics change: opt-in)
+  mo.decode_wire_bf16 = decode_wire_bf16_of(o, Config::parse(cfg));
   // --prefill-gemm onednn = the int8 trunk's prefill calls of >= kDenseOneDnnRows rows on oneDNN (same bits), only with
   // prefill chunks of >= 2 x kDenseOneDnnRows rows (below, the per-call repack outweighs it)
   mo.prefill_dense_onednn = o.prefill_gemm == "onednn" && mo.prefill_chunk >= 2 * kDenseOneDnnRows ? kDenseOneDnnRows : 0;
@@ -184,7 +209,7 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
     mo.dflash_tree = mo.mtp_dir.empty() ? o.drafter_tree : 0;
     mo.dflash_tree_seqs = o.drafter_tree_seqs;
     mo.dflash_tree_noise = arch::tree_noise_of(o.drafter_tree_noise);
-    mo.dflash_feature = o.drafter_feature == "attention-input" ? DFlashFeature::attention_input : DFlashFeature::stream_mean;
+    mo.dflash_feature = drafter_feature_of(o, tc) == "attention-input" ? DFlashFeature::attention_input : DFlashFeature::stream_mean;
   }
   // a KV pool shared by the slots; auto = at least min(slots, 4) contexts, each counted at most at the trained
   // positions, and at least one whole context (past the trained positions the max context runs on YaRN)
@@ -355,6 +380,7 @@ memory::Demand demand(const serve::Options &o, const model::ModelConfig &cfg, st
 class Backend final : public serve::Backend {
  public:
   Backend(const serve::Options &o, const model::ModelConfig &cfg) : o_(o) {
+    o_.drafter_feature = drafter_feature_of(o_, Config::parse(cfg));
     if (o_.drafter != 0 && !o_.drafter_model.empty()) o_.mtp_depth = 7;  // DFlash drafts its block - 1 (the adapter caps it)
     if (o_.mtp_depth < 1 || o_.mtp_depth > (o_.drafter_model.empty() || o_.drafter == 0 ? StepModelAdapter::kDepth : 7))
       throw serve::OptionError(backend_rule(BackendRule::mtp_depth),
