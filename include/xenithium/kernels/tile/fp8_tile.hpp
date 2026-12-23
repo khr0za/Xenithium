@@ -48,11 +48,29 @@ inline esimd::simd<bf16, bf16t::kCallElems> widen_call(esimd::simd<uint8_t, bf16
 // gsum (M x 16 fp32, in units of 2^-8 * scale) = A (M x 128 bf16) * one FP8 block. STREAM: the single-use loads of
 // w8_load.hpp; next: the block this thread reads after this one (prefetched; nullptr: none).
 // Registers at M = 8 (64 bytes each): 32 (A) + 16 (two loads) + 8 (widening) + 8 (B) + 4 (A tile) + 8 (gsum) = 76.
-template <int M, bool STREAM = false>
+// LD (experiment): 0 as above; 1 through L2, the whole block's loads issued together up to 4 rows; 2 as 0 with one load live at 8 streamed rows.
+template <int M, bool STREAM_IN = false, int LD = 0>
 inline esimd::simd<float, M * kW4Width> dot(const uint8_t *wp, esimd::simd<bf16, M * kW4Group> a_group, const uint8_t *next = nullptr)
     SYCL_ESIMD_FUNCTION {
   constexpr int kCallElems = bf16t::kCallElems;  // 256 bytes per call, two calls per load
   static_assert(w4::kCalls * kCallElems == w8t::kBlockBytes && 2 * kCallElems == w8t::kLoadBytes);
+  constexpr bool STREAM = STREAM_IN && LD != 1, kAhead = !(M == 8 && (LD == 1 || (LD == 2 && STREAM)));
+  if constexpr (LD == 1 && M <= 4) {
+    esimd::simd<uint8_t, w8t::kBlockBytes> raw;
+#pragma unroll
+    for (int p = 0; p < w8t::kLoads; ++p) raw.template select<w8t::kLoadBytes, 1>(p * w8t::kLoadBytes) = w8t::load<false>(wp + p * w8t::kLoadBytes);
+    esimd::simd<float, M * kW4Width> sum(0.f);
+#pragma unroll
+    for (int j = 0; j < w4::kCalls; ++j) {
+      const esimd::simd<bf16, kCallElems> bj = widen_call(raw.template select<kCallElems, 1>(j * kCallElems));
+      esimd::simd<bf16, M * w4::kKPerCall> a_tile;
+#pragma unroll
+      for (int row = 0; row < M; ++row)
+        a_tile.template select<w4::kKPerCall, 1>(row * w4::kKPerCall) = a_group.template select<w4::kKPerCall, 1>(row * kW4Group + j * w4::kKPerCall);
+      sum = xmx::dpas<8, M, float, float, bf16, bf16>(sum, bj, a_tile);
+    }
+    return sum;
+  }
   if constexpr (STREAM) {
     if (next) w8t::prefetch_block(next);
   }
@@ -61,7 +79,9 @@ inline esimd::simd<float, M * kW4Width> dot(const uint8_t *wp, esimd::simd<bf16,
 #pragma unroll
   for (int p = 0; p < w8t::kLoads; ++p) {
     esimd::simd<uint8_t, w8t::kLoadBytes> nxt;
-    if (p + 1 < w8t::kLoads) nxt = w8t::load<STREAM>(wp + (p + 1) * w8t::kLoadBytes);
+    if constexpr (kAhead) {
+      if (p + 1 < w8t::kLoads) nxt = w8t::load<STREAM>(wp + (p + 1) * w8t::kLoadBytes);
+    }
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
       const int j = 2 * p + i;
@@ -73,7 +93,10 @@ inline esimd::simd<float, M * kW4Width> dot(const uint8_t *wp, esimd::simd<bf16,
             a_group.template select<w4::kKPerCall, 1>(row * kW4Group + j * w4::kKPerCall);
       gsum = xmx::dpas<8, M, float, float, bf16, bf16>(gsum, bj, a_tile);
     }
-    if (p + 1 < w8t::kLoads) cur = nxt;
+    if (p + 1 < w8t::kLoads) {
+      if constexpr (kAhead) cur = nxt;
+      else cur = w8t::load<STREAM>(wp + (p + 1) * w8t::kLoadBytes);
+    }
   }
   return gsum;
 }
