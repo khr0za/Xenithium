@@ -1058,11 +1058,7 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
   const bool swiglu_early = shared_early && fuse && m > 0;
   const RowsRoute rp = rows_route(s, w);
   if (!routed) ev.topk = swiglu_early ? topk_swiglu<32>(q, s, m, sc.logits, w.router.n, sc, rp) : topk<32>(q, s, m, sc.logits, w.router.n, sc, rp);
-  // Temporary A/B switch: rows per FP8 expert block.
-  static const bool fp8_wide = util::env_int_or("XEN_FP8_BLK_ROWS", kMoeBlkRows) == kMoeFp8BlkRows;
-  const bool fp8_blks = s.fp8() && sc.blk && sc.blk_n && moe_rows_fp8_blk_shape(s);
-  const int fp8_blk_rows = fp8_wide && fp8_blks ? moe_rows_fp8_blk_rows_max(s) : kMoeBlkRows;
-  ev.route = group(q, s, m, sc, nullptr, fp8_blk_rows);
+  ev.route = group(q, s, m, sc);
   // The multi-segment cold experts read from a VRAM copy (the same bytes)
   MoeWeights ws = w;
   if (sc.stage_cap > 0 && w.cold && sc.stage && sc.tab2 && sc.stage_list && m >= sc.stage_min_rows && m > kSeg * (sc.stage_min_segs - 1)) {
@@ -1100,10 +1096,10 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
       ev.down = down8(q, s, max_segs, ws, sc);
     }
   } else if (s.fp8()) {
-    if (fp8_blks) {
-      const int max_blks = s.experts + m * s.topk / fp8_blk_rows + 1;
-      ev.gate_up = moe_rows_fp8_gate_up_blk(q, s, max_blks, x, ws, sc, fp8_blk_rows);
-      ev.down = moe_rows_fp8_down_blk(q, s, max_blks, ws, sc, fp8_blk_rows);
+    if (sc.blk && sc.blk_n && moe_rows_fp8_blk_shape(s)) {
+      const int max_blks = moe_rows_max_blks(s, m);
+      ev.gate_up = moe_rows_fp8_gate_up_blk(q, s, max_blks, x, ws, sc);
+      ev.down = moe_rows_fp8_down_blk(q, s, max_blks, ws, sc);
     } else {
       ev.gate_up = moe_rows_fp8_gate_up(q, s, max_segs, x, ws, sc);
       ev.down = moe_rows_fp8_down(q, s, max_segs, ws, sc);
