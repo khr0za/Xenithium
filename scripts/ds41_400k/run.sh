@@ -69,6 +69,8 @@ p_kld() { local b
 p_one() { server one $NEW $SB "${TP8[@]}" -- --slots 1 --context 409600 --kv-pool-tokens 409600 --reserve 1.5 || return 1
   client 700 one $R/source.txt $R/out/one.json 402500 600; local rc=$?; end one; return $rc; }
 p_shared() { server shared $NEW $SB "${PP2[@]}" -- --slots 16 --context 409600 --kv-pool-tokens 507904 --reserve 0.8 --graphs 1 --prefix-cache 1 --prefix-cache-gib 64 --mtp $PACK/dspark_pinned || return 1
+  # Another program's card memory during the load can take the room of the fast prompt path: 870 tok/s in place of 2,000.
+  grep -q "prompt group off" $R/logs/shared.log && { say "prompt group off: no free card memory"; return 1; }
   client 1100 shared $R/source.txt $R/out/shared.json 402500 900 16; local rc=$?
   # The 16-stream bench of 685.7 tok/s (Wave 8) again, with its prompts, and now with its texts: that build had the page error.
   BENCH_OMIT_REASONING_EFFORT=1 timeout 150 python3 $A/results/task789-deepseek-v6p20/fasttrack/tools/sync_b16_probe_v2.py --url http://127.0.0.1:$PORT/v1/chat/completions --timeout 90 \
