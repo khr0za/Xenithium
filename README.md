@@ -1,7 +1,10 @@
 <div align="center">
 
 <h1>
-    <img src="media/logo.svg" alt="Blueshift" width="420" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="media/logo-dark.svg">
+    <img src="media/logo-light.svg" alt="Blueshift" width="440">
+  </picture>
 </h1>
 
 <p>Blueshift is a Linux inference engine and OpenAI-compatible server that runs large language models on 1, 2, 4 or 8 Intel® Arc™ Pro B70 cards.</p>
@@ -18,8 +21,8 @@ Measured on Arc Pro B70 cards with a limit of 150 W for each card. The speeds ar
 | **NemoChonk-Nano-95B** | 2 | MXFP4 (4-bit) experts, int8 for the rest | int8 | 162 | 623 | 5,187 | 0.0028 |
 | **Qwen3.8-27B** | 2 | int8 | BF16 | 100 | 448 | 2,190 | 0.0044 |
 | **Muse-Glimmer-1.5-30B** | 2 | int8 | BF16 | 56 | 394 | 2,234 | 0.0008 |
-| **DeepSeek-V4.1-Flash** ¹ | 8 | GGUF UD-IQ3_XXS (3-bit) | BF16 | 98 | 686 | 5,313 | 0.0200 ² |
-| **DeepSeek-V4.1-Flash** ¹ | 8 | GGUF UD-Q4_K_XL (4-bit) | BF16 | – | 548 | – | 0.0047 ² |
+| **DeepSeek-V4.1-Flash**&nbsp;¹ | 8 | GGUF UD-IQ3_XXS (3-bit) | BF16 | 98 | 686 | 5,313 | 0.0200&nbsp;² |
+| **DeepSeek-V4.1-Flash**&nbsp;¹ | 8 | GGUF UD-Q4_K_XL (4-bit) | BF16 | – | 548 | – | 0.0047&nbsp;² |
 
 **KLD** is the distance from the full-precision model. Lower is better, and our limit is 0.02. DeepSeek UD-IQ3_XXS is at that limit, and the other rows are below it.
 
@@ -287,7 +290,7 @@ The tree also has code for GLM-5.3-Flash, DeepSeek-V4-Flash, Inkling 2 Mini, and
 
 - **Speed:** each stream sends a different short chat request (code, prose or maths) and gets exactly 384 tokens. All streams start together. We count tokens only while all streams run. The temperature is 0 and a drafter is on.
 - **16K prompt:** the server reads one new prompt of 16,200 to 16,800 tokens, with nothing in the prefix cache.
-- **KLD:** the mean KL divergence from the BF16 weights, in nats for each token that the model writes. Qwen4, Qwen3.8 and Muse: 1,024 tokens at 1 stream. NemoChonk: 2,048 tokens at 16 streams, against the official FP8 and MXFP4 weights at full precision on the CPU.
+- **KLD:** the mean KL divergence from the BF16 weights, in nats for each token that the model writes, on code, maths and prose. Qwen4, Qwen3.8 and Muse: 1,024 tokens at 1 stream. NemoChonk: 2,048 tokens at 16 streams, against the official FP8 and MXFP4 weights at full precision on the CPU.
 - **DeepSeek, 16 streams:** 16 different code requests of about 2,360 tokens, with 2,176 of them in the prefix cache. Each stream gets 512 tokens at temperature 0, with the DSpark drafter. UD-Q4_K_XL does not fit on the cards, so a part of its experts was in RAM. The 16-stream values use two groups of 4 cards (`XEN_DS41_PP2_TP4=1`), the other DeepSeek values one group of 8.
 - **DeepSeek, 1 stream and 16K prompt:** no drafter. The 98 tokens per second come after a prompt of 16,249 tokens.
 - **DeepSeek KLD:** [Unsloth's values](https://unsloth.ai/docs/models/deepseek-v4.1-flash) for the same files, UD-IQ3_XXS against BF16 and UD-Q4_K_XL against UD-Q8_K_XL. We did not measure the KLD of our engine with DeepSeek. It rounds some weights to int8, so its KLD can be higher.
