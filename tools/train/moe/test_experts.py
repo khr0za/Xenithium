@@ -93,7 +93,7 @@ def timed(fn, secs=4.0):
     return (time.time() - t0) / n
 
 
-def speed(cfg, n_tokens):
+def speed(cfg, n_tokens, groups=16):
     top_k = cfg["num_experts_per_tok"]
     idx, w = routing(n_tokens, cfg["num_experts"], top_k)
     load = torch.bincount(idx.reshape(-1), minlength=cfg["num_experts"]).float()
@@ -102,7 +102,7 @@ def speed(cfg, n_tokens):
     wk = w.to(torch.bfloat16)
 
     def fwd():
-        return grouped_bmm_experts(x, idx, wk, m.gate_up_proj, m.down_proj, m.act_fn, m.num_experts)
+        return grouped_bmm_experts(x, idx, wk, m.gate_up_proj, m.down_proj, m.act_fn, m.num_experts, groups=groups)
 
     def fwd_bwd():
         m.zero_grad(set_to_none=True)
@@ -116,10 +116,10 @@ def speed(cfg, n_tokens):
     s_f = timed(fwd)
     s_fb = timed(fwd_bwd)
     # padding factor: padded slots processed / real slots
-    g = cfg["num_experts"] // 16
+    g = cfg["num_experts"] // groups
     ld = load[torch.argsort(load, descending=True)]
     padded = sum(int(ld[b].item()) * g for b in range(0, cfg["num_experts"], g))
-    print(json.dumps({"speed": "experts", "tokens": n_tokens,
+    print(json.dumps({"speed": "experts", "tokens": n_tokens, "groups": groups,
                       "ms_fwd": round(s_f * 1e3, 2), "ms_fwd_bwd": round(s_fb * 1e3, 2),
                       "tok_s_fwd": round(n_tokens / s_f), "tok_s_fwd_bwd": round(n_tokens / s_fb),
                       "pad_factor": round(padded / (n_tokens * top_k), 3),
