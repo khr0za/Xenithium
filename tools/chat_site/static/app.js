@@ -182,6 +182,8 @@ function answer(m) {
   if (s.finish === 'length') stats.push('Cut at the maximum tokens');
   const text = el('div', { class: 'text' });
   text.append(markdown(m.text));
+  if (s.finish === 'length' && !m.text.trim()) text.append(el('p', { class: 'wait' }, `The model used all of its ${number(s.tokens)} tokens for thinking and gave no answer. ` +
+    'In Options, raise “Maximum answer tokens” or turn off “Thinking” if the model has it. Then press New answer.'));
   return el('article', { class: 'answer' }, m.thinking && thinking(m.thinking), text, m.error && el('p', { class: 'bad' }, m.error),
     el('div', { class: 'stats' }, stats.map(t => el('span', {}, t)), m.model && el('span', {}, modelOf(m.model)?.name || m.model)),
     el('div', { class: 'row' }, m.text && el('button', { type: 'button', class: 'plain', 'data-copy': m.text }, 'Copy'),
