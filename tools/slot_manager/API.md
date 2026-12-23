@@ -39,7 +39,7 @@ One entry for each variant. The site can group them by `root`.
   "context": 479232, "context_max": 479232, "context_note": null, "max_model_len": 479232, "drafter": true,
   "cards_needed": 2, "slots_needed": 1, "images": false,
   "kld": {"value": 0.0185, "unit": "nats per token", "note": "code 0.004, prose 0.039"},
-  "speed": {"unit": "tokens/s", "streams": {"1": 261, "4": 529, "8": 608, "16": 690}, "prompt": 8850, "note": null},
+  "speed": {"unit": "tokens/s", "streams": {"1": 261, "4": 529, "8": 608, "16": 690}, "normal_chat": 235, "prompt": 8850, "note": null},
   "long_chats": {"tokens_each": 400000, "count": 2, "note": null}, "kv_limit_tokens": 819200,
   "available": true, "unavailable_reason": null, "loads_on_request": true,
   "state": "loading",
@@ -53,6 +53,8 @@ One entry for each variant. The site can group them by `root`.
   `percent` and `left_s` come from the time that the last load of this variant took, so they are estimates. `percent` stays at 99 or less until the model is ready. In `waiting` and `unloading`, `left_s` is `null` and `detail` says what the load waits for.
 - `context` and `drafter` are the values of the loaded copy, else the defaults. `context_note` is `null`, or a warning to show beside the context option.
 - `long_chats`: how many chats of `tokens_each` tokens one copy runs at the same time at full speed. The owner chooses the KV format by this number. `tokens_each` differs between models, so show it too. More chats wait in the queue.
+- `speed.streams`: tokens per second of all streams together in the speed test (1, 4, 8 and 16 streams, temperature 0, mostly code and technical tasks). `speed.prompt`: how fast it reads a prompt.
+  `speed.normal_chat`: about the speed that one user sees with everyday questions and the default settings. It is lower, because the drafter guesses less of such a text. `null` or missing: not measured.
 - `kv_limit_tokens`: the cache memory of one copy at full speed.
 - `kld`, `speed`, `long_chats` and `kv_limit_tokens` are `null` if nobody measured this variant.
 - `loads_on_request`: a chat request loads this model by itself. The 8-card model is `false`: it loads only with `POST /manager/load`.

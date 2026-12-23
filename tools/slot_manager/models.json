@@ -94,6 +94,7 @@
               "8": 739,
               "16": 846
             },
+            "normal_chat": 235,
             "prompt": 8395,
             "note": null
           },
@@ -150,6 +151,7 @@
               "8": 732,
               "16": 840
             },
+            "normal_chat": null,
             "prompt": 9410,
             "note": null
           }
@@ -220,6 +222,7 @@
               "8": 253,
               "16": 394
             },
+            "normal_chat": 38,
             "prompt": 2234,
             "note": null
           },
@@ -299,6 +302,7 @@
               "8": 341,
               "16": 446
             },
+            "normal_chat": 92,
             "prompt": 2190,
             "note": null
           },
