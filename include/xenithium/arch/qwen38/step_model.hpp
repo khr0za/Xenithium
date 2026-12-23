@@ -4,6 +4,9 @@
 #pragma once
 
 #include <algorithm>
+#include <functional>
+#include <optional>
+#include <string>
 #include <vector>
 
 #include "xenithium/arch/qwen38/model.hpp"
@@ -225,6 +228,31 @@ class StepModelAdapter final : public core::StepModel {
   // Prefill calls that start and end at multiples of 64 with 64+ rows compute every row as a cold prefill does (gated
   // by probe prefix part 0); a call under 64 rows does not.
   int snap_align() const override { return 64; }
+  // The KV store (core/kv_store.hpp).
+  int64_t kv_full_speed_tokens() const override { return m_.kv_shared() ? m_.kv_full_speed_tokens() : 0; }
+  std::optional<StoreShape> store_shape() const override {
+    StoreShape s{.layout = m_.store_layout(), .page_bytes = {}, .state_bytes = {}};
+    for (int c = 0; c < m_.cards(); ++c) {
+      size_t page = 0;
+      for (const kernels::KvPageBuf &b : m_.kv_page_bufs(c)) page += b.page_bytes;
+      s.page_bytes.push_back(page);
+      s.state_bytes.push_back(m_.snap_bytes(c));
+    }
+    return s;
+  }
+  std::vector<StoreRun> store_runs(int card, int slot, int page0, int n) const override {
+    std::vector<StoreRun> v;
+    for (const kernels::KvPageBuf &b : m_.kv_page_bufs(card)) model::add_page_runs(v, b.base, b.page_bytes, m_.kv_pages(), slot, page0, n);
+    return v;
+  }
+  std::function<void()> store_fence(int slot) override {
+    (void)slot;
+    return m_.side_copy().fence();
+  }
+  void store_read(int card, const std::vector<StoreRun> &from, char *to) override { m_.side_copy().read(card, from, to); }
+  void store_write(int card, const std::vector<StoreRun> &to, const char *from) override { m_.side_copy().write(card, to, from); }
+  StoreState store_state(int id) override { return m_.snap_bytes_of(id); }
+  StoreState store_state_new(const std::string &meta) override { return m_.snap_new(meta); }
   int rope_tiers() const override { return m_.rope_tiers(); }  // ModelOptions::yarn_tiers
   int64_t rope_tier_limit(int t) const override { return m_.rope_tier_limit(t); }
   void set_rope_tier(int slot, int t) override { m_.set_rope_tier(slot, t); }

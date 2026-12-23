@@ -10,6 +10,9 @@ StubEngine::StubEngine(StubConfig cfg) : cfg_(std::move(cfg)) {
   if (cfg_.script.empty()) cfg_.script.push_back(0);
   cfg_.tokens_per_step = std::clamp(cfg_.tokens_per_step, 1, Event::kMaxTokens);
   stats_.slots = static_cast<uint32_t>(std::max(0, cfg_.slots));
+  stats_.kv_pool_tokens = cfg_.kv_pool_tokens;
+  stats_.kv_full_speed_tokens = cfg_.kv_full_speed_tokens;
+  stats_.kv_store = cfg_.kv_store;
 }
 
 StubEngine::~StubEngine() { stop(); }
@@ -63,6 +66,32 @@ Stats StubEngine::stats() const {
 std::vector<SlotInfo> StubEngine::slots() const {
   std::lock_guard<std::mutex> lk(stats_mu_);
   return slots_pub_;
+}
+
+std::vector<SessionInfo> StubEngine::sessions() const {
+  std::lock_guard<std::mutex> lk(stats_mu_);
+  return sessions_;
+}
+
+bool StubEngine::delete_session(const std::string& id) {
+  std::lock_guard<std::mutex> lk(stats_mu_);
+  return std::erase_if(sessions_, [&](const SessionInfo& s) { return s.id == id; }) > 0;
+}
+
+void StubEngine::remember_chat(const Req& r) {
+  constexpr int64_t kDayMs = 24LL * 60 * 60 * 1000, kDays = 14;
+  const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+  std::lock_guard<std::mutex> lk(stats_mu_);
+  SessionInfo s{.id = r.params.session_id, .level = CacheSource::cards, .branches = 1};
+  if (const auto it = std::ranges::find(sessions_, s.id, &SessionInfo::id); it != sessions_.end()) {
+    s = *it;
+    s.branches += s.id.empty() ? 1 : 0;  // the unnamed ones are a chat each
+    sessions_.erase(it);
+  }
+  s.tokens = std::max(s.tokens, static_cast<int64_t>(r.prompt_len) + r.generated);
+  s.last_used_at_ms = now;
+  s.expires_at_ms = now + kDays * kDayMs;
+  sessions_.insert(sessions_.begin(), std::move(s));
 }
 
 int32_t StubEngine::free_slot() const {
@@ -264,6 +293,7 @@ void StubEngine::loop() {
       }
       if (!r.prefilled) {
         e.cached_tokens = static_cast<int32_t>(r.cached);
+        e.cache_source = r.cached > 0 ? CacheSource::cards : CacheSource::none;
         e.queue_s = static_cast<float>(dsec(r.t_admit - r.t_submit).count());
       }
       if (!r.prefilled && r.params.prompt_logprobs >= 0) {
@@ -288,6 +318,7 @@ void StubEngine::loop() {
       const Finish fin = e.finish;
       events.push_back(std::move(e));
       if (done) {
+        remember_chat(r);
         ++fin_by[static_cast<int>(fin)];
         e2e_add.observe(dsec(clock::now() - r.t_submit).count());
         ++finished;

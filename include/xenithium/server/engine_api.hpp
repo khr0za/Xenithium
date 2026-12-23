@@ -1,10 +1,11 @@
 // Xenithium · the bodies of the console's endpoints (/xenithium/v1/*; docs/engine-endpoints.md), built from plain values
-// on the server's loop thread: status, config, stats, the events stream's tick and state events, drain. JSON with a
+// on the server's loop thread: status, config, stats, sessions, the events stream's tick and state events, drain. JSON with a
 // `schema` field, snake_case keys with their unit in the name, Unix milliseconds for times, null for what is not known.
 #pragma once
 
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -38,6 +39,18 @@ struct ServerView {
 [[nodiscard]] json::Value status_body(const ServerView &s, const core::Stats &st, int64_t now_ms);
 [[nodiscard]] json::Value config_body(const ServerView &s);
 [[nodiscard]] json::Value stats_body(const ServerView &s, const core::Stats &st, int64_t now_ms);
+
+// The KV store's figures (core::KvStoreStats), one table for /metrics, the stats and the sessions' `store`: `name` as JSON
+// has it, xenithium:kv_store_<name> as a metric (a counter with _total).
+struct KvStoreFigure {
+  std::string_view name, help;
+  bool counter;
+  uint64_t core::KvStoreStats::*value;
+};
+[[nodiscard]] std::span<const KvStoreFigure> kv_store_figures();
+
+// GET /xenithium/v1/sessions: the named chats, the unnamed ones' sum, the store (null when it is off).
+[[nodiscard]] json::Value sessions_body(const std::vector<core::SessionInfo> &sessions, const core::KvStoreStats &store);
 
 // One occupied slot of a tick, with what the server knows of its request (null for a caller that may not see them).
 struct SlotView {

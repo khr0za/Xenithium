@@ -9,6 +9,9 @@
 #pragma once
 
 #include <algorithm>
+#include <functional>
+#include <optional>
+#include <string>
 #include <vector>
 
 #include "xenithium/arch/qwen35/model.hpp"
@@ -207,6 +210,31 @@ class StepModelAdapter final : public core::StepModel {
   // continuation starts at a chunk boundary and runs the cold read's own calls (measured: cached == cold, logprobs bit
   // for bit, round 101).
   int snap_align() const override { return m_.call_align(); }
+  // The KV store (core/kv_store.hpp).
+  std::optional<StoreShape> store_shape() const override {
+    if (m_.trained_qsa_on()) return std::nullopt;  // its index of a restored prefix would be missing
+    StoreShape s{.layout = m_.store_layout(), .page_bytes = {}, .state_bytes = {}};
+    for (int c = 0; c < m_.cards(); ++c) {
+      size_t page = 0;
+      for (const kernels::KvPageBuf &b : m_.kv_page_bufs(c)) page += b.page_bytes;
+      s.page_bytes.push_back(page);
+      s.state_bytes.push_back(m_.snap_bytes(c));
+    }
+    return s;
+  }
+  std::vector<StoreRun> store_runs(int card, int slot, int page0, int n) const override {
+    std::vector<StoreRun> v;
+    for (const kernels::KvPageBuf &b : m_.kv_page_bufs(card)) model::add_page_runs(v, b.base, b.page_bytes, m_.kv_pages(), slot, page0, n);
+    return v;
+  }
+  std::function<void()> store_fence(int slot) override {
+    m_.settle_kv(slot);
+    return m_.side_copy().fence();
+  }
+  void store_read(int card, const std::vector<StoreRun> &from, char *to) override { m_.side_copy().read(card, from, to); }
+  void store_write(int card, const std::vector<StoreRun> &to, const char *from) override { m_.side_copy().write(card, to, from); }
+  StoreState store_state(int id) override { return m_.snap_bytes_of(id); }
+  StoreState store_state_new(const std::string &meta) override { return m_.snap_new(meta); }
   int rope_tiers() const override { return m_.rope_tiers(); }  // ModelOptions::yarn_tiers
   int64_t rope_tier_limit(int t) const override { return m_.rope_tier_limit(t); }
   void set_rope_tier(int slot, int t) override {

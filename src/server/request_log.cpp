@@ -18,6 +18,7 @@ json::Value to_json(const RequestRecord &r) {
   v.set("client", json::Value::string(r.client));
   v.set("prompt_tokens", json::Value::integer(r.prompt_tokens));
   v.set("cached_tokens", json::Value::integer(r.cached_tokens));
+  v.set("cache_source", json::Value::string(r.cache_source));
   v.set("completion_tokens", json::Value::integer(r.completion_tokens));
   v.set("queue_ms", optional_int(r.queue_ms));
   v.set("ttft_ms", optional_int(r.ttft_ms));

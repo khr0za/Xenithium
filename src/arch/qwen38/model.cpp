@@ -1280,6 +1280,7 @@ void Model::lend_setup(const ModelOptions &opt, const std::vector<double> *rank)
   else
     std::stable_sort(cand.begin(), cand.end(), [](const auto &a, const auto &b) { return a.second != b.second ? a.second < b.second : a.first < b.first; });
   if (cand.empty()) return refuse("every expert is in VRAM");
+  const size_t cold = cand.size();
   lend_ = model::KvLend(pb, PP, experts_->stride(), 1024, cand.size());
   cand.resize(std::min(cand.size(), lend_.size()));
   lend_cand_ = std::move(cand);
@@ -1301,6 +1302,7 @@ void Model::lend_setup(const ModelOptions &opt, const std::vector<double> *rank)
   lend_copy(0, n);
   lend_upload();
   lend_n_ = n;
+  if (n == static_cast<int>(cold)) lend_full_pages_ = kvp_.limit();
   lend_st_.filled = 0;
   ls_.lent = n;
   char b[200];

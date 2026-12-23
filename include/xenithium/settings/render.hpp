@@ -1,9 +1,12 @@
 // Xenithium · what is generated from the catalog: the server's --help, the snapshot that records every default, range
-// and visibility in review (tests/data/settings_catalog.json).
+// and visibility in review (tests/data/settings_catalog.json), the settings' part of the KV store's layout.
 #pragma once
 
+#include <functional>
 #include <span>
 #include <string>
+
+#include "xenithium/settings/catalog.hpp"
 
 namespace xenithium::settings {
 
@@ -17,5 +20,16 @@ struct Profile;
 // order, then per arch profile the keys it reads: a changed default, a newly hidden setting or a key an arch starts or
 // stops reading is a one-line diff of the snapshot file.
 [[nodiscard]] std::string snapshot_json(std::span<const Profile> profiles);
+
+// The settings' part of the KV store's layout (core::BatchConfig::kv_store_layout, docs/kv-store.md): one "KEY=value"
+// line per setting, in catalog order. A stored cache is only read by a server with the same text.
+// The rule: a setting is IN unless it is sure that it cannot change a stored KV or state byte. Out are the keys of
+// kNoStoredBytes (render.cpp), as long as the catalog marks them Output::same, and what the server does not read
+// (Delivery::front_end). So a new setting is in until somebody puts it on that list. An environment switch has a line
+// only when it is set: a new one does not close the folders of the servers that never set it. A changed built-in default
+// of an unset switch is a change of the code: raise kKvStoreVersion. A value under a secret's name is there as its hash.
+// `values`: values_of(options). `content_id`: what identifies the content behind a path setting's value (the checkpoint,
+// a drafter, an adapter) in place of the path, so a moved folder keeps its cache and a changed one does not.
+[[nodiscard]] std::string store_layout(const Values &values, const std::function<std::string(const std::string &path)> &content_id);
 
 }  // namespace xenithium::settings

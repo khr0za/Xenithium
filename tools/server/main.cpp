@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <memory>
@@ -40,6 +41,8 @@
 #include "xenithium/serve/backend.hpp"
 #include "xenithium/serve/stop.hpp"
 #include "xenithium/server/server.hpp"
+#include "xenithium/settings/check.hpp"
+#include "xenithium/settings/render.hpp"
 #include "xenithium/settings/setting.hpp"
 #include "xenithium/text/chat.hpp"
 #include "xenithium/text/tokenizer.hpp"
@@ -47,6 +50,7 @@
 #include "xenithium/util/env.hpp"
 #include "xenithium/util/host_mem.hpp"
 #include "xenithium/util/json.hpp"
+#include "xenithium/util/sha256.hpp"
 #include "xenithium/util/tls.hpp"
 
 namespace core = xenithium::core;
@@ -190,8 +194,51 @@ std::vector<int32_t> eos_ids(const std::string &dir, const text::Tokenizer &tok)
   return out;
 }
 
+// What stands for a model, drafter or adapter folder in the KV store's layout: its weights id with the size and time of
+// each safetensors file, else (no config.json or no safetensors: an adapter, a pack) those of all its files. The times are
+// in because the weights id reads no tensor: a retrained or abliterated copy of a checkpoint has the same headers and
+// sizes. A value that names no folder or file ("self") stands for itself.
+std::string content_id(const std::string &path, const std::optional<std::string> &weights) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  std::vector<fs::path> files, tensors;
+  if (fs::is_regular_file(path, ec)) files.push_back(path);
+  else
+    for (const fs::directory_entry &e : fs::directory_iterator(path, ec)) {
+      if (!e.is_regular_file(ec)) continue;
+      files.push_back(e.path());
+      if (e.path().extension() == ".safetensors") tensors.push_back(e.path());
+    }
+  if (files.empty()) return path;
+  if (weights && !tensors.empty()) files = std::move(tensors);
+  std::sort(files.begin(), files.end());
+  std::string text = weights.value_or("") + "\n";
+  for (const fs::path &f : files)
+    text += f.filename().string() + " " + std::to_string(fs::file_size(f, ec)) + " " + std::to_string(fs::last_write_time(f, ec).time_since_epoch().count()) + "\n";
+  return xenithium::util::sha256_hex(text);
+}
+
+// The KV store's part of the engine's configuration. `weights`: the model's weights id; without one nothing says which
+// model a stored cache belongs to, so there is no store.
+void configure_store(core::BatchConfig &bc, const serve::Options &o, const std::optional<std::string> &weights) {
+  bc.kv_admit_full_speed = o.kv_admit == "full-speed";
+  if (o.kv_store_dir.empty() || o.prefix_cache == 0) return;
+  if (!weights) {
+    std::fprintf(stderr, "server: KV store off: the model folder has no weights id\n");
+    return;
+  }
+  bc.kv_store_dir = o.kv_store_dir;
+  bc.kv_store_disk_gib = o.kv_store_disk_gib;
+  bc.kv_store_ram_gib = o.kv_store_ram_gib;
+  bc.kv_store_days = o.kv_store_days;
+  bc.kv_store_layout = settings::store_layout(settings::values_of(o), [&](const std::string &path) {
+    std::string err;
+    return content_id(path, path == o.model_dir ? weights : xenithium::model::weights_id(path, err));
+  });
+}
+
 core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &info, const std::vector<int32_t> &eos, const core::AdmissionConfig &adm,
-                               double arch_part_ms) {
+                               double arch_part_ms, const std::optional<std::string> &weights) {
   core::BatchConfig bc;
   bc.model = info;
   bc.eos_ids = eos;
@@ -225,6 +272,7 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
   bc.lend_park_s = o.kv_lend_park_s;  // KV lending vs the prefix cache (qwen38; other archs report no lent pages)
   bc.lend_pressure = o.kv_lend_pressure;
   bc.lend_grace_s = o.kv_lend_grace_s;
+  configure_store(bc, o, weights);
   bc.adaptive_depth = o.adaptive_depth != 0;
   bc.depth_reset_on_new_req = xenithium::util::env_unless_zero("XEN_DEPTH_RESET");
   auto parse_env_int = [](const char *name, const std::optional<std::string_view> &v, int lo, int &out) {
@@ -267,15 +315,21 @@ std::optional<bool> thinking_default(const std::string &setting) {
   return setting == "on";
 }
 
-// What the console's endpoints report and check: the model's identity (its files' weights id: none behind --stub, whose
-// engine serves no weights), how the server was configured, and who may call the admin endpoints.
-void console_report(xenithium::server::Config &cfg, const serve::Options &o, const xenithium::server_cli::Provenance &provenance, std::string_view arch_id) {
+// The model folder's weights id: none behind --stub, whose engine serves no weights.
+std::optional<std::string> model_weights_id(const serve::Options &o) {
+  if (o.stub) return std::nullopt;
+  std::string err;
+  std::optional<std::string> id = xenithium::model::weights_id(o.model_dir, err);
+  if (!id) std::fprintf(stderr, "server: warning: no weights id (%s); GET /v1/models reports null\n", err.c_str());
+  return id;
+}
+
+// What the console's endpoints report and check: the model's identity, how the server was configured, and who may call
+// the admin endpoints.
+void console_report(xenithium::server::Config &cfg, const serve::Options &o, const xenithium::server_cli::Provenance &provenance, std::string_view arch_id,
+                    const std::optional<std::string> &weights) {
   cfg.arch = arch_id;
-  if (!o.stub) {
-    std::string err;
-    cfg.weights_id = xenithium::model::weights_id(o.model_dir, err);
-    if (!cfg.weights_id) std::fprintf(stderr, "server: warning: no weights id (%s); GET /v1/models reports null\n", err.c_str());
-  }
+  cfg.weights_id = weights;
   cfg.settings = xenithium::server_cli::setting_reports(o, provenance);
   cfg.settings_file = provenance.settings_file;
   cfg.preset = o.preset_name;
@@ -426,6 +480,7 @@ int server_main(int argc, char **argv) {
   std::unique_ptr<core::Engine> engine;
   std::optional<memory::Plan> plan;  // what --plan prints for this start (none behind --stub: no weights to place)
   int64_t vocab = 0;
+  const std::optional<std::string> weights = model_weights_id(o);
   if (o.stub) {
     core::StubConfig sc;
     info.max_model_len = static_cast<int32_t>(o.context);
@@ -448,7 +503,7 @@ int server_main(int argc, char **argv) {
     vocab = backend->vocab();
     for (const int32_t id : backend->stop_ids())
       if (std::find(eos.begin(), eos.end(), id) == eos.end()) eos.push_back(id);
-    core::BatchConfig bc = batch_config(o, info, eos, adm, backend->prefill_part_ms());
+    core::BatchConfig bc = batch_config(o, info, eos, adm, backend->prefill_part_ms(), weights);
     if (xenithium::server::MediaHook *mh = backend->media()) {  // Image ids -> the image token
       bc.media_token = mh->image_token();
       bc.media_token_of = [mh](int32_t id) { return mh->pad_token(id); };
@@ -481,7 +536,7 @@ int server_main(int argc, char **argv) {
   scfg.machine = xenithium::util::this_machine();
   if (backend) scfg.drafter = backend->drafter();
   if (o.report_launch) fill_launch(scfg, std::vector<std::string>(argv + 1, argv + argc), g_start_env);  // and how it was started (opt-in: it shows local paths)
-  console_report(scfg, o, provenance, arch->id());
+  console_report(scfg, o, provenance, arch->id(), weights);
   if (plan) plan_report(scfg, *plan);
   scfg.fetch.enabled = o.media_urls != 0;  // Http(s) media URLs
   scfg.fetch.allowed_domains = xenithium::util::split_domains(o.media_domains);
@@ -519,7 +574,8 @@ int server_main(int argc, char **argv) {
     g_server = nullptr;  // qwen38-27b: a second SIGINT during shutdown hit the destroyed server (segfault after "stopped")
     std::fprintf(stderr, "server: stopping (signal %d): no new requests; the open ones end at this step\n", static_cast<int>(g_stop_signal));
     // Before the server goes: the engine's events go to it. The stop joins the step thread, so it has the same limit as
-    // the cards' wait: a card that hangs inside a step must not hold the stop for ever.
+    // the cards' wait: a card that hangs inside a step must not hold the stop for ever. After the last step it writes the
+    // KV store's RAM copies to disk, at most 20 s of the 30: 10 s are left for that step.
     if (std::string why; serve::wait_idle([&] { engine->stop(); }, std::chrono::seconds(kStopLimitS), &why) != serve::StopWait::idle) {
       std::fprintf(stderr, "server: stop: the engine's step did not end in %d s%s%s: exiting without freeing (the kernel can log a GPU fault)\n", kStopLimitS,
                    why.empty() ? "" : ": ", why.c_str());

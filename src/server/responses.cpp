@@ -256,7 +256,7 @@ bool to_chat(const Value &r, Value &chat, std::string &err, std::string &param) 
   }
   for (const char *k : {"model", "stream", "temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty",
                         "repetition_penalty", "seed", "stop", "ignore_eos", "logit_bias", "parallel_tool_calls",
-                        "chat_template_kwargs", "skip_special_tokens", "include_stop_str_in_output", "min_tokens"})
+                        "chat_template_kwargs", "skip_special_tokens", "include_stop_str_in_output", "min_tokens", "session_id"})
     if (const Value *v = r.get(k)) chat.set(k, *v);
   return true;
 }
@@ -314,9 +314,10 @@ json::Value output_items(const std::string &reasoning, const std::string &conten
   return out;
 }
 
-json::Value usage(long long input, long long cached, long long output, long long reasoning) {
+json::Value usage(long long input, long long cached, std::string_view source, long long output, long long reasoning) {
   Value in_d = Value::object();
   in_d.set("cached_tokens", Value::integer(cached));
+  in_d.set("cache_source", Value::string(source));
   Value out_d = Value::object();
   out_d.set("reasoning_tokens", Value::integer(reasoning));
   Value u = Value::object();

@@ -9,6 +9,8 @@
 #include "xenithium/settings/catalog.hpp"
 #include "xenithium/settings/profile.hpp"
 #include "xenithium/util/json.hpp"
+#include "xenithium/util/secrets.hpp"
+#include "xenithium/util/sha256.hpp"
 
 namespace xenithium::settings {
 
@@ -73,6 +75,39 @@ Value snapshot_entry(const Catalog &cat, const Setting &s) {
   return o;
 }
 
+// Settings that cannot change a byte of a stored cache (store_layout). Only rows that a prompt call wrote are stored, so
+// what only shapes a decode step's drafts is here; a decode step's numerics are not (short prompt calls can run on its kernels).
+constexpr std::string_view kNoStoredBytes[] = {
+    // names, addresses, access (the chat template: the text is in the keys)
+    "XEN_SERVED_NAME", "XEN_CHAT_TEMPLATE", "XEN_HOST", "XEN_PORT", "XEN_CORS_ORIGIN", "XEN_ADMIN_TOKEN", "XEN_API_KEYS_FILE", "XEN_PRESET_NAME",
+    // images: only the part before the first one is stored
+    "XEN_VISION_MAX_PIXELS", "XEN_VISION_IMAGES", "XEN_MEDIA_URLS", "XEN_MEDIA_DOMAINS", "XEN_MEDIA_TIMEOUT", "XEN_VISION_FFMPEG",
+    "XEN_VIDEO_MAX_PIXELS", "XEN_VIDEO_FPS",
+    // how much is held at once, and which card or memory holds it
+    "XEN_SLOTS", "XEN_CARD", "XEN_Q38_CARD", "XEN_KV_POOL_TOKENS", "XEN_RESERVE", "XEN_HOT", "XEN_HOT_GIB", "XEN_HOT_RANK", "XEN_HOT_RANK_FILE",
+    "XEN_EXPERT_EXCHANGE", "XEN_WAIT_WARM_S", "XEN_KV_LEND", "XEN_KV_LEND_KEEP", "XEN_KV_LEND_PARK_S", "XEN_KV_LEND_PRESSURE", "XEN_KV_LEND_GRACE_S",
+    "XEN_KV_ADMIT",
+    // when prompts are read, and which caches are kept (XEN_PREFIX_LIVE is not here: it reads prompt rows after decoded ones)
+    "XEN_PREFILL_STALL_MS", "XEN_PREFILL_PART_MS", "XEN_PREFILL_MERGE", "XEN_PREFILL_SHARE", "XEN_PREFILL_COHORT", "XEN_PF_COALESCE_MS",
+    "XEN_PF_COALESCE_MIN", "XEN_PREFIX_CACHE", "XEN_PREFIX_CACHE_GIB", "XEN_PREFIX_MARK_MIN", "XEN_PC_MARK_LAST", "XEN_PC_SLOT_RESERVE",
+    "XEN_PC_FORK_UNSHARED", "XEN_KV_STORE_DIR", "XEN_KV_STORE_DISK_GIB", "XEN_KV_STORE_RAM_GIB", "XEN_KV_STORE_DAYS",
+    // how many drafts a decode step checks
+    "XEN_DRAFTER_CUT", "XEN_DRAFTER_TREE", "XEN_DRAFTER_TREE_SEQS", "XEN_DRAFTER_TREE_NOISE", "XEN_DRAFTER_TREE_WIDE", "XEN_DRAFTER_WIDE",
+    "XEN_DRAFT_DEPTHS", "XEN_MTP_DEPTH", "XEN_ADAPTIVE_DEPTH", "XEN_UNEQUAL_SEGMENTS", "XEN_LOOKUP", "XEN_LOOKUP_DEEP", "XEN_CONF_ROWS",
+    "XEN_DEPTH_RESET", "XEN_DEPTH_HOLD", "XEN_DEPTH_MARGIN", "XEN_DEPTH_EXPLORE", "XEN_BATCH_DEPTHS", "XEN_DRAFT_CONF_CUT", "XEN_CONF_LOGIT_BINS",
+    // a request's sampling where it names none
+    "XEN_TEMPERATURE", "XEN_TOP_P", "XEN_TOP_K", "XEN_MIN_P", "XEN_PRESENCE_PENALTY", "XEN_REPETITION_PENALTY", "XEN_THINKING",
+    // the queue, the connections, the process, the logs
+    "XEN_MAX_QUEUE", "XEN_QUEUE_POLICY", "XEN_QUEUE_AGING", "XEN_QUEUE_TIMEOUT", "XEN_IDLE_TIMEOUT", "XEN_SSE_KEEPALIVE_MS", "XEN_SAMPLE_THREADS",
+    "XEN_THREADS", "XEN_MOE_CPU_THREADS", "XEN_MOE_CPU_CORES", "XEN_RT_SPIN_US", "XEN_WARMUP", "XEN_LOG_INTERVAL", "XEN_STUB", "--stub-step-ms",
+    "--stub-tokens-per-step", "XEN_REPORT_LAUNCH", "XEN_PF_LOG", "XEN_REQ_LOG", "XEN_TOOL_PARSE_LOG", "XEN_PC_LCP_LOG", "XEN_DEPTH_TRACE",
+};
+
+bool changes_stored_bytes(const Setting &s) {
+  if (s.delivery == Delivery::front_end) return false;
+  return s.output != Output::same || std::ranges::find(kNoStoredBytes, s.id()) == std::end(kNoStoredBytes);
+}
+
 // The description up to its first ". " or the end of its first paragraph.
 std::string_view first_sentence(std::string_view brief) {
   const size_t para = std::min(brief.find('\n'), brief.size());
@@ -127,6 +162,20 @@ std::string snapshot_json(std::span<const Profile> profiles) {
     first = false;
   }
   out += "\n}}\n";
+  return out;
+}
+
+std::string store_layout(const Values &values, const std::function<std::string(const std::string &path)> &content_id) {
+  std::string out;
+  for (const Setting &s : catalog().all()) {
+    if (!changes_stored_bytes(s)) continue;
+    const auto v = values.find(s.id());
+    std::string value = v == values.end() ? catalog().default_of(s) : v->second;
+    if (s.delivery == Delivery::environment && value.empty()) continue;
+    if (s.path != PathRole::none && !value.empty()) value = content_id(value);
+    if (util::secret_name(s.id())) value = util::sha256_hex(value);  // the text goes to the disk
+    out += std::string(s.id()) + "=" + value + "\n";
+  }
   return out;
 }
 

@@ -25,6 +25,7 @@ xenithium_test(tokenizer LIBS xenithium_text)
 xenithium_test(chat LIBS xenithium_text)
 xenithium_test(jinja LIBS xenithium_text)
 target_compile_definitions(xenithium-test-jinja PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+xenithium_test(kv-store-engine-host TIMEOUT 300 LIBS xenithium_serve)  # the batch engine with the KV store over a model in host memory: restart, RAM level, preemption, admission, delete, cancels
 xenithium_test(server LIBS xenithium_serve)
 target_compile_definitions(xenithium-test-server PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")  # tests/data/vision
 xenithium_test(launch TIMEOUT 120 LIBS xenithium_launch)

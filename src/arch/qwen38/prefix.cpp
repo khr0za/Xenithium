@@ -9,9 +9,12 @@
 // kernels:kv_copy_pages, then restores.
 #include <cstdio>
 #include <algorithm>
+#include <array>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 
 #include "model_internal.hpp"
 #include "xenithium/kernels/attention/kv_copy.hpp"
@@ -72,23 +75,32 @@ void Model::snap_copy(int slot, SnapRec &r, bool save) {
   }
 }
 
-int Model::snap_save(int slot) {
-  if (snap_cap_ <= 0) return -1;
-  if (slot < 0 || slot >= slots()) throw std::invalid_argument("qwen38 model: no such slot");
-  if (pf_run_has(slot)) throw std::logic_error("qwen38 model: a snapshot with the slot's prefill call pending");
-  const Seq &sq = seqs_[static_cast<size_t>(slot)];
-  if (!sq.pf_committed || sq.pending) throw std::logic_error("qwen38 model: a snapshot is taken right after a prefill call");
-  int id = -1;
-  for (size_t i = 0; i < snaps_.size() && id < 0; ++i)
-    if (!snaps_[i].used) id = static_cast<int>(i);
+int Model::snap_slot() {
+  int id = -1, leased = 0;
+  for (size_t i = 0; i < snaps_.size() && id < 0; ++i) {
+    if (snaps_[i].idle()) id = static_cast<int>(i);
+    else leased += !snaps_[i].used;  // freed, but the KV store still copies it: it does not count against the capacity
+  }
   if (id < 0) {
-    if (static_cast<int>(snaps_.size()) >= snap_cap_) return -1;
+    if (static_cast<int>(snaps_.size()) - leased >= snap_cap_) return -1;
     snaps_.emplace_back();
     id = static_cast<int>(snaps_.size()) - 1;
   }
   SnapRec &r = snaps_[static_cast<size_t>(id)];
   for (int c = 0; c < nc_; ++c)
     if (!r.host[c]) r.host[c] = fab_.alloc_host(std::max<size_t>(snap_bytes(c), 4096));
+  return id;
+}
+
+int Model::snap_save(int slot) {
+  if (snap_cap_ <= 0) return -1;
+  if (slot < 0 || slot >= slots()) throw std::invalid_argument("qwen38 model: no such slot");
+  if (pf_run_has(slot)) throw std::logic_error("qwen38 model: a snapshot with the slot's prefill call pending");
+  const Seq &sq = seqs_[static_cast<size_t>(slot)];
+  if (!sq.pf_committed || sq.pending) throw std::logic_error("qwen38 model: a snapshot is taken right after a prefill call");
+  const int id = snap_slot();
+  if (id < 0) return -1;
+  SnapRec &r = snaps_[static_cast<size_t>(id)];
   r.pos = sq.pos;
   r.rope_delta = sq.rope_delta;
   r.gdn_par = sq.gdn_par;
@@ -139,6 +151,77 @@ void Model::snap_restore(int slot, int id) {
   batch_slots_.erase(std::remove(batch_slots_.begin(), batch_slots_.end(), slot), batch_slots_.end());
 }
 
+std::vector<k::KvPageBuf> Model::kv_page_bufs(int c) const {
+  std::vector<k::KvPageBuf> bufs;
+  auto add = [&](const k::QsaCache &cc, const k::QsaShape &sh) {
+    bufs.push_back({cc.k, k::qsa_page_kv_bytes(sh)});
+    bufs.push_back({cc.v, k::qsa_page_v_bytes(sh)});
+    if (cc.ks && cc.vs) {
+      bufs.push_back({cc.ks, k::qsa_page_scale_floats(sh) * 4});
+      bufs.push_back({cc.vs, k::qsa_page_vscale_floats(sh) * 4});
+    }
+    bufs.push_back({cc.kc, k::qsa_page_kc_elems() * 2});
+  };
+  const Card &K = *cards_[static_cast<size_t>(c)];
+  for (int l : qs_.layers) add(K.qc[static_cast<size_t>(l)], qs_.shape_of(c));
+  if (mtp_) {  // the drafter's layer: the target's shape with its own KV dtype (drafter.cpp)
+    auto sh = qs_.shape_of(c);
+    sh.kv = opt_.mtp_kv;
+    add(mtp_->cards[static_cast<size_t>(c)].qc, sh);
+  }
+  return bufs;
+}
+
+// ---- the KV store's view ----
+
+namespace {
+struct SnapMeta {  // SnapRec's host part as stored (kKvStoreVersion covers its layout)
+  int64_t pos, rope_delta, gdn_par;
+  std::array<int64_t, std::tuple_size_v<decltype(k::PleContext::prev)>> ple;
+};
+}  // namespace
+
+SideCopy &Model::side_copy() {
+  if (!side_copy_) side_copy_ = std::make_unique<SideCopy>(fab_);
+  return *side_copy_;
+}
+
+std::string Model::store_layout() const {
+  std::string s = "qwen38 cards " + std::to_string(nc_) + " v-means " + v_mean_id_;
+  for (size_t t = 0; t < tier_limit_.size(); ++t)
+    s += "\ntier " + std::to_string(tier_limit_[t]) + " " + std::to_string(tier_factor_[t]) + " " + std::to_string(tier_base_[t]);
+  for (int c = 0; c < nc_; ++c) {
+    s += "\ncard";
+    for (const auto &b : kv_page_bufs(c)) s += " " + std::to_string(b.page_bytes);
+    s += " |";
+    for (const size_t b : snap_piece_bytes(c)) s += " " + std::to_string(b);
+  }
+  return s;
+}
+
+model::SnapBytes Model::snap_bytes_of(int id) {
+  const SnapRec &r = snaps_.at(static_cast<size_t>(id));
+  const SnapMeta m{r.pos, r.rope_delta, r.gdn_par, r.ple.prev};
+  model::SnapBytes b{.id = id, .meta = {reinterpret_cast<const char *>(&m), sizeof m}, .host = {}, .wait = side_copy().fence(), .hold = r.lease};
+  for (int c = 0; c < nc_; ++c) b.host.push_back(static_cast<char *>(r.host[c]));
+  return b;
+}
+
+model::SnapBytes Model::snap_new(const std::string &meta) {
+  SnapMeta m;
+  if (meta.size() != sizeof m) throw std::logic_error("qwen38 model: a stored snapshot of another layout");
+  std::memcpy(&m, meta.data(), sizeof m);
+  const int id = snap_slot();
+  if (id < 0) return {};
+  SnapRec &r = snaps_[static_cast<size_t>(id)];
+  r.pos = m.pos;
+  r.rope_delta = m.rope_delta;
+  r.gdn_par = static_cast<int>(m.gdn_par);
+  r.ple.prev = m.ple;
+  r.used = true;
+  return snap_bytes_of(id);  // (its wait: a restore of the id's last snapshot may still read the buffers)
+}
+
 void Model::snap_fork(int dst, int src, int id) {
   if (dst == src || dst < 0 || src < 0 || dst >= slots() || src >= slots()) throw std::invalid_argument("qwen38 model: a fork takes two slots");
   if (id < 0 || id >= static_cast<int>(snaps_.size()) || !snaps_[static_cast<size_t>(id)].used) throw std::invalid_argument("qwen38 model: no such snapshot");
@@ -151,26 +234,10 @@ void Model::snap_fork(int dst, int src, int id) {
   }
   for (int c = 0; c < nc_; ++c) {
     auto &q = fab_.compute(c);
+    const std::vector<k::KvPageBuf> bufs = kv_page_bufs(c);
     // waited: kv_copy_pages reads the pairs right behind, and the in-order queue alone did not order a copy and the
     // next kernel on the B60 (L0 v2)
     q.memcpy(fork_pages_[c], pairs.data(), pairs.size() * 4).wait();
-    std::vector<k::KvPageBuf> bufs;
-    auto add = [&](const k::QsaCache &cc, const k::QsaShape &sh) {
-      bufs.push_back({cc.k, k::qsa_page_kv_bytes(sh)});
-      bufs.push_back({cc.v, k::qsa_page_v_bytes(sh)});
-      if (cc.ks && cc.vs) {
-        bufs.push_back({cc.ks, k::qsa_page_scale_floats(sh) * 4});
-        bufs.push_back({cc.vs, k::qsa_page_vscale_floats(sh) * 4});
-      }
-      bufs.push_back({cc.kc, k::qsa_page_kc_elems() * 2});
-    };
-    const Card &K = *cards_[static_cast<size_t>(c)];
-    for (int l : qs_.layers) add(K.qc[static_cast<size_t>(l)], qs_.shape_of(c));
-    if (mtp_) {  // the drafter's layer: the target's shape with its own KV dtype (drafter.cpp)
-      auto sh = qs_.shape_of(c);
-      sh.kv = opt_.mtp_kv;
-      add(mtp_->cards[static_cast<size_t>(c)].qc, sh);
-    }
     k::kv_copy_pages(q, bufs, fork_pages_[c], fork_pages_[c] + n, n);
   }
   snap_restore(dst, id);

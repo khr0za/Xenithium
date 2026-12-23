@@ -40,6 +40,7 @@ constexpr Choice kKvLendKeepChoices[] = {{"8192"}, {"32768"}, {"131072"}};
 constexpr Choice kKvLendParkSChoices[] = {{"0", "never"}, {"60"}, {"300"}, {"900"}, {"3600"}};
 constexpr Choice kKvLendPressureChoices[] = {{"kv"}, {"lru"}, {"idle"}};
 constexpr Choice kKvLendGraceSChoices[] = {{"30"}, {"60"}, {"300"}};
+constexpr Choice kKvAdmitChoices[] = {{"full-speed", "below the full-speed size"}, {"pool", "up to the whole pool"}};
 constexpr Choice kExpertExchangeChoices[] = {{"on"}, {"off"}};
 constexpr Choice kDirectLruChoices[] = {{"", "auto (when the cold experts do not fit)"}, {"0", "off (the GGUF map)"}, {"1", "on"}};
 constexpr Choice kPreloadColdChoices[] = {{"", "only when all cold experts fit"}, {"0", "never"}, {"1", "up to the bound"}};
@@ -337,6 +338,17 @@ constexpr Setting kEntries[] = {
      .kind = Kind::real, .bounds = {.lo = 0, .choices = kKvLendGraceSChoices}, .bind = bind<&serve::Options::kv_lend_grace_s>(), .unit = "s",
      .value_hint = "S", .needs = {Capability::expert_tiering}, .hidden = true,
      .brief = "qwen38, lending pressure `idle`: how long a cached conversation is safe from being dropped for the experts."},
+    {.key = "XEN_KV_ADMIT", .flag = "--kv-admit", .label = "KV a new request may fill", .group = Group::capacity, .kind = Kind::choice,
+     .bounds = {.choices = kKvAdmitChoices}, .bind = bind<&serve::Options::kv_admit>(), .value_hint = "full-speed|pool",
+     .brief = "When a new request starts beside running ones. A request that runs alone always starts.\n"
+         "\n"
+         "`full-speed`  only while its prompt and reply (counted up to 8,192 tokens) fit into the KV size that keeps the model at full speed; else it "
+         "waits. With KV lending that is the size at which no expert leaves the VRAM; for other models it is the whole pool\n"
+         "`pool`  while it fits into the whole KV pool\n"
+         "\n"
+         "Gives (full-speed): + speed of the running streams when long chats meet.\n"
+         "Takes (full-speed): - time in the queue for the request that waits.\n"
+         "Output: identical."},
     {.key = "XEN_EXPERT_EXCHANGE", .flag = "--expert-exchange", .label = "Hot experts follow the traffic", .group = Group::capacity, .kind = Kind::choice,
      .bounds = {.choices = kExpertExchangeChoices}, .bind = bind<&serve::Options::expert_exchange>(), .value_hint = "on|off",
      .needs = {Capability::expert_tiering},

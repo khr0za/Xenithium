@@ -62,8 +62,10 @@
 #include "xenithium/core/admission.hpp"
 #include "xenithium/core/conf_rows.hpp"
 #include "xenithium/core/engine.hpp"
+#include "xenithium/core/kv_store.hpp"
 #include "xenithium/core/sampler.hpp"
 #include "xenithium/core/suffix_drafter.hpp"
+#include "xenithium/model/kv_bytes.hpp"
 
 namespace xenithium::core {
 
@@ -469,10 +471,7 @@ class StepModel {
   virtual std::optional<StoreShape> store_shape() const { return std::nullopt; }
   // Device memory of card `card` that holds the slot's logical pages [page0, page0 + n), in the file's order: buffer by
   // buffer, page by page (runs of neighbours joined). Step thread.
-  struct StoreRun {
-    void *dev = nullptr;
-    size_t bytes = 0;
-  };
+  using StoreRun = model::KvRun;
   virtual std::vector<StoreRun> store_runs(int card, int slot, int page0, int n) const { (void)card, (void)slot, (void)page0, (void)n; return {}; }
   // Step thread: what the slot still owes its pages is submitted; the function returned waits (any thread) until everything
   // submitted so far is on the cards. A store_read of those pages calls it first.
@@ -480,16 +479,9 @@ class StepModel {
   // Copies between the runs and host memory. Any thread, several at once; done when it returns.
   virtual void store_read(int card, const std::vector<StoreRun> &from, char *to) { (void)card, (void)from, (void)to; }
   virtual void store_write(int card, const std::vector<StoreRun> &to, const char *from) { (void)card, (void)to, (void)from; }
-  // A snapshot's host bytes. store_state(id): they stay until every copy of the result is gone, also when the snapshot is
-  // freed; wait() (any thread) returns when they are there. store_state_new(meta): a snapshot id for bytes from the store:
-  // after wait() the caller fills host[card], then snap_restore works as with a saved one (id -1: every snapshot in use).
-  struct StoreState {
-    int id = -1;
-    std::string meta;                // the host's part of the snapshot
-    std::vector<char *> host;        // [card], StoreShape::state_bytes each
-    std::function<void()> wait;
-    std::shared_ptr<void> hold;
-  };
+  // A snapshot's host bytes (host[card]: StoreShape::state_bytes each). store_state_new(meta): a snapshot id for bytes from
+  // the store: after wait() the caller fills them, then snap_restore works as with a saved one.
+  using StoreState = model::SnapBytes;
   virtual StoreState store_state(int id) { (void)id; return {}; }
   virtual StoreState store_state_new(const std::string &meta) { (void)meta; return {}; }
 };
@@ -719,6 +711,8 @@ class BatchEngine final : public Engine {
   void cancel(uint64_t id) override;
   Stats stats() const override;
   std::vector<SlotInfo> slots() const override;
+  std::vector<SessionInfo> sessions() const override;
+  bool delete_session(const std::string &id) override;
   const ModelInfo &model() const override { return cfg_.model; }
   // Warm-up before serving: the first use of a shape pays one-time costs
   // (the first prefill call, step / drafter graph recording). Runs the waves through the step
@@ -761,6 +755,9 @@ class BatchEngine final : public Engine {
     bool held = false;
     uint64_t hold_id = 0;
     int64_t hold_len = -1;
+    std::unique_ptr<KvChain> chain;  // the KV store's page hashes of the prompt (null: no store)
+    int64_t store_end = 0;  // the prompt's first image position: nothing past it is stored
+    bool forget = false;    // its session was deleted
   };
   struct Req {
     ~Req() {
@@ -798,6 +795,12 @@ class BatchEngine final : public Engine {
     int tier = 0;  // its YaRN tier (StepModel::rope_tiers); past the tier's positions it resumes in the next
     bool aborted = false;  // its split prefill call was dropped (the slot's live state is undefined)
     bool pc_dropped = false;  // finished, its pages taken in this loop's KV check: nothing to park
+    // the KV store (batch_engine_store.cpp)
+    std::unique_ptr<KvChain> chain;  // null: no store
+    int64_t store_end = 0;
+    int64_t stored_to = 0;  // the blocks below are in the store (or on their way)
+    CacheSource source = CacheSource::none;  // of `cached`
+    bool forget = false;
     // draft position j's acceptance given j - 1 accepted (-1: unseen); 15 positions (kDepthMax)
     float acc_p[15] = {-1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f};
     int acc_n[15] = {};  // its observations
@@ -830,6 +833,16 @@ class BatchEngine final : public Engine {
     int32_t tok = -1;
     TokenLogprob lp;
     bool has_lp = false;
+  };
+
+  // A request whose cache the KV store brings to its slot. The slot is neither free nor active meanwhile.
+  struct Loading {
+    std::unique_ptr<Req> req;
+    std::shared_ptr<KvLoad> load;
+    KvState state;
+    int slot = -1;
+    int snap = -1;  // the snapshot its state goes into
+    clock::time_point t0;
   };
 
   void loop();
@@ -932,7 +945,14 @@ class BatchEngine final : public Engine {
   // The prefix cache. place: a free slot for a prompt (positions [0, need) of pages), continuing the longest
   // cached prefix when use_cache: returns the slot and sets start (prompt tokens already on it), or -1 (the pages are not
   // free even after evicting parked sequences: nothing changed).
-  int place(const std::vector<int32_t> &prompt, int64_t need, bool use_cache, int64_t &start, int tier);
+  // reply: the tokens it may still generate (admission's reserve). chain: the KV store may bring the prefix; `load` is then
+  // set and start is where the request continues once it is there.
+  struct Placed {
+    int64_t start = 0;
+    CacheSource source = CacheSource::none;
+    std::unique_ptr<Loading> load;
+  };
+  int place(const std::vector<int32_t> &prompt, int64_t need, bool use_cache, int64_t reply, const KvChain *chain, Placed &out, int tier);
   // the smallest YaRN tier holding n tokens plus room to grow: the rest of max_tokens up to a quarter of the
   // tier, and at least a page and the step's writes ahead (rem: the tokens it may still generate)
   int tier_for(int64_t n, int64_t rem) const;
@@ -950,6 +970,8 @@ class BatchEngine final : public Engine {
     std::chrono::steady_clock::time_point parked{};  // when it was parked (lend_park_s / lend_grace_s)
     int tier = -1;  // the YaRN tier of its sequence (a prefix is reused in that tier only)
     int64_t pend = -1;  // parked: its last prompt's length (prefix_slot_reserve; -1: none)
+    std::string session;  // parked: its last request's session_id
+    int64_t last_used_ms = 0;  // parked: Unix ms
   };
   const Req *busy(int slot) const;  // the active request on the slot (null: free)
   bool is_free(int slot) const;
@@ -977,6 +999,20 @@ class BatchEngine final : public Engine {
   void lend_park_timeout();
   void lend_pressure(int slot, int64_t tokens, int keep_a, int keep_b);
   double lend_park_wait_s() const;  // seconds until the next park timeout (< 0: none pending)
+  // ---- the KV store (batch_engine_store.cpp) ----
+  void store_open();
+  void store_prepare(Submit &s);  // submitting thread: the prompt's keys, the chats other servers wrote
+  int64_t store_blocks(Req &r, const std::vector<int32_t> &tokens, int64_t end);  // queues the whole blocks below end; the position reached
+  void store_commit(Req &r);      // its chat's record and states: an answer ended or the slot is given up
+  void store_settle(int slot);    // before the slot's pages change hands
+  std::optional<KvHit> store_find(const std::vector<int32_t> &prompt, const KvChain &chain, int tier, int64_t more_than) const;
+  std::unique_ptr<Loading> store_load(int slot, const KvHit &hit);  // null: every snapshot in use
+  void store_finish_loads();      // requests whose cache arrived become active; a failed one goes back to resume_
+  std::unique_ptr<Req> store_unload(size_t i);  // loading_[i] given up: its slot is free, its pages are back
+  void store_forgets(const std::vector<std::string> &ids);  // deleted sessions
+  void store_stop();              // the step thread's end
+  size_t running_now() const { return active_.size() + loading_.size(); }
+  int64_t admit_reserve(const Req &r) const;  // pages (tokens) an admitted request may still take under kv_admit_full_speed
   void pc_clear();                  // every cache (the warm-up's end)
   void pc_stats();
 
@@ -989,12 +1025,15 @@ class BatchEngine final : public Engine {
   std::condition_variable cv_;
   std::vector<Submit> submits_;
   std::vector<uint64_t> cancels_;
+  std::vector<std::string> forgets_;  // sessions deleted (delete_session)
+  bool store_event_ = false;  // a KV store load ended
   bool stop_ = false;
 
   mutable std::mutex stats_mu_;
   Stats stats_;
   LoopClock loop_clock_;              // under stats_mu_
   std::vector<SlotInfo> slots_pub_;  // under stats_mu_: the active requests as of the last loop
+  std::vector<SessionInfo> sessions_pub_;  // under stats_mu_: the sessions on the cards as of the last loop
   // The step thread's phase while it is in scope (a prefill call, a snapshot copied back), the one before it after.
   class PhaseScope {
    public:
@@ -1014,6 +1053,10 @@ class BatchEngine final : public Engine {
   std::deque<Submit> waiting_;
   std::vector<std::unique_ptr<Req>> active_;
   std::deque<std::unique_ptr<Req>> resume_;  // preempted requests, readmitted before waiting_
+  std::vector<std::unique_ptr<Loading>> loading_;
+  std::unique_ptr<KvStore> store_;           // null: off
+  StepModel::StoreShape store_shape_;
+  bool warming_ = false;                     // warm_up runs: no store
   bool kv_shared_ = false;                   // the model's slots share a KV pool
   std::vector<int> free_slots_;
   bool pc_on_ = false;                       // the prefix cache

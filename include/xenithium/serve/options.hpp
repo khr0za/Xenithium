@@ -83,6 +83,7 @@ struct Options {
   double kv_lend_park_s = 3600;  // qwen38: a parked prefix above the keep is dropped after this long (0 = never)
   std::string kv_lend_pressure = "kv";  // qwen38: kv | lru | idle (core:BatchConfig:lend_pressure)
   double kv_lend_grace_s = 60;  // qwen38: with idle, parked at least this long
+  std::string kv_admit = "full-speed";  // full-speed | pool: the KV a new request may fill beside running ones (core::BatchConfig::kv_admit_full_speed)
   std::string expert_exchange = "on";  // qwen38: the hot experts follow the decode traffic while serving (on|off)
 
   // ---- weights ----
@@ -169,6 +170,10 @@ struct Options {
   // chat prompt is a mark, and each slot keeps the snapshot its next turn continues from; 0 = the plain LRU store
   int pc_mark_last = 1;
   int pc_slot_reserve = 1;
+  // the KV store behind it: finished chats' caches in host RAM and on disk (core/kv_store.hpp, docs/kv-store.md)
+  std::string kv_store_dir;  // the store's folder; empty = no store
+  double kv_store_disk_gib = 800, kv_store_ram_gib = 64;
+  double kv_store_days = 14;  // days a chat stays after its last message
 
   // ---- image input ----
   int vision = 0;  // load the checkpoint's vision tower (qwen38); 0 = text only

@@ -52,6 +52,9 @@
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/kv_lend.hpp"
 #include "xenithium/model/placement.hpp"
+#include "xenithium/arch/common/side_copy.hpp"
+#include "xenithium/kernels/attention/kv_copy.hpp"
+#include "xenithium/model/kv_bytes.hpp"
 #include "xenithium/model/kv_pages.hpp"
 #include "xenithium/rt/fabric.hpp"
 
@@ -616,6 +619,18 @@ class Model {
   int64_t snap_pos(int id) const { return snaps_.at(static_cast<size_t>(id)).pos; }
   void snap_sync();  // every snapshot copy done (probes time them)
   const void *snap_host(int id, int c) const { return snaps_.at(static_cast<size_t>(id)).host[c]; }
+  // The KV store (core::StepModel::store_*): the paged buffers of card c, a snapshot's host bytes, one for bytes from the
+  // store. store_layout: the text of what those bytes depend on beside the settings (the buffers, the YaRN tiers, the V
+  // means' hash).
+  std::vector<kernels::KvPageBuf> kv_page_bufs(int c) const;
+  const model::KvPages &kv_pages() const { return kvp_; }
+  std::string store_layout() const;
+  model::SnapBytes snap_bytes_of(int id);
+  model::SnapBytes snap_new(const std::string &meta);
+  SideCopy &side_copy();
+  // The KV tokens up to which every expert has a place in VRAM (the lend limit at load); the whole pool when lending is
+  // off or some experts have none at any KV size.
+  int64_t kv_full_speed_tokens() const { return static_cast<int64_t>(lend_full_pages_ > 0 ? lend_full_pages_ : kvp_.pool_pages()) * model::KvPages::kPageTokens; }
   std::vector<size_t> snap_piece_bytes(int c) const;  // probes: the snapshot's pieces in order (GDN S / win0 / win1 per layer, rings)
   bool live_ok(int slot) const;
   // Runs `rows` (1..4) tokens at the current position and waits for both cards. Throws when the
@@ -1161,6 +1176,8 @@ class Model {
   std::unique_ptr<Head> head_;
   GdnCapture gdn_cap_;  // (set_gdn_capture)
   bool v_calibrating_ = false;  // calibrate_v_means: the prompt calls sum the QSA layers' V rows (v_calib_sum)
+  std::unique_ptr<SideCopy> side_copy_;  // the KV store's (first use)
+  std::string v_mean_id_;  // set_v_means: the means' SHA-256
   bool v_means_set_ = false;    // calibrate_v_means ran: the QSA layers' weights point at their means
   // calibrate_v_means: card c's sum buffer of QSA layer `layer` while it runs, else null (QsaRowsScratch::v_sum)
   float *v_calib_sum(int c, int layer) const;
@@ -1218,6 +1235,7 @@ class Model {
   std::vector<const uint8_t *> tab_host_[kMaxCards];
   std::vector<uint8_t> cold_host_[kMaxCards], cold_orig_[kMaxCards];
   int lend_n_ = 0, lend_keep_pages_ = 0, lend_refill_run_ = 0;
+  int lend_full_pages_ = 0;  // the limit with every cold expert lent (0: no lending, or they do not all fit)
   uint64_t lend_ev_seen_ = 0;  // evictions already logged
   LendStats lend_st_;
   // The live expert exchange (model.cpp, exchange_*). A round's exchanges go through three step boundaries: 1 the cold
@@ -1255,7 +1273,10 @@ class Model {
     kernels::PleContext ple;
     bool used = false;
     void *host[kMaxCards] = {};
+    std::shared_ptr<char> lease = std::make_shared<char>();  // the KV store's copies hold it while they use host
+    bool idle() const { return !used && lease.use_count() == 1; }
   };
+  int snap_slot();  // an unused id with its host buffers (-1: every snapshot in use)
   std::vector<SnapRec> snaps_;
   int snap_cap_ = 0;
   void *snap_stage_[kMaxCards] = {};

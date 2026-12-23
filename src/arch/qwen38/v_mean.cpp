@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "model_internal.hpp"
+#include "xenithium/util/sha256.hpp"
 
 namespace xenithium::arch::qwen38 {
 
@@ -96,6 +97,7 @@ void Model::set_v_means(int rows) {
     }
     throw std::logic_error("qwen38 model: no card holds kv head " + std::to_string(kv_head));
   };
+  util::Sha256 id;
   for (int c = 0; c < nc_; ++c) {
     const k::QsaShape s = qs_.shape_of(c);
     const int hkv = s.hkv();
@@ -105,11 +107,13 @@ void Model::set_v_means(int rows) {
         for (int d = 0; d < k::kQsaDim; ++d)
           mean[(li * static_cast<size_t>(hkv) + static_cast<size_t>(kh)) * k::kQsaDim + static_cast<size_t>(d)] =
               static_cast<float>(static_cast<double>(sum_of(s.kv0() + kh, li, d)) / rows);
+    id.update({reinterpret_cast<const char *>(mean.data()), mean.size() * sizeof(float)});
     Card &K = *cards_[static_cast<size_t>(c)];
     fab_.compute(c).memcpy(K.v_mean, mean.data(), mean.size() * sizeof(float)).wait();
     for (size_t li = 0; li < layers; ++li)
       qs_.w[static_cast<size_t>(c)][static_cast<size_t>(qs_.layers[li])].v_mean = K.v_mean + li * static_cast<size_t>(hkv) * k::kQsaDim;
   }
+  v_mean_id_ = util::hex(id.finish());
   v_means_set_ = true;
 }
 

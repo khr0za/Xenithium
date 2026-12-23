@@ -122,7 +122,7 @@ class KvStore {
   // Queues a file. `owner` = the slot whose device memory fill reads. false: too many bytes wait for the disk, try again
   // later. A key that is here already: true, nothing queued.
   bool save(int owner, const KvKey &key, size_t bytes, Fill fill);
-  // Waits until no fill() of this owner is queued or running: its device memory may change after that.
+  // Waits until no fill() of this owner (-1: of any owner) is queued or running: its device memory may change after that.
   void settle(int owner);
 
   // One chat's record, after an answer (or before its slot is given up). states: the positions it can continue from, in

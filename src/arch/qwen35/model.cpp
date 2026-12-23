@@ -1712,6 +1712,23 @@ void Model::snap_copy(int slot, SnapRec &r, bool save) {
   }
 }
 
+int Model::snap_slot() {
+  int id = -1, leased = 0;
+  for (size_t i = 0; i < snaps_.size() && id < 0; ++i) {
+    if (snaps_[i].idle()) id = static_cast<int>(i);
+    else leased += !snaps_[i].used;  // freed, but the KV store still copies it: it does not count against the capacity
+  }
+  if (id < 0) {
+    if (static_cast<int>(snaps_.size()) - leased >= snap_cap_) return -1;
+    snaps_.emplace_back();
+    id = static_cast<int>(snaps_.size()) - 1;
+  }
+  SnapRec &r = snaps_[static_cast<size_t>(id)];
+  if (r.host.empty())
+    for (size_t c = 0; c < cards_.size(); ++c) r.host.push_back(fab_.alloc_host(std::max<size_t>(snap_bytes(static_cast<int>(c)), 4096)));
+  return id;
+}
+
 int Model::snap_save(int slot) {
   if (snap_cap_ <= 0) return -1;
   if (slot < 0 || slot >= slots()) throw std::invalid_argument("qwen35 model: no such slot");
@@ -1719,17 +1736,9 @@ int Model::snap_save(int slot) {
   save_seq();
   const Seq &sq = seqs_[static_cast<size_t>(slot)];
   if (!sq.pf_committed) throw std::logic_error("qwen35 model: a snapshot is taken right after a prefill call (a committed state)");
-  int id = -1;
-  for (size_t i = 0; i < snaps_.size() && id < 0; ++i)
-    if (!snaps_[i].used) id = static_cast<int>(i);
-  if (id < 0) {
-    if (static_cast<int>(snaps_.size()) >= snap_cap_) return -1;
-    snaps_.emplace_back();
-    id = static_cast<int>(snaps_.size()) - 1;
-  }
+  const int id = snap_slot();
+  if (id < 0) return -1;
   SnapRec &r = snaps_[static_cast<size_t>(id)];
-  if (r.host.empty())
-    for (size_t c = 0; c < cards_.size(); ++c) r.host.push_back(fab_.alloc_host(std::max<size_t>(snap_bytes(static_cast<int>(c)), 4096)));
   r.pos = sq.pos;
   r.qsa_owner=-1;
   if(qsa_resident_snapshots() && trained_qsa3_ && sq.pos>0 && sq.pos%k::kQsaPage==0 &&
@@ -1821,6 +1830,63 @@ std::vector<k::KvPageBuf> Model::kv_page_bufs(int c) const {  // every paged KV 
   if (mtp_)
     for (const auto &b : mtp_->kv_page_bufs(c)) bufs.push_back(b);
   return bufs;
+}
+
+// ---- the KV store's view ----
+
+namespace {
+struct SnapMeta {  // SnapRec's host part as stored (core::kKvStoreVersion covers its layout)
+  int64_t pos, rope_delta, parity;
+};
+}  // namespace
+
+SideCopy &Model::side_copy() {
+  if (!side_copy_) side_copy_ = std::make_unique<SideCopy>(fab_);
+  return *side_copy_;
+}
+
+void Model::settle_kv(int slot) {
+  if (mtp_) mtp_->settle(*head_, slot, std::numeric_limits<int64_t>::max());
+}
+
+std::string Model::store_layout() const {
+  std::string s = "qwen35 cards " + std::to_string(cards()) + " ring rows " + std::to_string(ring_rows_);
+  for (size_t t = 0; t < tier_limit_.size(); ++t)
+    s += "\ntier " + std::to_string(tier_limit_[t]) + " " + std::to_string(tier_factor_[t]) + " " + std::to_string(tier_base_[t]);
+  for (int c = 0; c < cards(); ++c) {
+    s += "\ncard";
+    for (const auto &b : kv_page_bufs(c)) s += " " + std::to_string(b.page_bytes);
+    s += " | " + std::to_string(gdn_.layers.size()) + " " + std::to_string(snapshot_bytes_of(gdn_, attn_, ring_rows_, c) - ring_snap_bytes(c)) + " " +
+         std::to_string(dflash_ ? dflash_->ring_slot_bytes(c) : 0) + " " + std::to_string(ring_snap_bytes(c));
+  }
+  return s;
+}
+
+model::SnapBytes Model::snap_bytes_of(int id) {
+  const SnapRec &r = snaps_.at(static_cast<size_t>(id));
+  const SnapMeta m{r.pos, r.rope_delta, r.parity};
+  model::SnapBytes b{.id = id, .meta = {reinterpret_cast<const char *>(&m), sizeof m}, .host = {}, .wait = {}, .hold = r.lease};
+  b.wait = [saved = r.saved, read = r.read]() mutable {
+    for (sycl::event &e : saved) e.wait_and_throw();
+    for (sycl::event &e : read) e.wait_and_throw();
+  };
+  for (void *p : r.host) b.host.push_back(static_cast<char *>(p));
+  return b;
+}
+
+model::SnapBytes Model::snap_new(const std::string &meta) {
+  SnapMeta m;
+  if (meta.size() != sizeof m) throw std::logic_error("qwen35 model: a stored snapshot of another layout");
+  std::memcpy(&m, meta.data(), sizeof m);
+  const int id = snap_slot();
+  if (id < 0) return {};
+  SnapRec &r = snaps_[static_cast<size_t>(id)];
+  r.pos = m.pos;
+  r.rope_delta = m.rope_delta;
+  r.parity = static_cast<int>(m.parity);
+  r.qsa_owner = -1;
+  r.used = true;
+  return snap_bytes_of(id);  // (its wait: a restore of the id's last snapshot may still read the buffers)
 }
 
 void Model::kv_copy_pairs(const std::vector<int32_t> &pairs) {  // [n src pages][n dst pages], every card, waits
@@ -3101,17 +3167,9 @@ void Model::snap_arm(int slot, int64_t pos) {
 
 int Model::snap_take() {
   if (!capt_.ready) return -2;
-  int id = -1;
-  for (size_t i = 0; i < snaps_.size() && id < 0; ++i)
-    if (!snaps_[i].used) id = static_cast<int>(i);
-  if (id < 0) {
-    if (static_cast<int>(snaps_.size()) >= snap_cap_) return -1;
-    snaps_.emplace_back();
-    id = static_cast<int>(snaps_.size()) - 1;
-  }
+  const int id = snap_slot();
+  if (id < 0) return -1;
   SnapRec &r = snaps_[static_cast<size_t>(id)];
-  if (r.host.empty())
-    for (size_t c = 0; c < cards_.size(); ++c) r.host.push_back(fab_.alloc_host(std::max<size_t>(snap_bytes(static_cast<int>(c)), 4096)));
   r.pos = capt_.pos;
   // In-chunk capture: the call started covered (keys appended from its first row), so every complete
   // group below the page-aligned capture position is resident in the capturing slot.

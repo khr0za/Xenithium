@@ -331,6 +331,38 @@ void test_snapshot() {
          "tests/data/settings_catalog.json is what the catalog generates (build/xenithium-settings snapshot --write; review the diff)");
 }
 
+// The settings' part of the KV store's layout: what can change a stored byte changes the text, the rest does not, and a
+// setting nobody judged is in.
+void test_store_layout() {
+  const auto id = [](const std::string &path) { return path == "/copy/m" ? std::string("id:/m") : "id:" + path; };  // /copy/m: the same files as /m
+  const auto text = [&](st::Values v) {
+    v.try_emplace("XEN_MODEL", "/m");
+    return st::store_layout(v, id);
+  };
+  const std::string base = text({});
+  std::string same, other;
+  for (const auto &[key, value] : st::Values{{"XEN_KV", "bf16"}, {"XEN_DENSE_BYTES", "2"}, {"XEN_MODEL", "/n"}, {"XEN_DRAFTER_MODEL", "/drafter"},
+                                             {"XEN_MTP", "self"}, {"XEN_LORA_ADAPTER", "/lora"}, {"XEN_CONTEXT", "1048576"}, {"XEN_YARN_TIERS", "off"},
+                                             {"XEN_Q38_TP", "4"}, {"XEN_SEG_ROWS", "8"}, {"XEN_PREFILL_MOE", "w4a8"}, {"XEN_PREFILL_SHORT", "0"},
+                                             {"XEN_PREFIX_LIVE", "1"}, {"XEN_W8_PF_A8", "off"}, {"XEN_PF_ONEDNN", "1"}})
+    if (text({{key, value}}) == base) same += key + " ";
+  for (const auto &[key, value] : st::Values{{"XEN_PORT", "9000"}, {"XEN_SLOTS", "16"}, {"XEN_KV_POOL_TOKENS", "524288"}, {"XEN_HOT", "10000"},
+                                             {"XEN_Q38_CARD", "1"}, {"XEN_KV_LEND", "off"}, {"XEN_KV_ADMIT", "pool"}, {"XEN_KV_STORE_DIR", "/kv"},
+                                             {"XEN_PREFIX_CACHE_GIB", "16"}, {"XEN_LOOKUP", "0"}, {"XEN_TEMPERATURE", "0.7"}, {"XEN_SERVED_NAME", "x"},
+                                             {"XEN_PF_LOG", "1"}, {"XEN_MODEL", "/copy/m"}})
+    if (text({{key, value}}) != base) other += key + " ";
+  expect(same.empty(), "store layout: a setting that can change a stored byte changes the text (not: " + same + ")");
+  expect(other.empty(), "store layout: ports, slots, pool sizes and the like do not (but: " + other + ")");
+  expect(text({{"XEN_DRAFTER_MODEL", "/a"}}) != text({{"XEN_DRAFTER_MODEL", "/b"}}), "store layout: another drafter is another text");
+  const std::string token = "not-for-the-disk";
+  const std::string hashed = text({{"XEN_ADMIN_TOKEN", token}, {"XEN_API_KEYS_FILE", token}, {"XEN_PROMPT_STREAM_PASS", token}});  // PASS: a secret's name
+  expect(!has(hashed, token) && hashed != base, "store layout: a value under a secret's name is never in the text itself");
+  std::string out;
+  for (const st::Setting &s : st::catalog().all())
+    if (s.output != st::Output::same && !has("\n" + text({{std::string(s.id()), "x"}}), "\n" + std::string(s.id()) + "=")) out += std::string(s.id()) + " ";
+  expect(out.empty(), "store layout: every setting that the catalog marks as changing the output is in (not: " + out + ")");
+}
+
 void test_docs() {
   std::ifstream f("docs/server-env.md", std::ios::binary);
   std::stringstream ss;
@@ -539,6 +571,7 @@ int main() {
   test_moe_gguf_launch();
   test_flag_spelling();
   test_snapshot();
+  test_store_layout();
   test_docs();
   test_env_reads();
   test_env_file();

@@ -3338,18 +3338,22 @@ struct RecEngine final : core::Engine {
   core::StubEngine &stub;
   std::mutex mu;
   std::vector<std::pair<std::vector<int32_t>, int32_t>> got;  // (prompt, prefix_mark)
+  std::vector<std::string> session_ids;  // as submitted
   void start(core::EventSink *sink) override { stub.start(sink); }
   void stop() override { stub.stop(); }
   void submit(uint64_t id, std::vector<int32_t> prompt, const core::SamplingParams &p) override {
     {
       std::lock_guard<std::mutex> lk(mu);
       got.push_back({prompt, p.prefix_mark});
+      session_ids.push_back(p.session_id);
     }
     stub.submit(id, std::move(prompt), p);
   }
   void cancel(uint64_t id) override { stub.cancel(id); }
   core::Stats stats() const override { return stub.stats(); }
   const core::ModelInfo &model() const override { return stub.model(); }
+  std::vector<core::SessionInfo> sessions() const override { return stub.sessions(); }
+  bool delete_session(const std::string &id) override { return stub.delete_session(id); }
 };
 
 // A local http server for media URL cases: GET path -> body (404 otherwise), one connection at a time.
@@ -4076,10 +4080,14 @@ void test_cached_usage(const std::string &tokdir) {
   core::StubEngine stub(sc);
   Running r;
   start_server(r, stub, tok, chat.get());
-  auto details = [](const json::Value &u, const char *key) -> int {
+  int bad_source = 0;  // cache_source is "cards" with cached tokens (the stub's only level), else "none"
+  auto details = [&](const json::Value &u, const char *key) -> int {
     const json::Value *d = u.get_object(key);
     const json::Value *c = d ? d->get("cached_tokens") : nullptr;
-    return c && c->is_number() ? static_cast<int>(c->num) : -1;
+    const std::string *source = d ? d->get_string("cache_source") : nullptr;
+    const int n = c && c->is_number() ? static_cast<int>(c->num) : -1;
+    if (!source || *source != (n > 0 ? "cards" : "none")) ++bad_source;
+    return n;
   };
   const std::string body = "{\"messages\":[{\"role\":\"user\",\"content\":\"Tell me about the prefix cache and its tokens.\"}],\"max_tokens\":6,\"temperature\":0";
   int prompt = -1, cold = -2, warm = -2;
@@ -4117,6 +4125,7 @@ void test_cached_usage(const std::string &tokdir) {
     const int c = u ? details(*u, "input_tokens_details") : -2;
     expect(in > 1 && c == in - 1, "server: /v1/responses usage reports input_tokens_details.cached_tokens (" + std::to_string(c) + " of " + std::to_string(in) + ")");
   }
+  expect(bad_source == 0, "server: every usage names the cached tokens' source beside them (" + std::to_string(bad_source) + " wrong)");
 }
 
 // A prompt longer than the window with no max_tokens is a context-length error, not "max_tokens must be at least 1":
@@ -4757,6 +4766,7 @@ void test_kv_lend_park() {
     bc.lend_park_s = park_s;
     bc.lend_pressure = pressure;
     bc.lend_grace_s = grace_s;
+    bc.kv_admit_full_speed = false;  // lend_pressure decides only under the pool rule
     core::BatchEngine e(fm, bc);
     Collect c;
     e.start(&c);
@@ -4920,6 +4930,7 @@ PcRun pc_run(bool cache, int slots, int pool_pages, int depth, int snap_cap, boo
   bc.prefix_fork_unshared = pol.fork;
   bc.prefix_mark_last = pol.last;
   bc.prefix_slot_reserve = pol.reserve;
+  bc.kv_admit_full_speed = false;  // the pool rule: a tight pool preempts
   core::BatchEngine e(fm, bc);
   Collect c;
   e.start(&c);
@@ -5761,7 +5772,8 @@ void test_console_status(const std::string &tokdir) {
     const json::Value *counts = v.get_object("histograms") ? v.get_object("histograms")->get_object("step_seconds") : nullptr;
     expect(s.status == 200 && str_at(v, {"schema"}) == "xenithium.stats/1" && prompt > 0 && computed > 0 && cached > 0 && computed + cached == prompt &&
                phases > 0 && counts && num_at(*counts, {"count"}) > 0 && v.get("decode_floor_ms")->is_null() && v.get("decode_floor_source")->is_null() &&
-               v.get_object("spec") != nullptr && v.get_object("prefix_cache") && v.get_object("prefix_cache")->get("host_gib")->is_null(),
+               v.get_object("spec") != nullptr && v.get_object("prefix_cache") && v.get_object("prefix_cache")->get("host_gib")->is_null() && !v.get("kv_store") &&
+               s.body.find("kv_store") == std::string::npos,
            "console: GET /xenithium/v1/stats: prompt tokens = computed + cached (" + std::to_string(prompt) + " = " + std::to_string(computed) + " + " +
                std::to_string(cached) + "), loop phases " + std::to_string(phases) + " s, decode steps in the histogram; the floor and the snapshots' host RAM null (stub)");
   }
@@ -5772,8 +5784,8 @@ void test_console_status(const std::string &tokdir) {
     expect(phases && m.body.find("xenithium:step_seconds_bucket{model_name=\"test-model\",le=\"0.001\"}") != std::string::npos &&
                m.body.find("xenithium:prompt_tokens_computed_total{model_name=\"test-model\"}") != std::string::npos &&
                m.body.find("vllm:prompt_tokens_total{model_name=\"test-model\"}") != std::string::npos &&
-               m.body.find("xenithium:decode_floor_seconds") == std::string::npos,
-           "console: /metrics adds the loop phases, the step histogram and the computed prompt tokens; the floor stays absent; vllm:* names unchanged");
+               m.body.find("xenithium:decode_floor_seconds") == std::string::npos && m.body.find("kv_store") == std::string::npos,
+           "console: /metrics adds the loop phases, the step histogram and the computed prompt tokens; the floor and the KV store (off) stay absent; vllm:* names unchanged");
   }
   {
     const json::Value v = json_of(raw_call(port, "GET", "/v1/models/test-model"));
@@ -5858,7 +5870,7 @@ void test_requests_log(const std::string &tokdir) {
   const json::Value &a = list->arr[0], &b = list->arr[1], &c = list->arr[2];
   const double usage_cached = num_at(first, {"usage", "prompt_tokens_details", "cached_tokens"});
   expect(str_at(a, {"id"}) == str_at(first, {"id"}) && str_at(a, {"client"}) == "127.0.0.1" && num_at(a, {"prompt_tokens"}) == num_at(first, {"usage", "prompt_tokens"}) &&
-             num_at(a, {"cached_tokens"}) == usage_cached && num_at(a, {"completion_tokens"}) == 6 && num_at(a, {"steps"}) > 0 && num_at(a, {"queue_ms"}) >= 0 &&
+             num_at(a, {"cached_tokens"}) == usage_cached && str_at(a, {"cache_source"}) == "none" && str_at(b, {"cache_source"}) == "cards" && num_at(a, {"completion_tokens"}) == 6 && num_at(a, {"steps"}) > 0 && num_at(a, {"queue_ms"}) >= 0 &&
              num_at(a, {"ttft_ms"}) >= num_at(a, {"queue_ms"}) && num_at(a, {"e2e_ms"}) >= num_at(a, {"ttft_ms"}) && str_at(a, {"finish"}) == "length" &&
              num_at(a, {"tokens_per_step"}) > 0,
          "console: a record carries the response id, the peer as client, the usage's tokens (cached " + std::to_string(usage_cached) + "), steps, times and finish");
@@ -5910,6 +5922,92 @@ void test_requests_log(const std::string &tokdir) {
       for (const json::Value &sl : slots->arr) ids_hidden &= sl.get("request_id")->is_null() && sl.get("client")->is_null();
   }
   expect(ticks >= 2 && ids_hidden && !saw_request, "console: a remote events client gets ticks without request ids or clients, and no request events");
+}
+
+// A chat's session_id: checked on the three endpoints, given to every choice, listed and deleted by the admin; the KV
+// store's figures and the full-speed KV size in the status, the stats and /metrics.
+void test_sessions(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  core::StubConfig sc = console_stub(tok, 1, 4);
+  sc.kv_pool_tokens = 1048576;
+  sc.kv_full_speed_tokens = 836800;
+  sc.kv_store = {.on = true, .ram_bytes = 5, .disk_limit = 7, .loads_disk = 3};
+  core::StubEngine stub(sc);
+  RecEngine rec(stub);
+  Running r;
+  const uint32_t outside = outside_ipv4();
+  start_server(r, rec, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [outside](xenithium::server::Config &cfg) {
+    if (outside) cfg.host = "0.0.0.0";
+  });
+  const int port = r.srv->port();
+  const std::string chat_path = "/v1/chat/completions", completion_path = "/v1/completions", responses_path = "/v1/responses";
+  const std::string chat_body = kChatBody + ",\"max_tokens\":4", completion_body = "{\"prompt\":\"hi there\",\"max_tokens\":4", responses_body = "{\"input\":\"hi there\",\"max_output_tokens\":4";
+  const auto call = [&](const std::string &path, const std::string &body, const std::string &session) {
+    return raw_call(port, "POST", path, {}, body + (session.empty() ? "" : ",\"session_id\":" + session) + "}");
+  };
+  const std::string named = "Caf\xC3\xA9/1 %", encoded = "Caf%C3%A9%2F1%20%25";
+  std::string longest;
+  for (int i = 0; i < 128; ++i) longest += "\xC3\xA9";  // 128 characters, 256 bytes
+  {
+    const int a = call(chat_path, chat_body + ",\"n\":2", "\"" + named + "\"").status, b = call(completion_path, completion_body, "\"c-1\"").status;
+    const int c = call(responses_path, responses_body, "\"" + longest + "\"").status, d = call(chat_path, chat_body, "null").status, e = call(completion_path, completion_body, "").status;
+    std::lock_guard<std::mutex> lk(rec.mu);
+    expect(a == 200 && b == 200 && c == 200 && d == 200 && e == 200 && rec.session_ids == std::vector<std::string>{named, named, "c-1", longest, "", ""},
+           "sessions: session_id reaches the engine from the chat (each of n choices), completions and responses bodies; null and absent = none");
+  }
+  std::string accepted;
+  for (const std::string &bad : {std::string("\"\""), "\"" + longest + "x\"", std::string("\"a\\u0007\""), std::string("\"a\\u007f\""), std::string("\"a\\u0085\""), std::string("5")})
+    for (const auto &[path, body] : {std::pair{chat_path, chat_body}, {completion_path, completion_body}, {responses_path, responses_body}}) {
+      const RawReply a = call(path, body, bad);
+      if (a.status != 400 || str_at(json_of(a), {"error", "param"}) != "session_id") accepted += path + " " + bad + " ";
+    }
+  expect(accepted.empty(), "sessions: an empty, a longer, a control-character and a non-string session_id get 400 (not: " + accepted + ")");
+  const std::string sessions = "/xenithium/v1/sessions";
+  {
+    const RawReply l = raw_call(port, "GET", sessions);
+    const json::Value v = json_of(l);
+    const json::Value *list = v.get_array("sessions");
+    const bool three = list && list->arr.size() == 3;
+    expect(l.status == 200 && str_at(v, {"schema"}) == "xenithium.sessions/1" && three && str_at(list->arr[0], {"id"}) == longest && str_at(list->arr[2], {"id"}) == named &&
+               str_at(list->arr[1], {"level"}) == "cards" && num_at(list->arr[1], {"tokens"}) > 4 && num_at(list->arr[1], {"branches"}) == 1 &&
+               num_at(list->arr[1], {"expires_at_ms"}) > num_at(list->arr[1], {"last_used_at_ms"}) && num_at(v, {"unnamed", "chats"}) == 2 && num_at(v, {"unnamed", "bytes"}) == 0 &&
+               num_at(v, {"store", "ram_bytes"}) == 5 && num_at(v, {"store", "disk_limit_bytes"}) == 7 && num_at(v, {"store", "loads_disk"}) == 3,
+           "sessions: the list has the named chats, the last used first, the unnamed ones as a sum, the store's figures (" + l.body + ")");
+  }
+  {
+    const RawReply h = raw_call(port, "HEAD", sessions), p = raw_call(port, "POST", sessions, {}, "{}"), d = raw_call(port, "DELETE", sessions),
+                   g = raw_call(port, "GET", sessions + "/c-1"), o = raw_call(port, "OPTIONS", sessions + "/c-1");
+    expect(h.status == 200 && h.body.empty() && p.status == 405 && d.status == 405 && g.status == 405 && o.status == 204 &&
+               o.head.find("Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS") != std::string::npos,
+           "sessions: HEAD answers the head only, other methods get 405, the CORS preflight allows DELETE");
+  }
+  if (outside) {
+    const RawReply g = raw_call(port, "GET", sessions, {}, {}, outside), d = raw_call(port, "DELETE", sessions + "/c-1", {}, {}, outside);
+    expect(g.status == 401 && d.status == 401, "sessions: a client that is not an admin gets 401 (" + std::to_string(g.status) + ", " + std::to_string(d.status) + ")");
+  }
+  {
+    const RawReply gone = raw_call(port, "DELETE", sessions + "/" + encoded), again = raw_call(port, "DELETE", sessions + "/" + encoded),
+                   none = raw_call(port, "DELETE", sessions + "/"), escape = raw_call(port, "DELETE", sessions + "/a%2"), cut = raw_call(port, "DELETE", sessions + "/a%zz");
+    const json::Value v = json_of(gone), left = json_of(raw_call(port, "GET", sessions));
+    expect(gone.status == 200 && str_at(v, {"schema"}) == "xenithium.sessions/1" && v.get("deleted") && v.get("deleted")->b && str_at(v, {"id"}) == named &&
+               again.status == 404 && str_at(json_of(again), {"error", "type"}) == "NotFoundError" && none.status == 404 && escape.status == 400 && cut.status == 400 &&
+               left.get_array("sessions")->arr.size() == 2 && num_at(left, {"unnamed", "chats"}) == 2,
+           "sessions: DELETE takes the percent-encoded id, then 404; an empty id 404, a bad escape 400 (" + gone.body + ")");
+  }
+  {
+    const json::Value st = json_of(raw_call(port, "GET", "/xenithium/v1/status")), stats = json_of(raw_call(port, "GET", "/xenithium/v1/stats"));
+    const std::string m = raw_call(port, "GET", "/metrics").body, log = raw_call(port, "GET", "/xenithium/v1/requests").body;
+    expect(num_at(st, {"kv", "full_speed_tokens"}) == 836800, "sessions: the status' kv has the full-speed size (" + json::dump(*st.get("kv")) + ")");
+    expect(num_at(stats, {"counters", "kv_store_loads_disk_total"}) == 3 && num_at(stats, {"kv_store", "ram_bytes"}) == 5 &&
+               m.find("xenithium:kv_store_loads_disk_total{model_name=\"test-model\"} 3") != std::string::npos &&
+               m.find("# TYPE xenithium:kv_store_ram_bytes gauge") != std::string::npos,
+           "sessions: the stats and /metrics carry the KV store's figures while it is on");
+    expect(log.find("cache_source") != std::string::npos && log.find("c-1") == std::string::npos && log.find("session") == std::string::npos,
+           "sessions: the requests log has the cache's source and no session id");
+  }
 }
 
 // The event stream: state first, ticks at the interval (clamped) with loop seconds adding up to it, slots with the
@@ -6373,6 +6471,7 @@ int main() {
   test_console_status(dir);
   test_console_plan_floor(dir);
   test_requests_log(dir);
+  test_sessions(dir);
   test_events_stream(dir);
   test_drain(dir);
   test_stop_wait();

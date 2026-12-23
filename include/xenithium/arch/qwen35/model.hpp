@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "xenithium/arch/common/head_cands.hpp"
+#include "xenithium/arch/common/side_copy.hpp"
 #include "xenithium/arch/qwen35/arch.hpp"
 #include "xenithium/arch/qwen35/attn.hpp"
 #include "xenithium/arch/qwen35/dflash.hpp"
@@ -48,10 +49,12 @@
 #include "xenithium/arch/qwen35/runtime_vram.hpp"
 #include "xenithium/kernels/linear_attention/gdn.hpp"
 #include "xenithium/kernels/attention/gqa.hpp"
+#include "xenithium/kernels/attention/kv_copy.hpp"
 #include "xenithium/kernels/gemm/w4a16_gemm.hpp"
 #include "xenithium/load/dense_store.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/checkpoint.hpp"
+#include "xenithium/model/kv_bytes.hpp"
 #include "xenithium/model/kv_lend.hpp"
 #include "xenithium/model/kv_pages.hpp"
 #include "xenithium/model/vision.hpp"
@@ -589,6 +592,17 @@ class Model {
   void snap_restore(int slot, int id);
   void snap_fork(int dst, int src, int id);
   void snap_free(int id);
+  // The KV store (core::StepModel::store_*): the paged buffers of card c, a snapshot's host bytes, one for bytes from the
+  // store. store_layout: the text of what those bytes depend on beside the settings (the buffers, the YaRN tiers).
+  // settle_kv: the slot's deferred drafter KV rows are submitted.
+  std::vector<kernels::KvPageBuf> kv_page_bufs(int c) const;
+  const model::KvPages &kv_pages() const { return kvp_; }
+  bool trained_qsa_on() const { return trained_qsa3_ != nullptr; }
+  std::string store_layout() const;
+  void settle_kv(int slot);
+  model::SnapBytes snap_bytes_of(int id);
+  model::SnapBytes snap_new(const std::string &meta);
+  SideCopy &side_copy();
   void snap_sync();  // every snapshot's host copy done (they run beside the calls; probes time them)
   bool kv_fork_shares() const;  // snap_fork shares the pages below the snapshot (StepModel::kv_fork_shares)
   // Trained-QSA residency (StepModel::prefix_tracked): continuing the slot from snapshot id (-1: its live state) keeps the
@@ -1038,7 +1052,6 @@ class Model {
   void kv_upload();                        // the host table's changed range to every card (waits)
   // every paged KV buffer of card c; a page copy [n src][n dst] on every card (waits); the copy-on-write of a slot's
   // shared pages it is about to write at pos (and pos - 1)
-  std::vector<kernels::KvPageBuf> kv_page_bufs(int c) const;
   void kv_copy_pairs(const std::vector<int32_t> &pairs);
   void kv_cow(int slot, int64_t pos);
   uint64_t kv_cow_pages_ = 0;  // copy-on-write events (checks)
@@ -1078,7 +1091,11 @@ class Model {
     bool used = false;
     std::vector<void *> host;  // [card]
     std::vector<sycl::event> saved, read;  // [card]: its device-to-host copy done / its last restore's reads done
+    std::shared_ptr<char> lease = std::make_shared<char>();  // the KV store's copies hold it while they use host
+    bool idle() const { return !used && lease.use_count() == 1; }
   };
+  int snap_slot();  // an unused id with its host buffers (-1: every snapshot in use)
+  std::unique_ptr<SideCopy> side_copy_;  // the KV store's (first use)
   // snapshots move through two device staging buffers per card: state <-> staging on the compute queue, staging <-> host
   // as one copy on snap_q_ (snap_copy)
   std::vector<std::optional<sycl::queue>> snap_q_;  // [card]

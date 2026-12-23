@@ -16,6 +16,10 @@ constexpr Choice kPrefillFetchChoices[] = {{"0", "off"}, {"96"}, {"160"}};
 constexpr Choice kPrefixCacheGibChoices[] = {{"2"}, {"4"}, {"8"}, {"16"}};
 constexpr Choice kPrefixMarkMinChoices[] = {{"0", "every chat prompt"}, {"1024"}, {"2048"}, {"8192"}};
 constexpr Choice kPrefillShareChoices[] = {{"0.33"}, {"0.5"}};
+constexpr Choice kKvStoreDirNames[] = {{"", "off (no store)"}};
+constexpr Choice kKvStoreDiskGibChoices[] = {{"200"}, {"400"}, {"800"}};
+constexpr Choice kKvStoreRamGibChoices[] = {{"0", "off (disk only)"}, {"16"}, {"64"}};
+constexpr Choice kKvStoreDaysChoices[] = {{"1"}, {"7"}, {"14"}, {"30"}};
 
 constexpr Setting kEntries[] = {
     {.key = "XEN_PREFILL_CHUNK", .flag = "--prefill-chunk", .label = "Prefill chunk", .group = Group::prompt, .kind = Kind::integer,
@@ -186,6 +190,44 @@ constexpr Setting kEntries[] = {
         "that can evict parked conversations or turn the fork into a full prompt read when the KV pool is tight.<br><br>`1`  reserve after the "
         "fork<br>`0`  today's policy (the default)<br><br>Gives (1): + cache hits on a tight KV pool.<br>Needs: the prefix cache. Output: the "
         "same as without the cache."},
+    {.key = "XEN_KV_STORE_DIR", .flag = "--kv-store-dir", .label = "KV store folder", .group = Group::prompt, .kind = Kind::path,
+     .bounds = {.empty_ok = true}, .names = kKvStoreDirNames, .bind = bind<&serve::Options::kv_store_dir>(), .value_hint = "DIR", .file = FileScope::model,
+     .brief = "Keeps the cache of finished chats in host RAM and in this folder, behind the prefix cache. A chat then continues without a new read of its "
+         "history, also after a restart.\n"
+         "\n"
+         "`empty`  off (the default)\n"
+         "`a folder`  on. The server makes the folder if it is not there. Several servers can share it.\n"
+         "\n"
+         "Gives: + time to first token on a chat that left the cards.\n"
+         "Takes: - disk space (`XEN_KV_STORE_DISK_GIB`) and host RAM (`XEN_KV_STORE_RAM_GIB`). The files come from what the chats said: only "
+         "the server's user can read them.\n"
+         "Needs: the prefix cache. Output: the same as from the prefix cache."},
+    {.key = "XEN_KV_STORE_DISK_GIB", .flag = "--kv-store-disk-gib", .label = "KV store disk limit", .group = Group::prompt, .kind = Kind::real,
+     .bounds = {.lo = 0, .choices = kKvStoreDiskGibChoices, .lo_open = true}, .bind = bind<&serve::Options::kv_store_disk_gib>(), .unit = "GiB",
+     .value_hint = "F", .file = FileScope::model,
+     .brief = "The most disk space of the KV store's folder, all models together. Past it, the chat that was used least recently goes first.\n"
+         "\n"
+         "Gives (more): + chats that continue without a new read.\n"
+         "Takes (more): - disk space.\n"
+         "Output: the same."},
+    {.key = "XEN_KV_STORE_RAM_GIB", .flag = "--kv-store-ram-gib", .label = "KV store host memory", .group = Group::prompt, .kind = Kind::real,
+     .bounds = {.lo = 0, .choices = kKvStoreRamGibChoices}, .bind = bind<&serve::Options::kv_store_ram_gib>(), .unit = "GiB", .value_hint = "F",
+     .file = FileScope::model,
+     .brief = "The most host RAM this server uses for the KV store's copies.\n"
+         "\n"
+         "`0`  no copies in RAM: chats come back from the disk\n"
+         "\n"
+         "Gives (more): + time to first token: a chat comes back from RAM faster than from the disk.\n"
+         "Takes (more): - host RAM.\n"
+         "Output: the same."},
+    {.key = "XEN_KV_STORE_DAYS", .flag = "--kv-store-days", .label = "KV store days", .group = Group::prompt, .kind = Kind::real,
+     .bounds = {.lo = 0, .choices = kKvStoreDaysChoices, .lo_open = true}, .bind = bind<&serve::Options::kv_store_days>(), .unit = "days",
+     .value_hint = "F", .file = FileScope::model,
+     .brief = "How long the KV store keeps a chat after its last message.\n"
+         "\n"
+         "Gives (more): + chats that continue without a new read.\n"
+         "Takes (more): - disk space.\n"
+         "Output: the same."},
     {.key = "XEN_PREFILL_SHARE", .label = "Prompt time share while decoding", .group = Group::prompt, .kind = Kind::real,
      .bounds = {.lo = 0, .hi = 1, .choices = kPrefillShareChoices, .empty_ok = true}, .delivery = Delivery::environment,
      .brief = "How the loop divides its time between reading new prompts and generating for the requests that are already answering. By default every "

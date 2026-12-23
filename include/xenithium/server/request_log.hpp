@@ -18,6 +18,7 @@ struct RequestRecord {
   int64_t finished_at_ms = 0;  // Unix ms
   std::string client;  // the API key's name, the admin-named client or the peer address
   int64_t prompt_tokens = 0, cached_tokens = 0, completion_tokens = 0;
+  std::string cache_source = "none";  // where the cached tokens came from: core::cache_source_name
   std::optional<int64_t> queue_ms;  // submit to admission; nullopt when the engine never admitted it
   std::optional<int64_t> ttft_ms;   // submit to the first token (queue included); nullopt without a token
   int64_t e2e_ms = 0;               // submit to the last event

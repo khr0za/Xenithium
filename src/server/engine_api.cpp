@@ -79,6 +79,7 @@ Value kv_use(const core::Stats &st) {
   Value kv = Value::object();
   kv.set("pool_tokens", Value::integer(st.kv_pool_tokens));
   kv.set("used_tokens", Value::integer(st.kv_used_tokens));
+  kv.set("full_speed_tokens", st.kv_full_speed_tokens > 0 ? Value::integer(st.kv_full_speed_tokens) : Value());
   kv.set("lent_tokens", Value());  // KV lending's pages are not counted by the engine yet
   return kv;
 }
@@ -131,6 +132,9 @@ Value counters(const core::Stats &st) {
   c.set("prefix_cache_holds_total", count(st.prefix_holds));
   c.set("kv_lend_park_drops_total", count(st.lend_park_drops));
   c.set("kv_lend_pressure_drops_total", count(st.lend_pressure_drops));
+  if (st.kv_store.on)
+    for (const KvStoreFigure &f : kv_store_figures())
+      if (f.counter) c.set("kv_store_" + std::string(f.name) + "_total", count(st.kv_store.*f.value));
   c.set("prompt_tokens_total", count(st.prompt_tokens));
   c.set("prompt_tokens_computed_total", count(st.prompt_tokens_computed));
   c.set("generation_tokens_total", count(st.generation_tokens));
@@ -145,6 +149,14 @@ Value counters(const core::Stats &st) {
   for (int i = 1; i < core::Stats::kFinishKinds; ++i) ended.set(core::finish_name(static_cast<core::Finish>(i)), count(st.finished_by[i]));
   c.set("requests_ended_total", std::move(ended));
   return c;
+}
+
+// Every figure of the KV store; null when it is off.
+Value kv_store(const core::KvStoreStats &s) {
+  if (!s.on) return Value();
+  Value v = Value::object();
+  for (const KvStoreFigure &f : kv_store_figures()) v.set(std::string(f.name), count(s.*f.value));
+  return v;
 }
 
 // Speculative decoding: the drafter and its acceptance by draft position. `drafted` at a position is the speculative
@@ -221,6 +233,59 @@ std::optional<std::string> commit_of(std::string_view build) {
   return std::nullopt;
 }
 
+std::span<const KvStoreFigure> kv_store_figures() {
+  using S = core::KvStoreStats;
+  static constexpr KvStoreFigure kFigures[] = {
+      {"ram_bytes", "Host RAM the KV store holds.", false, &S::ram_bytes},
+      {"ram_limit_bytes", "The KV store's RAM limit (XEN_KV_STORE_RAM_GIB).", false, &S::ram_limit},
+      {"disk_bytes", "Disk space of the KV store's folder, all models.", false, &S::disk_bytes},
+      {"disk_limit_bytes", "The KV store's disk limit (XEN_KV_STORE_DISK_GIB).", false, &S::disk_limit},
+      {"pending_bytes", "Bytes that wait to be written to the KV store's disk.", false, &S::pending_bytes},
+      {"chats", "Chats the KV store holds for this layout.", false, &S::chats},
+      {"loads_ram", "Requests continued from the KV store's RAM.", true, &S::loads_ram},
+      {"loads_disk", "Requests continued from the KV store's disk.", true, &S::loads_disk},
+      {"loads_failed", "KV store loads that failed (the prompt was read again).", true, &S::loads_failed},
+      {"files_written", "Files the KV store wrote.", true, &S::files_written},
+      {"bytes_written", "Bytes the KV store wrote to disk.", true, &S::bytes_written},
+      {"bytes_read", "Bytes the KV store read from disk.", true, &S::bytes_read},
+      {"chats_expired", "Chats deleted after XEN_KV_STORE_DAYS.", true, &S::chats_expired},
+      {"chats_dropped", "Chats deleted for the disk limit.", true, &S::chats_dropped},
+      {"bad_files", "KV store files deleted for a wrong checksum.", true, &S::bad_files},
+      {"write_errors", "KV store writes that failed.", true, &S::write_errors},
+  };
+  return kFigures;
+}
+
+json::Value sessions_body(const std::vector<core::SessionInfo> &sessions, const core::KvStoreStats &store) {
+  Value list = Value::array(), unnamed = Value::object();
+  int64_t chats = 0;
+  uint64_t bytes = 0;
+  for (const core::SessionInfo &s : sessions) {
+    if (s.id.empty()) {
+      chats += s.branches;
+      bytes += s.bytes;
+      continue;
+    }
+    Value e = Value::object();
+    e.set("id", Value::string(s.id));
+    e.set("tokens", Value::integer(s.tokens));
+    e.set("bytes", count(s.bytes));
+    e.set("level", Value::string(core::cache_source_name(s.level)));
+    e.set("branches", Value::integer(s.branches));
+    e.set("last_used_at_ms", Value::integer(s.last_used_at_ms));
+    e.set("expires_at_ms", Value::integer(s.expires_at_ms));
+    list.push(std::move(e));
+  }
+  unnamed.set("chats", Value::integer(chats));
+  unnamed.set("bytes", count(bytes));
+  Value v = Value::object();
+  v.set("schema", Value::string("xenithium.sessions/1"));
+  v.set("sessions", std::move(list));
+  v.set("unnamed", std::move(unnamed));
+  v.set("store", kv_store(store));
+  return v;
+}
+
 json::Value status_body(const ServerView &s, const core::Stats &st, int64_t now_ms) {
   Value v = Value::object();
   v.set("schema", Value::string("xenithium.status/1"));
@@ -288,6 +353,7 @@ json::Value stats_body(const ServerView &s, const core::Stats &st, int64_t now_m
   pc.set("snapshots", count(st.prefix_snapshots));
   pc.set("host_gib", st.prefix_host_bytes ? Value::real(static_cast<double>(*st.prefix_host_bytes) / kBytesPerGib) : Value());
   v.set("prefix_cache", std::move(pc));
+  if (st.kv_store.on) v.set("kv_store", kv_store(st.kv_store));
   return v;
 }
 
