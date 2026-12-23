@@ -54,6 +54,36 @@ def ask(args, server, point, hint, target):
     return row
 
 
+def locate(args, server, target, page):
+    """The separate small call of docs/images.md on the picture of `page`: the point, None for "not shown", and the seconds."""
+    with open(os.path.join(os.path.dirname(args.targets), page), "rb") as f:
+        image = image_part(f.read())
+    system = "You find controls on screenshots. Coordinates are [x, y], not pixels: [0, 0] is the top left corner of the picture, [1000, 1000] the bottom right corner, [500, 500] the middle."
+    question = f"""Find the control for this step: {target['question']}. First look if the picture shows this control. Answer only with JSON: {{"shown": true or false, "point_2d": [x, y] or null, "label": "the text on the control"}}."""
+    r = chat(server, server.body([{"role": "system", "content": system}, {"role": "user", "content": [text_part(question), image]}], temperature=0, max_tokens=args.max_tokens))
+    if r["error"]:
+        raise SystemExit(r["error"])
+    text = r["message"].get("content") or ""
+    point = None if re.search(r'"shown":\s*false', text) else re.search(r"\[\s*([\d.]+)\s*,\s*([\d.]+)\s*\]", text)
+    return point and (float(point[1]) * target["width"] / 1000, float(point[2]) * target["height"] / 1000), r["seconds"]
+
+
+def report_locate(args, server, targets):
+    pages = sorted({t["image"] for t in targets})
+    hits, refused, seconds, wrong = 0, 0, [], []
+    for t in targets:
+        point, took = locate(args, server, t, t["image"])
+        left, top, w, h = t["rect"]
+        hit = bool(point) and left <= point[0] <= left + w and top <= point[1] <= top + h
+        hits += hit
+        seconds.append(took)
+        if not hit:
+            wrong.append(t["name"])
+        same_size = [i for i in pages if i.split("_")[-1] == t["image"].split("_")[-1]]
+        refused += locate(args, server, t, same_size[(same_size.index(t["image"]) + 1) % len(same_size)])[0] is None
+    print(f"separate call: hits {hits} of {len(targets)}, median {statistics.median(seconds):.2f} s; on the picture of another page it says \"not shown\" {refused} of {len(targets)}" + (f"; missed: {', '.join(wrong)}" if wrong else ""))
+
+
 def report(args, rows):
     for hint in dict.fromkeys(r["hint"] for r in rows):
         for size in dict.fromkeys((r["width"], r["height"]) for r in rows):
@@ -81,6 +111,7 @@ def main():
     p.add_argument("--max-tokens", type=int, default=4096)
     p.add_argument("--coord-hint", help="ask a second time with this form in the tool text, for example \"pixels of the screenshot\"")
     p.add_argument("--point", action="store_true", help="ask again with a click tool that takes one argument coordinate [x, y]")
+    p.add_argument("--locate", action="store_true", help="only the separate small call that finds one control (docs/images.md)")
     p.add_argument("--size", type=wh, help="only the pages of this size, for example 1280x800")
     p.add_argument("--scaled", type=wh, help="WxH of the image that the model sees (use it with --size)")
     p.add_argument("--factor", type=int, nargs="+", default=[32, 28])
@@ -104,6 +135,8 @@ def main():
     if args.mock:
         args.base_url = start_mock(mock_answer)
     server = Server(args.base_url, args.model, os.environ[args.api_key_env] if args.api_key_env else "", extra=args.extra_json)
+    if args.locate:
+        return report_locate(args, server, targets)
     work = [(point, hint, t) for point in ([False, True] if args.point else [False]) for hint in [None] + ([args.coord_hint] if args.coord_hint else []) for t in targets]
     with concurrent.futures.ThreadPoolExecutor(args.parallel) as pool:
         rows = list(pool.map(lambda w: ask(args, server, *w), work))
