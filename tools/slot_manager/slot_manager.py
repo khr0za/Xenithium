@@ -119,6 +119,7 @@ class Manager:
             with open(self.load_times_file) as f:
                 self.load_times = json.load(f)
         store = config.get("kv_store_dir")  # Only for a variant with "kv_store": true. Without it, a KV cache ends with its server.
+        self.store_cache = (float("-inf"), None)
         self.store_env = {"XEN_KV_STORE_DIR": store, "XEN_KV_STORE_DAYS": str(self.sessions.keep_days),
                           "XEN_KV_STORE_DISK_GIB": str(config["kv_store_disk_gib"])} if store else {}
         self.watts, self.energy = {}, {}  # {card: watts}, and {card: (time, energy counter)}
@@ -1078,12 +1079,31 @@ class Manager:
                         "vram_total_gib": self.config.get("card_vram_gib"), "watts": self.watts.get(c), "watts_note": note})
         return out
 
+    def store_use(self):
+        """How full the KV store is, at most one minute old. The engine writes the file of a chat again at each message, so its time is the last use."""
+        folder = self.config.get("kv_store_dir")
+        if not folder:
+            return None
+        if time.monotonic() - self.store_cache[0] > 60:
+            used, chats = 0, []
+            for path, _, files in os.walk(folder):
+                for name in files:
+                    with contextlib.suppress(OSError):  # The engine deleted it.
+                        st = os.stat(os.path.join(path, name))
+                        used += st.st_size
+                        if os.path.basename(path) == "chats" and name.endswith(".json"):
+                            chats.append(st.st_mtime)
+            self.store_cache = (time.monotonic(), {"used_gib": round(used / (1 << 30), 1), "limit_gib": self.config["kv_store_disk_gib"], "keep_days": self.sessions.keep_days,
+                                                   "chats": len(chats), "oldest_used_at": int(1000 * min(chats)) if chats else None})
+        return self.store_cache[1]
+
     def state(self):
+        store = self.store_use()  # Not below the lock: it reads many files.
         with self.lock:
             now, slots = time.monotonic(), self.slot_status()
             line = [{"model": m, "session_id": t.session, "place": i + 1, "of": len(w), "waited_s": round(now - t.joined)}
                     for m in self.specs for w in [self.waiting(m)] for i, t in enumerate(w)]
-            return {"slots": slots, "cards": self.cards(slots), "queue": line, "models": self.models()["data"], "idle_minutes": self.idle_s / 60}
+            return {"slots": slots, "cards": self.cards(slots), "queue": line, "models": self.models()["data"], "idle_minutes": self.idle_s / 60, "kv_store": store}
 
     def models(self):
         with self.lock:

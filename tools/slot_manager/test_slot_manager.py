@@ -399,6 +399,19 @@ class SlotManagerTest(unittest.TestCase):
         self.assertFalse({"XEN_DRAFTER_MODEL", "XEN_DRAFTER_FEATURE"} & set(env))
         self.assertIn("muse-1.5", [o for o in m.catalog.option_list() if o["key"] == "top_k"][0]["defaults"])
 
+    def test_store_use(self):
+        self.assertIsNone(self.call("GET", "/manager/state")[1]["kv_store"])
+        store = os.path.join(self.tmp, "kv")
+        for name, size, at in (("x/kv/a.kv", 3 << 29, 5), ("x/chats/1.json", 9, 2000), ("y/chats/2.json", 9, 1000), ("y/layout.json", 9, 5)):
+            path = os.path.join(store, name)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.truncate(size)
+            os.utime(path, (at, at))
+        self.m.config.update(kv_store_dir=store, kv_store_disk_gib=200)
+        self.assertEqual(self.call("GET", "/manager/state")[1]["kv_store"],
+                         {"used_gib": 1.5, "limit_gib": 200, "keep_days": 14, "chats": 2, "oldest_used_at": 1000000})
+
     def test_not_available_yet(self):
         for status, data in (self.chat("soon"), self.call("POST", "/manager/load", {"model": "soon"})):
             self.assertEqual((status, data["error"]["type"]), (503, "model_not_available"))

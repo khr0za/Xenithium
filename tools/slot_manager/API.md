@@ -70,12 +70,14 @@ One entry for each variant. The site can group them by `root`.
  "cards": [{"card": 0, "slot": 0, "model": "qwen4-35b:fp8-bf16", "vram_used_gib": 27.9, "vram_total_gib": 32, "watts": 118.0, "watts_note": null}],
  "queue": [{"model": "qwen4-35b:fp8-bf16", "session_id": "chat-81", "place": 1, "of": 2, "waited_s": 4}],
  "models": ["(the entries of GET /v1/models)"],
- "idle_minutes": 15}
+ "idle_minutes": 15,
+ "kv_store": {"used_gib": 41.3, "limit_gib": 200, "keep_days": 14, "chats": 37, "oldest_used_at": 1798026000000}}
 ```
 
 - Slot `state`: `free`, `loading`, `ready`, `draining` (it finishes its requests, then it unloads), `stopping`, `reserved` (kept free, `note` says why), `external` (another program holds the cards, `note` says which).
 - `kv`: `used_tokens` and `pool_tokens` come from the engine. `planned_tokens` is what the running requests can need, prompt and answer. A new request waits if it brings `planned_tokens` above `limit_tokens`.
 - `claimed_by`: a load waits for this slot.
+- `kv_store`: the store on disk, or `null`. `oldest_used_at` is the last use of the oldest chat, in ms. If the store is nearly full and this time is less than `keep_days` ago, chats go before their time ends.
 - `unload_in_s`: seconds until the automatic unload. It is `null` while a request runs. Each request sets it back to `idle_minutes`.
 - `watts` is `null` for a card with no model, because a read can wake the card. `watts_note` then says `not read: the card sleeps`.
 - Poll this call every 2 seconds or slower. It does not wake a card.
