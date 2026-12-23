@@ -6,8 +6,19 @@ This check measures KLD(P_ref || P_test) in nats per token, over all 202,048 ids
 - Test: the W8 g32 weights of the same model, run by the engine.
 - Pass: the mean is below **0.02** on each text set (code, math, wiki). One set above the limit fails the check.
 
-Status on 2026-12-22: the script is tested on synthetic logits and on a tiny random model. **No run on the 30B weights
-exists yet.**
+## Results, 2026-12-23
+
+Two Arc Pro B70 at 150 W, W8 g32 weights, BF16 KV, BF16 card sums, `xenithium-probe`. The setting is `XEN_W8_PF_A8`: the
+activations of prompt calls. Speed: one 16,384-token prompt, median of 3. KLD: the highest mean of the sets.
+
+| Model | `off` (BF16) | `group` (INT8, the default) | `row` |
+|---|---|---|---|
+| Muse-Glimmer-1.5-30B, tok/s | 1,970 | 2,363 | not used |
+| Muse-Glimmer-1.5-30B, KLD | 0.0008 (fp32 card sums) | 0.0024 | fails |
+| Qwen3.8-27B, tok/s | 1,937 | 2,291 | not used |
+| Qwen3.8-27B, KLD of the server's tokens | 0.0013 | 0.0044 | not measured |
+
+With INT8, one Qwen3.8 token of the prose texts has a KLD of 2.29. With BF16 the highest is 0.43.
 
 ## The rule
 
