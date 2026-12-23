@@ -4,8 +4,12 @@
   "load_timeout_s": 1200,
   "base_port": 8011,
   "gpu_lock": "/home/agents/asrock-llm/gpu.lock",
+  "session_days": 14,
+  "max_waiting": 64,
+  "card_vram_gib": 32,
   "models": {
     "qwen4-35b": {
+      "name": "Qwen4-35B-A3B",
       "slots": 1,
       "streams": 4,
       "context": 479232,
@@ -29,15 +33,63 @@
         "2",
         "--slots",
         "16",
-        "--kv",
-        "bf16",
         "--wire",
         "fp32",
         "--reserve",
         "3.0"
-      ]
+      ],
+      "weight_quant": "FP8",
+      "load_s": 60,
+      "request_defaults": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 20,
+        "reasoning_effort": "high"
+      },
+      "efforts": [
+        "low",
+        "high",
+        "xhigh"
+      ],
+      "thinking_switch": true,
+      "drafter_off": {
+        "env": {
+          "XEN_DRAFTER_MODEL": ""
+        }
+      },
+      "variants": {
+        "fp8-bf16": {
+          "kv_format": "bf16",
+          "kld": {
+            "value": 0.0185,
+            "unit": "nats per token",
+            "note": "code 0.004, prose 0.039. Prose alone is above the limit of 0.02."
+          },
+          "speed": {
+            "unit": "tokens/s",
+            "streams": {
+              "1": 261,
+              "4": 529,
+              "8": 608,
+              "16": 690
+            },
+            "prompt": 8850,
+            "note": null
+          }
+        },
+        "fp8-int8": {
+          "kv_format": "int8"
+        },
+        "fp8-int8-v4": {
+          "kv_format": "int8-v4",
+          "env": {
+            "XEN_KV_V4_CENTRE": "1"
+          }
+        }
+      }
     },
     "muse-1.5": {
+      "name": "Muse-Glimmer-1.5-30B",
       "slots": 1,
       "streams": 4,
       "context": 474112,
@@ -57,15 +109,64 @@
         "2",
         "--slots",
         "16",
-        "--kv",
-        "bf16",
         "--dense-bytes",
         "1",
         "--reserve",
         "3.0"
-      ]
+      ],
+      "weight_quant": "W8",
+      "load_s": 60,
+      "request_defaults": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 64,
+        "reasoning_effort": "xhigh"
+      },
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "thinking_switch": false,
+      "drafter_off": {
+        "args": [
+          "--drafter",
+          "0"
+        ]
+      },
+      "variants": {
+        "w8-bf16": {
+          "kv_format": "bf16",
+          "kld": {
+            "value": 0.0024,
+            "unit": "nats per token",
+            "note": null
+          },
+          "speed": {
+            "unit": "tokens/s",
+            "streams": {
+              "1": 56,
+              "4": 183,
+              "8": 259,
+              "16": 399
+            },
+            "prompt": 2295,
+            "note": "1 and 16 streams and the prompt speed are from the faster prompt build."
+          }
+        },
+        "w8-int8": {
+          "kv_format": "int8",
+          "kld": {
+            "value": 0.0011,
+            "unit": "nats per token",
+            "note": "Measured before the faster prompt build."
+          }
+        }
+      }
     },
     "qwen38-27b": {
+      "name": "Qwen3.8-27B",
       "server": "/home/agents/asrock-llm/build/xenithium-d57cc713/xenithium-server",
       "slots": 1,
       "streams": 4,
@@ -85,15 +186,71 @@
         "2",
         "--slots",
         "16",
-        "--kv",
-        "bf16",
         "--dense-bytes",
         "1",
         "--reserve",
         "3.0"
-      ]
+      ],
+      "weight_quant": "W8",
+      "load_s": 30,
+      "request_defaults": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 20,
+        "reasoning_effort": "xhigh"
+      },
+      "efforts": [
+        "low",
+        "medium",
+        "xhigh"
+      ],
+      "thinking_switch": true,
+      "drafter_off": {
+        "args": [
+          "--drafter",
+          "0"
+        ]
+      },
+      "variants": {
+        "w8-bf16": {
+          "kv_format": "bf16",
+          "kld": {
+            "value": 0.0044,
+            "unit": "nats per token",
+            "note": "With the faster prompt build."
+          },
+          "speed": {
+            "unit": "tokens/s",
+            "streams": {
+              "1": 99,
+              "4": 269,
+              "8": 340,
+              "16": 455
+            },
+            "prompt": 2249,
+            "note": "1 and 16 streams and the prompt speed are from the faster prompt build."
+          }
+        },
+        "w8-int8": {
+          "kv_format": "int8"
+        },
+        "w8-int8-v4": {
+          "kv_format": "int8-v4",
+          "env": {
+            "XEN_KV_V4_CENTRE": "1"
+          }
+        }
+      }
     },
     "deepseek-v4.1-flash": {
+      "name": "DeepSeek-V4.1-Flash",
+      "weight_quant": "UD-IQ3_XXS",
+      "kv_format": "bf16",
+      "kld": {
+        "value": 0.0625,
+        "unit": "nats per token",
+        "note": "Above the limit of 0.02."
+      },
       "unavailable": "its model pack is not made",
       "server": "/home/agents/asrock-llm/build/xenithium-unified/xenithium-server.w8-6500f3eb",
       "slots": 4,
