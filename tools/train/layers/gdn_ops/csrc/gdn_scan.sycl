@@ -1,0 +1,131 @@
+// Single-launch gated-delta inter-chunk scan for one-card training of Qwen3.8-27B and
+// Qwen4-35B-A3B. Replaces the sequential Python loop in gdn._scan (64 chunks x ~4 tiny matmul
+// launches) with one kernel launch per (batch*head, dv-block). The scan is the overhead-bound
+// part of the gated-delta core, so removing the launches is the win; the GEMMs here are naive
+// cooperative SLM loops for a correct first version (XMX/joint_matrix tuning can follow once
+// measurement shows the kernel is FLOP-bound rather than launch-bound).
+//
+// Maths = gdn._scan, per (batch b, value-head h), state S [DK, DV] carried over chunks c:
+//   vn      = U[c] - KC[c] @ S            // [C, DV]
+//   OUT[c]  = Q[c] @ S + A[c] @ vn        // [C, DV]
+//   S       = d[c] * S + K[c]^T @ vn      // [DK, DV]
+// The recurrence is independent across DV columns, so DV is split into blocks of DVB columns and
+// each block is its own work-group with its own S[DK, DVB] in SLM. C=64, DK=DV=128 for both
+// models (only the head count differs, and that is the grid), so they are compile-time here.
+#include <torch/extension.h>
+#include <c10/xpu/XPUStream.h>
+#include <sycl/sycl.hpp>
+
+namespace {
+
+template <int C, int DK, int DV, int DVB, int WG>
+void scan_forward_launch(sycl::queue &q, const float *Q, const float *K, const float *U,
+                         const float *KC, const float *A, const float *D, const float *S0,
+                         float *OUT, float *SF, int BH, int NC) {
+  constexpr int NBLK = DV / DVB;
+  const int num_wg = BH * NBLK;
+  sycl::range<1> global(static_cast<size_t>(num_wg) * WG), local(WG);
+  q.submit([&](sycl::handler &h) {
+    sycl::local_accessor<float, 1> S(sycl::range<1>(DK * DVB), h);     // state for this dv-block
+    sycl::local_accessor<float, 1> VN(sycl::range<1>(C * DVB), h);     // vn for this chunk/block
+    sycl::local_accessor<float, 1> TILE(sycl::range<1>(C * DK), h);    // reused: KC, then Q, then K
+    sycl::local_accessor<float, 1> AS(sycl::range<1>(C * C), h);       // intra A for this chunk
+    h.parallel_for<class GdnScanFwd>(
+        sycl::nd_range<1>(global, local), [=](sycl::nd_item<1> it) {
+          const int wg = static_cast<int>(it.get_group(0));
+          const int lid = static_cast<int>(it.get_local_id(0));
+          const int bh = wg / NBLK;
+          const int blk = wg % NBLK;
+          const int j0 = blk * DVB;  // first dv column owned by this work-group
+          const auto barrier = [&] { it.barrier(sycl::access::fence_space::local_space); };
+
+          // init S [DK, DVB] from S0[bh, r, j0+jc] or zero
+          for (int t = lid; t < DK * DVB; t += WG) {
+            int r = t / DVB, jc = t % DVB;
+            S[t] = S0 ? S0[(static_cast<long>(bh) * DK + r) * DV + j0 + jc] : 0.f;
+          }
+          barrier();
+
+          for (int c = 0; c < NC; c++) {
+            const long cbase = static_cast<long>(bh) * NC + c;  // chunk index into [BH,NC,...]
+            // load KC tile [C,DK]
+            for (int t = lid; t < C * DK; t += WG) TILE[t] = KC[cbase * C * DK + t];
+            barrier();
+            // vn = U - KC@S -> VN [C,DVB]
+            for (int e = lid; e < C * DVB; e += WG) {
+              int i = e / DVB, jc = e % DVB;
+              float acc = 0.f;
+              for (int r = 0; r < DK; r++) acc += TILE[i * DK + r] * S[r * DVB + jc];
+              VN[e] = U[cbase * C * DV + i * DV + j0 + jc] - acc;
+            }
+            barrier();
+            // load A [C,C] and Q tile [C,DK] (Q overwrites TILE)
+            for (int t = lid; t < C * C; t += WG) AS[t] = A[cbase * C * C + t];
+            for (int t = lid; t < C * DK; t += WG) TILE[t] = Q[cbase * C * DK + t];
+            barrier();
+            // OUT = Q@S + A@vn  -> global OUT [C,DVB]
+            for (int e = lid; e < C * DVB; e += WG) {
+              int i = e / DVB, jc = e % DVB;
+              float acc = 0.f;
+              for (int r = 0; r < DK; r++) acc += TILE[i * DK + r] * S[r * DVB + jc];
+              float acc2 = 0.f;
+              for (int r = 0; r < C; r++) acc2 += AS[i * C + r] * VN[r * DVB + jc];
+              OUT[cbase * C * DV + i * DV + j0 + jc] = acc + acc2;
+            }
+            barrier();
+            // load K tile [C,DK] (overwrites TILE)
+            for (int t = lid; t < C * DK; t += WG) TILE[t] = K[cbase * C * DK + t];
+            barrier();
+            // S = d*S + K^T@vn
+            const float dval = D[static_cast<long>(bh) * NC + c];
+            for (int e = lid; e < DK * DVB; e += WG) {
+              int r = e / DVB, jc = e % DVB;
+              float acc = 0.f;
+              for (int i = 0; i < C; i++) acc += TILE[i * DK + r] * VN[i * DVB + jc];
+              S[e] = dval * S[e] + acc;
+            }
+            barrier();
+          }
+          // write final state S [DK, DVB] -> SF[bh, r, j0+jc]
+          for (int t = lid; t < DK * DVB; t += WG) {
+            int r = t / DVB, jc = t % DVB;
+            SF[(static_cast<long>(bh) * DK + r) * DV + j0 + jc] = S[t];
+          }
+        });
+  });
+}
+
+// Forward: inputs match gdn._scan's first six tensors (q, k, nv_, kc, intra, cdec), each
+// contiguous as [B, H, NC, C, *]; cdec is [B, H, NC]. Returns (out [B,H,NC,C,DV], S [B,H,DK,DV]).
+std::vector<at::Tensor> scan_forward(at::Tensor q, at::Tensor k, at::Tensor u, at::Tensor kc,
+                                     at::Tensor a, at::Tensor d, c10::optional<at::Tensor> s0) {
+  TORCH_CHECK(q.is_xpu(), "scan_forward: tensors must be on xpu");
+  TORCH_CHECK(q.scalar_type() == at::kFloat, "scan_forward: fp32 only");
+  auto qc = q.contiguous(), kcn = k.contiguous(), uc = u.contiguous();
+  auto kcc = kc.contiguous(), ac = a.contiguous(), dc = d.contiguous();
+  const int B = qc.size(0), H = qc.size(1), NC = qc.size(2), C = qc.size(3), DK = qc.size(4);
+  const int DV = uc.size(4);
+  TORCH_CHECK(C == 64 && DK == 128 && DV == 128, "scan_forward: compiled for C=64, DK=DV=128");
+  const int BH = B * H;
+
+  auto out = at::empty({B, H, NC, C, DV}, qc.options());
+  auto sf = at::empty({B, H, DK, DV}, qc.options());
+  const float *s0p = nullptr;
+  at::Tensor s0c;
+  if (s0.has_value() && s0->defined()) {
+    s0c = s0->contiguous();
+    s0p = s0c.data_ptr<float>();
+  }
+  sycl::queue &sq = c10::xpu::getCurrentXPUStream().queue();
+  scan_forward_launch<64, 128, 128, 32, 256>(
+      sq, qc.data_ptr<float>(), kcn.data_ptr<float>(), uc.data_ptr<float>(),
+      kcc.data_ptr<float>(), ac.data_ptr<float>(), dc.data_ptr<float>(), s0p,
+      out.data_ptr<float>(), sf.data_ptr<float>(), BH, NC);
+  return {out, sf};
+}
+
+}  // namespace
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("scan_forward", &scan_forward, "gated-delta inter-chunk scan, forward (sycl)");
+}
