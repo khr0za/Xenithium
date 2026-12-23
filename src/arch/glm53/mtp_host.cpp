@@ -1,5 +1,6 @@
 // Xenithium · glm53 MTP drafter, host part: the expert repack (Q2_K / Q3_K / Q4_K -> IQ4_XS / Q6_K / IQ3_S / IQ3_XXS /
 // IQ2_XXS) and the fp32 reference of one draft pass. Semantics and the sidecar format: xenithium/arch/glm53/mtp_drafter.hpp.
+// Derived from ggml (llama.cpp), MIT License, Copyright (c) 2023-2026 The ggml authors.
 #include <algorithm>
 #include <cmath>
 #include <cstring>

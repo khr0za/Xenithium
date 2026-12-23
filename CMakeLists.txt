@@ -2,13 +2,13 @@
 cmake_minimum_required(VERSION 3.28)
 project(xenithium LANGUAGES CXX)
 
-# Xenithium: native C++20 inference engine for Intel Arc Pro B-series (Battlemage, Xe2).
+# Blueshift: native C++20 inference engine for Intel Arc Pro B-series (Battlemage, Xe2).
 # SYCL (icpx, AOT for bmg) + ESIMD for kernels, Level Zero directly for memory and queues, no oneCCL.
 # Layout (docs/architecture.md): src/ the engine's libraries, tools/ the executables, tests/ the gates; model-specific
 # code lives in src/arch/<id>/ only.
 
 if(NOT CMAKE_CXX_COMPILER_ID MATCHES "IntelLLVM")
-  message(FATAL_ERROR "xenithium needs icpx (oneAPI DPC++), got ${CMAKE_CXX_COMPILER_ID}")
+  message(FATAL_ERROR "Blueshift needs icpx (oneAPI DPC++), got ${CMAKE_CXX_COMPILER_ID}")
 endif()
 
 set(CMAKE_CXX_STANDARD 20)

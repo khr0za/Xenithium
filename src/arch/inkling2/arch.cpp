@@ -93,8 +93,8 @@ class Inkling2 final : public model::Arch {
   }
 
   model::Budget budget(const model::Checkpoint &, const model::DeployParams &p) const override {
-    if (p.cards != 1) throw std::runtime_error("inkling2: the budget models one card. TP2 and the hybrid split are Step 4");
-    if (p.drafter) throw std::runtime_error("inkling2: the budget has no DSpark drafter yet (Session 3B)");
+    if (p.cards != 1) throw std::runtime_error("inkling2: the budget models one card. TP2 and the hybrid split are not in it");
+    if (p.drafter) throw std::runtime_error("inkling2: the budget has no DSpark drafter yet");
     const double experts_resident = 128.0 * (kNvfp4Layers * kNvfp4Expert + kQ8Layers * kQ8Expert);
     const double ctx = static_cast<double>(p.kv_tokens > 0 ? p.kv_tokens : p.context * p.seqs);
     model::Budget b;

@@ -556,7 +556,7 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
       check(ev::write_lp(path, dump, &err), "log-probs (top " + std::to_string(kLpK) + ") -> " + path + (err.empty() ? "" : ": " + err));
     }
     if (want_kl) {
-      std::printf("KL(reference || xenithium) %s rows %s, ref top %d + tail bucket (a lower bound on the full-vocab KL); "
+      std::printf("KL(reference || blueshift) %s rows %s, ref top %d + tail bucket (a lower bound on the full-vocab KL); "
                   "ppl columns use each engine's own last-row target\n%s",
                   files[si].c_str(), rlabel(R).c_str(), refs[si].k, kls.table().c_str());
     }

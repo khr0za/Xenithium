@@ -734,7 +734,7 @@ void IqExpertStore::start_warm(const IqStoreOptions &opt) {
   auto cold = cold_keys();
   if (!order_key_.empty()) {
     // The read ends at the first expert that the route counts never picked (XEN_WARM_ZERO_COUNT=1: it goes on, as
-    // before). core5, v3: 1,140 such experts took 25 GB, and the cgroup's limit then dropped the experts in use.
+    // before). Measured: 1,140 such experts took 25 GB, and the cgroup's limit then dropped the experts in use.
     if (!util::env_is_one("XEN_WARM_ZERO_COUNT"))
       cold.erase(std::find_if(cold.begin(), cold.end(), [&](size_t i) { return !(order_key_[i] > 0); }), cold.end());
   }
@@ -1297,7 +1297,7 @@ void IqExpertStore::direct_setup(const IqStoreOptions &opt) {
   dslot_of_.assign(is_hot_.size(), -1);
   for (int s = dslots_n_ - 1; s >= 0; --s) dfree_.push_back(s);
   const std::optional<long long> rd = util::env_int("XEN_DIRECT_READERS");
-  dreaders_n_ = rd ? static_cast<int>(std::clamp(*rd, 1LL, 64LL)) : 4;  // 4: 5,532 MB/s, longest read 17 ms (core5)
+  dreaders_n_ = rd ? static_cast<int>(std::clamp(*rd, 1LL, 64LL)) : 4;  // 4: 5,532 MB/s, longest read 17 ms (measured)
   direct_ = true;
   for (int r = 0; r < dreaders_n_; ++r) dreaders_.emplace_back([this] { direct_reader(); });
   std::fprintf(stderr, "iq store: direct cache on: %d slots x %llu B = %.2f GiB (%s; cgroup room %.2f GiB - 10, MemAvailable %.2f GiB - 22), "

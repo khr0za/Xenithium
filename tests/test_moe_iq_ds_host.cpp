@@ -318,7 +318,7 @@ float decode_dot(k::IqType type, int dot, float sw, float dy, float acc, float m
   return type == k::IqType::q4_k ? std::fma(-minimum, sum * dy, added) : added;
 }
 
-// Fixed cancellation cases for 3865ae4e. The only nonzero activation
+// Fixed cancellation cases. The only nonzero activation
 // codes are 127 and 54. Splitting the FMA loses the residual entirely.
 void check_decode_rounding() {
   using namespace k::iqk;
@@ -667,7 +667,7 @@ void check_p5c_moe_rows_int8() {
   }
 }
 
-// P9 host parity: direct per-chunk decoders for MXFP4 (native + P8-B packed), Q3_K (native + compact),
+// Host parity: direct per-chunk decoders for MXFP4 (native + packed), Q3_K (native + compact),
 // IQ3_S (native + compact), and IQ3_XXS match iq_dequant_row bit-for-bit across GATE_UP and TP4/TP8 DOWN.
 void check_p9_direct_chunk_decoders() {
   std::mt19937 rng(90200);
@@ -676,7 +676,7 @@ void check_p9_direct_chunk_decoders() {
     return kVals[rng() % 8];
   };
 
-  // 1. MXFP4 native & P8-B E8M0 packed (GATE_UP 160 blocks + TP8 9 blocks + TP4 18 blocks, palette & raw panels).
+  // 1. MXFP4 native & E8M0 packed (GATE_UP 160 blocks + TP8 9 blocks + TP4 18 blocks, palette & raw panels).
   {
     bool ok = true;
     for (int blocks : {160, 9, 18}) {
@@ -716,7 +716,7 @@ void check_p9_direct_chunk_decoders() {
         }
       }
     }
-    CHECK(ok, "P9 MXFP4 direct per-chunk decoder: 0-bit drift vs iq_dequant_row (native & P8-B palette/raw, GU & TP4/TP8 DOWN)");
+    CHECK(ok, "MXFP4 direct per-chunk decoder: 0-bit drift vs iq_dequant_row (native & palette/raw, GU & TP4/TP8 DOWN)");
   }
 
   // 2. Q3_K and IQ3_S native (110 B) + compact DOWN (TP8 132 B, TP4 260 B) across all cards & live chunks.
@@ -1480,7 +1480,7 @@ void rel_diff(const std::vector<float> &a, const std::vector<float> &ref, double
 }
 
 // ggml's quantize_row_q8_K rounding of n values (blocks of 256): d = max / -127 (max: the value of largest |v|).
-// Derived from ggml (llama.cpp), MIT License, Copyright (c) 2023-2024 The ggml authors.
+// Derived from ggml (llama.cpp), MIT License, Copyright (c) 2023-2026 The ggml authors.
 void round_q8k(float *v, int n) {
   for (int b = 0; b < n; b += 256) {
     float amax = 0.f, mx = 0.f;

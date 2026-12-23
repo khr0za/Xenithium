@@ -445,7 +445,7 @@ class SuffixDrafter {
   bool replaces_launch(int match_len) const;
   bool replaces_launch(const SuffixProposal &proposal) const;
 
-  // Beam-tree launch-skip decision (P14-B): true on a high-confidence root suffix match
+  // Beam-tree launch-skip decision: true on a high-confidence root suffix match
   // (match_len >= 5, empirical rate >= 0.50, primary depth >= 8) so DSpark can be skipped cleanly.
   bool replaces_beam_launch(const SuffixProposal &proposal) const;
 

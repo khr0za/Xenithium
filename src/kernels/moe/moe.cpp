@@ -49,7 +49,7 @@ using bf16 = moe_bf16;
 // Keep the producer, consumer and SLM snapshot on the same wire limit. This file is valid for a limit of 32 or 64 rows.
 inline constexpr int kDecodeRows = hop3::kWideRsMaxTokens;
 static_assert(kDecodeRows <= kStepRows64 && kDecodeRows <= kPairRows);
-// The same limit as hop3::kI8FusedMaxTokens (v6-pass21-wire-rocket): xenithium-test-wire lost the cards at 9 rows with
+// The same limit as hop3::kI8FusedMaxTokens: xenithium-test-wire lost the cards at 9 rows with
 // the fused INT8 kernels. Above it, the scatter and the consumer use the separate INT8 launches.
 inline constexpr int kI8FusedRows = 8;
 
@@ -3193,7 +3193,7 @@ inline void dp4a_block(iqk::IqTile wp, uint32_t row_bytes, simd<int32_t, MR * 64
   }
 }
 
-// Bit-reversed binary-tree reduction over 8 scale groups (identical order to b075a3be), parameterized by MR.
+// Bit-reversed binary-tree reduction over 8 scale groups (one fixed order), parameterized by MR.
 template <typename DEC, int LK, int SG, int NB, int MR>
 inline simd<float, MR * 16> dpas_rows(iqk::IqTile wp, uint32_t stride, iqk::IqCtx &ctx, const Pq &pq,
                                       const size_t (&src_row)[MR], int s, float zero, int first = 0, int end = 0) SYCL_ESIMD_FUNCTION {
@@ -3563,7 +3563,7 @@ inline void zero_h_pad(bf16 *hp, int h_pad, int pad_at, uint32_t pad64, uint32_t
     esimd::block_store<uint32_t, 16>(reinterpret_cast<uint32_t *>(hp + __builtin_ctz(zm) * 32), simd<uint32_t, 16>(0u));
 }
 
-// ---- Persistent B=1 fused gate_up (IQ routed + shared, pk_moe #39, raw bf16 gate|up for #37) ----
+// ---- Persistent B=1 fused gate_up (IQ routed + shared, pk_moe, raw bf16 gate|up for the fused down prologue) ----
 template <typename DEC>
 class B1FusedGateUpK;
 
@@ -3638,7 +3638,7 @@ sycl::event b1_fused_gate_up(sycl::queue &q, const MoeShape &s, int kM, const bf
           esimd::barrier();
         }
 
-        // Phase 2: Persistent work-stealing routed IQ gate_up (1-SB streaming, raw bf16 gate|up for #37).
+        // Phase 2: Persistent work-stealing routed IQ gate_up (1-SB streaming, raw bf16 gate|up for the fused down prologue).
         const int hot_n = rt->hot_n;
         const int total_tasks = hot_n * tiles_i;
         if (total_tasks <= 0) return;
@@ -3689,7 +3689,7 @@ sycl::event b1_fused_gate_up(sycl::queue &q, const MoeShape &s, int kM, const bf
       });
 }
 
-// ---- Persistent B=1 fused down (IQ routed + shared, pk_moe #39, fused SwiGLU->INT8 prologue #37)
+// ---- Persistent B=1 fused down (IQ routed + shared, pk_moe, fused SwiGLU->INT8 prologue)
 template <typename DEC, int NB, int R>
 class B1FusedDownK;
 
@@ -3748,7 +3748,7 @@ sycl::event b1_fused_down(sycl::queue &q, const MoeShape &s, int kM, const MoeWe
         }
         esimd::barrier();
 
-        // Phase 2: Persistent work-stealing routed IQ down with cooperative SwiGLU->INT8 SLM prologue (#37, #39).
+        // Phase 2: Persistent work-stealing routed IQ down with cooperative SwiGLU->INT8 SLM prologue.
         const int hot_n = rt->hot_n;
         const int total_tasks = hot_n * wg_tiles;
         if (total_tasks <= 0) return;

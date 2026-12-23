@@ -11,7 +11,7 @@
 namespace xenithium::kernels {
 
 // logits[t][col0 + r] = 30 tanh((W[row0 + r] . x[t]) / 30) for r in [0, nrows). x: FP32 [T][E]. logits: FP32 [T][stride].
-// The row range is the hook of a vocabulary shard (Step 4): a card computes its rows [row0, row0 + nrows).
+// The row range is the hook of a vocabulary shard (TP2): a card computes its rows [row0, row0 + nrows).
 sycl::event i2_head(sycl::queue &q, int T, const float *x, const uint8_t *W, int row0, int nrows, int E, float *logits, size_t stride, int col0);
 // The whole vocabulary: logits FP32 [T][vocab].
 inline sycl::event i2_head(sycl::queue &q, int T, const float *x, const uint8_t *W, int vocab, int E, float *logits) {

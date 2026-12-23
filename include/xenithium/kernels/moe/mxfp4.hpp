@@ -1,5 +1,5 @@
 // GGML MXFP4 (type 39). One XIQ super-block is eight consecutive 17-byte blocks.
-// Layout and E2M1 values from ggml (llama.cpp), MIT License, Copyright (c) 2023-2024 The ggml authors.
+// Layout and E2M1 values from ggml (llama.cpp), MIT License, Copyright (c) 2023-2026 The ggml authors.
 #pragma once
 
 #include <bit>

@@ -15,7 +15,7 @@
 // (a 16-entry word table). The min part of a row's dot is the sum over its 32-groups of min x sum(a): the group sums of
 // an activation row do not depend on the weights, so they are made once per call (group_sums) and a weight row adds 8
 // products per super-block.
-// Derived from ggml (llama.cpp), MIT License, Copyright (c) 2023-2024 The ggml authors.
+// Derived from ggml (llama.cpp), MIT License, Copyright (c) 2023-2026 The ggml authors.
 #include "xenithium/kernels/moe/mxfp4.hpp"
 #include <immintrin.h>
 

@@ -20,7 +20,7 @@ for a in "$@"; do
   case "$a" in
     --no-server) build_server=0 ;;
     --yes|-y) assume_yes=1 ;;
-    -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
+    -h|--help) sed -n '3,13p' "$0"; exit 0 ;;
     *) echo "build-console: unknown argument $a (--no-server, --yes, --help)" >&2; exit 1 ;;
   esac
 done

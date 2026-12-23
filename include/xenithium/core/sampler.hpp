@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Host sampling for requests the device's greedy pick cannot serve (temperature > 0,
 // penalties, logit_bias, logprobs, a token mask).
 //

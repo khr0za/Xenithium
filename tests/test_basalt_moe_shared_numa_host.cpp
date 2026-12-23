@@ -1,4 +1,4 @@
-// Host verification gate for Basalt v6-pass4 MoE shared streaming, R=64 cap lift + wide IQ verify,
+// Host verification gate for MoE shared streaming, R=64 cap lift + wide IQ verify,
 // R=1..64 ESIMD router cliff lift, and 2x NUMA RAM Engram table duplication.
 #include <algorithm>
 #include <array>
@@ -423,7 +423,7 @@ void test_wide_iq_verify_r1_to_64() {
 
 // ---- 3. Router cliff lift (kM > 16 -> R=64) in moe_route_esimd.hpp ----
 void test_router_cliff_lift_r1_to_64() {
-  // 3a. Policy gates: preserve pass3 R<=16 DeepSeek bypass AND lift kM=32, 64 cleanly.
+  // 3a. Policy gates: preserve the R<=16 DeepSeek bypass AND lift kM=32, 64 cleanly.
   k::MoeShape ds_s{};
   ds_s.hidden = 5120, ds_s.inter = 2304, ds_s.experts = 384, ds_s.topk = 6, ds_s.shared_inter = 2304;
   ds_s.cards = 8, ds_s.tp = true, ds_s.iq = true, ds_s.shared_gate = false, ds_s.route_bias = true;
@@ -439,12 +439,12 @@ void test_router_cliff_lift_r1_to_64() {
   k::MoeScratch sc{};
   k::MoeCpuLink cpu{};
 
-  // Preserve 83a9f823's fast R<=16 DeepSeek bypass (dense_auto_ksplit(384, 5120) == 16 -> bypass fused, use standalone ESIMD route).
+  // Preserve the fast R<=16 DeepSeek bypass (dense_auto_ksplit(384, 5120) == 16 -> bypass fused, use standalone ESIMD route).
   expect(!k::moe_esimd::can_fuse_router_route<4>(ds_s, 1, w, sc, cpu) &&
              !k::moe_esimd::can_fuse_router_route<16>(ds_s, 16, w, sc, cpu) &&
              !k::moe_esimd::can_fuse_router_route<32>(ds_s, 32, w, sc, cpu) &&
              !k::moe_esimd::can_fuse_router_route<64>(ds_s, 64, w, sc, cpu),
-         "router: 83a9f823 DeepSeek sqrt_softplus_norm dense_auto_ksplit==16 bypass stays intact across R=1..64");
+         "router: DeepSeek sqrt_softplus_norm dense_auto_ksplit==16 bypass stays intact across R=1..64");
 
   // Standalone ESIMD route lifted smoothly to R=17..64 (no SIMT cliff!).
   expect(k::moe_esimd::can_route_esimd<16>(ds_s, 16, cpu) &&
@@ -628,7 +628,7 @@ void test_engram_numa_duplication() {
   for (int r = 4; r < 8; ++r) rank_ok &= (ds::engram_rank_numa_slot(r, 8) == 1);
   expect(rank_ok, "engram_rank_numa_slot routes TP8 cards 0..3 -> Socket 0 and cards 4..7 -> Socket 1");
 
-  // 4d. Live EngramTable fallback & backwards-compatible lookup on current host (single-socket on core4).
+  // 4d. Live EngramTable fallback & backwards-compatible lookup on the current host (one socket or two).
   constexpr int64_t kRows = 128;
   std::vector<uint8_t> raw(static_cast<size_t>(kRows) * ds::kEngramRowBytes);
   std::mt19937 rng(777u);
@@ -758,7 +758,7 @@ void test_engram_numa_duplication() {
   }
 }
 
-// ---- 5. P5-D: WideIqGroupedK MR=8, pk_moe work-stealing (#39), fused SwiGLU->INT8 down (#37), 50 us SpinWait (#47) ----
+// ---- 5. WideIqGroupedK MR=8, pk_moe work-stealing, fused SwiGLU->INT8 down, 50 us SpinWait ----
 void test_p5d_pk_moe_fused_swiglu_and_spinwait() {
   // 5a. iq_decode_pass.hpp helpers: MR=8 width, 64-bit masks, pk_moe WG caps, tiles/task, fused SwiGLU gate.
   {
@@ -790,7 +790,7 @@ void test_p5d_pk_moe_fused_swiglu_and_spinwait() {
                k::iqk::iq_pk_down_tiles_per_task(32, 15) == 1,
            "iq_pk_down_tiles_per_task packs 2 Down tiles (512 cols) for R>=16 on even grids");
 
-    // Layout gate for fused SwiGLU -> INT8 down prologue (#37).
+    // Layout gate for fused SwiGLU -> INT8 down prologue.
     const auto tp8 = k::iq_tp_layout(5120, 2304, 8, k::IqType::iq1_s, k::IqType::iq2_xxs);
     const auto tp4 = k::iq_tp_layout(5120, 2304, 4, k::IqType::iq2_xxs, k::IqType::iq1_s);
     const auto tp2 = k::iq_tp_layout(5120, 2304, 2, k::IqType::iq1_s, k::IqType::iq1_s);
@@ -803,7 +803,7 @@ void test_p5d_pk_moe_fused_swiglu_and_spinwait() {
            "iq_swiglu_down_fused_ok accepts DeepSeek TP4/TP8 IQ1_S/IQ2_XXS and rejects TP2, IQ1_M, and narrow HW");
   }
 
-  // 5b. Bit-exact host parity of fused SwiGLU -> INT8 down prologue (#37) vs unfused gate_up + zero_h_pad + prequant_h.
+  // 5b. Bit-exact host parity of fused SwiGLU -> INT8 down prologue vs unfused gate_up + zero_h_pad + prequant_h.
   {
     std::mt19937 rng(3739u);
     std::normal_distribution<float> nd(0.f, 3.5f);
@@ -841,7 +841,7 @@ void test_p5d_pk_moe_fused_swiglu_and_spinwait() {
           std::vector<float> d_ref(groups, 0.f), d_slm(groups, 0.f);
           for (int g = 0; g < groups; ++g) quant32_host(h_ref.data() + g * 32, q_ref.data() + g * 32, d_ref[g]);
 
-          // Fused path (#37): gate_up writes raw bf16 [gate | up] into h[0..2*inter_c); down prologue computes SwiGLU->INT8 into SLM.
+          // Fused path: gate_up writes raw bf16 [gate | up] into h[0..2*inter_c); down prologue computes SwiGLU->INT8 into SLM.
           std::vector<float> h_fused(2 * inter_c, 0.f);
           for (int i = 0; i < inter_c; ++i) {
             h_fused[i] = bf16_round(g_raw[i]);
@@ -871,10 +871,10 @@ void test_p5d_pk_moe_fused_swiglu_and_spinwait() {
         }
       }
     }
-    expect(fused_exact, "fused SwiGLU -> INT8 down prologue (#37) matches unfused gate_up + zero_h_pad + prequant_h bit-for-bit");
+    expect(fused_exact, "fused SwiGLU -> INT8 down prologue matches unfused gate_up + zero_h_pad + prequant_h bit-for-bit");
   }
 
-  // 5c. Persistent work-stealing pk_moe (#39) task coverage across imbalanced experts (GU and Down tiles_per_task=1/2).
+  // 5c. Persistent work-stealing pk_moe task coverage across imbalanced experts (GU and Down tiles_per_task=1/2).
   {
     bool steal_ok = true;
     for (int active_slots : {6, 48, 192}) {
@@ -896,10 +896,10 @@ void test_p5d_pk_moe_fused_swiglu_and_spinwait() {
         for (int v : visits) steal_ok &= (v == 1);
       }
     }
-    expect(steal_ok, "persistent pk_moe (#39) atomic work-stealing visits every (expert, tile_group) task exactly once");
+    expect(steal_ok, "persistent pk_moe atomic work-stealing visits every (expert, tile_group) task exactly once");
   }
 
-  // 5d. Yielding SpinWait (#47): 50 us default budget, XEN_RT_SPIN_US override/clamping, yield-then-park transitions.
+  // 5d. Yielding SpinWait: 50 us default budget, XEN_RT_SPIN_US override/clamping, yield-then-park transitions.
   {
     namespace rt = xenithium::rt;
     expect(rt::kDefaultSpinBudgetUs == 50u && rt::spin_budget_us_from(std::nullopt) == 50u &&

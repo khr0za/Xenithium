@@ -78,6 +78,7 @@ COPY --from=build /stage/build/ build/
 COPY scripts/ scripts/
 COPY models/presets/ models/presets/
 COPY docs/server-env.md docs/launcher.md docs/bench.md docs/
+COPY LICENSE NOTICE ./
 # The console app's licences (MIT, OFL), as the minified files no longer carry them.
 COPY --from=console /opt/console/dist/THIRD-PARTY-NOTICES.txt docs/console-THIRD-PARTY-NOTICES.txt
 COPY docker/entrypoint.sh docker/healthcheck.sh docker/

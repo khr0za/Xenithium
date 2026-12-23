@@ -2,7 +2,7 @@
 // re-encoded. Grid entry e of IQ2_XXS / IQ3_XXS as a packed code (2 or 3 bits for each weight), split in a low and a
 // high byte plane; the permutations spread the codes and the sign bytes to the weights. The bits come from the grids:
 // change them only together with the decoders in moe_cpu_iq.cpp.
-// Derived from ggml (llama.cpp), MIT License, Copyright (c) 2023-2024 The ggml authors.
+// Derived from ggml (llama.cpp), MIT License, Copyright (c) 2023-2026 The ggml authors.
 #pragma once
 
 #include <cstdint>

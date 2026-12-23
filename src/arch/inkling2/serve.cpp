@@ -1,7 +1,7 @@
 // Xenithium · Inkling 2 Mini's serving backend (arch inkling2): one card (--tp 1, --card N) or two (--tp 2: cards 0 and 1,
 // tensor parallel), one sequence at a time. The model reads the pack that the folder's config.json names (arch.hpp). Prompts run as forward calls of
 // up to Model::max_rows() rows, --prefill-chunk tokens per engine call. A decode step is one row. Sampling runs on the
-// host from the FP32 softcapped logits of the working vocabulary. No drafter yet: Session 3B attaches DSpark through
+// host from the FP32 softcapped logits of the working vocabulary. DSpark attaches through
 // StepAdapter::set_draft_hook (step_model.hpp). Decode and verify can replay step graphs. No prefix cache, no vision.
 // XEN_INKLING2_HOST_REF=1 runs the exact CPU reference in place of the card (slow: a debug aid).
 #include "xenithium/arch/inkling2/serve.hpp"

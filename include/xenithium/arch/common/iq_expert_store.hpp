@@ -368,7 +368,7 @@ constexpr uint64_t kIqPrewarmKeep = 20ull << 30;
 // In use = memory.current less the page cache the kernel reclaims first (memory.stat; none when it cannot be read):
 //   in `path`        its inactive_file (pages read once)
 //   in an ancestor   inactive_file + active_file, less the active_file of `path`: an exited sibling scope leaves its
-//                    page cache charged to the slice (core5: 69 of 70.6 GB, 31 GB of it active)
+//                    page cache charged to the slice (measured: 69 of 70.6 GB, 31 GB of it active)
 // So anonymous, shared and kernel memory count at every level, and so do the active file pages of `path`.
 uint64_t iq_cgroup_room(const std::string &root, const std::string &path);
 

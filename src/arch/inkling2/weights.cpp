@@ -1,3 +1,4 @@
+// Parts derived from Basalt (https://github.com/jesdga95/basalt), MIT License, Copyright (c) 2026 Jesús Gulfo.
 #include "weights.hpp"
 
 #include <algorithm>

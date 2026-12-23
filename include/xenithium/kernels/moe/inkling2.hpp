@@ -27,7 +27,7 @@ sycl::event i2_route(sycl::queue &q, int T, const float *x, const float *router,
 // kI2PackQ8. sum: FP32 [T][E] = sum over ranks, in rank order, of w[t][k] x down_k(SiTU(gate_k x[t], up_k x[t])).
 // All calls need i2_experts_scratch_floats(T, topk, F) floats and issue two launches (gate / up + SiTU, down + sum).
 // E % 64 == 0, F % 64 == 0 (NVFP4) or % 32 (Q8_0), F % 4 == 0, E % 4 == 0, topk <= 8.
-// A TP2 shard (Step 4) calls it with its half experts (F / 2 channels): `sum` is then the shard's partial.
+// A TP2 shard calls it with its half experts (F / 2 channels): `sum` is then the shard's partial.
 sycl::event i2_experts(sycl::queue &q, int T, const float *x, const int32_t *ids, const float *w, const uint8_t *layer, size_t expert_stride,
                        int type, int E, int F, int topk, float *sum, float *scratch);
 

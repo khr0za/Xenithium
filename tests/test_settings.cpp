@@ -415,7 +415,7 @@ void test_unread_flags() {
   expect(!finding(open, "unread.command-line"), "no model: every setting is read, no flag refused");
 }
 
-// glm53 and deepseek41 read the MoE runtime's cards (XEN_Q38_TP): their four-card launches (core5) pass the check, and
+// glm53 and deepseek41 read the MoE runtime's cards (XEN_Q38_TP): their four-card launches pass the check, and
 // TP4 stays refused for the dense runtime (XEN_TP: 2 / 1).
 void test_moe_gguf_launch() {
   for (const char *arch : {"glm53", "deepseek41"}) {

@@ -3,7 +3,7 @@
 // One binder serves both backends: the host reference reads the views directly, the device model uploads from them.
 // Every tensor is checked for its type and dims against the geometry in gguf_kv before a view of it exists.
 //
-// Step 4 (TP2 / hybrid) split points, kept as ranges so a shard binds the same views:
+// TP2 / hybrid split points, kept as ranges so a shard binds the same views:
 //   attention   query heads [0, 24) and key/value heads [0, 8): a rank takes 12 / 4, with the matching rows of
 //               attn_q / attn_rel / attn_gate / attn_sink / attn_k / attn_v and columns of attn_output
 //   experts     intermediate rows [0, 1152) of gate / up and columns of down: a rank takes 576 (9 NVFP4 blocks of 64,

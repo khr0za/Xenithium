@@ -189,7 +189,7 @@ int run_ds(const char *gd, const char *wd) {
   return 0;
 }
 
-// Host model of P5-A mHC VNNI packing ([24][K] -> [K/32][4][256]) and KC=32/KC=8 chunk schedules.
+// Host model of the mHC VNNI packing ([24][K] -> [K/32][4][256]) and KC=32/KC=8 chunk schedules.
 void test_p5a_vnni_and_kc_schedule() {
   for (const int H : {4096, 5120}) {
     const int K = 4 * H;
@@ -212,7 +212,7 @@ void test_p5a_vnni_and_kc_schedule() {
       }
     }
     for (uint8_t v : seen) ok_dec = ok_dec && (v == 1);
-    expect(ok_dec, "mHC P5-A KC=32 (WG=" + std::to_string(wg) + ") covers H=" + std::to_string(H) + " exactly once");
+    expect(ok_dec, "mHC KC=32 (WG=" + std::to_string(wg) + ") covers H=" + std::to_string(H) + " exactly once");
 
     // 2. KC=8 prefill coverage (WG=16, kSteps = mhc_kchunks / 8).
     const int ksteps = kchunks_cap / 8;
@@ -232,7 +232,7 @@ void test_p5a_vnni_and_kc_schedule() {
       }
     }
     for (uint8_t v : seen) ok_pf = ok_pf && (v == 1);
-    expect(ok_pf, "mHC P5-A KC=8 (kSteps=" + std::to_string(ksteps) + ") covers H=" + std::to_string(H) + " exactly once");
+    expect(ok_pf, "mHC KC=8 (kSteps=" + std::to_string(ksteps) + ") covers H=" + std::to_string(H) + " exactly once");
   }
 
   // 3. Bit-exact VNNI B-tile layout equivalence vs row-major [24][K] DPAS operands.
@@ -280,9 +280,9 @@ void test_p5a_vnni_and_kc_schedule() {
       for (int lane = 8; lane < 16; ++lane)
         if (b[(p * 16 + lane) * 2] != 0 || b[(p * 16 + lane) * 2 + 1] != 0) vnni_exact = false;
   }
-  expect(vnni_exact, "mHC P5-A VNNI B-tile layout bit-identical to row-major fn with zero-padded Tile 1");
+  expect(vnni_exact, "mHC VNNI B-tile layout bit-identical to row-major fn with zero-padded Tile 1");
 
-  // 4. P8-A 32-WG lagged-pre MPK sc.part layout (1000 floats/row: [0..799] dots + [800..831] ss_x)
+  // 4. 32-WG lagged-pre MPK sc.part layout (1000 floats/row: [0..799] dots + [800..831] ss_x)
   // and self-resetting cooperative barrier state machine for R=1..64.
   constexpr size_t kRowPartStride = 40 * (k::kMhcMixes + 1);
   constexpr size_t kRowSsOff = 32 * (k::kMhcMixes + 1);
@@ -301,10 +301,10 @@ void test_p5a_vnni_and_kc_schedule() {
     }
     if (cnt[0] != 0u || cnt[1] != 0u) mpk_ok = false;
   }
-  expect(mpk_ok, "mHC P8-A 32-WG lagged-pre MPK sc.part ss_x layout and self-resetting barrier");
+  expect(mpk_ok, "mHC 32-WG lagged-pre MPK sc.part ss_x layout and self-resetting barrier");
 }
 
-// Host model of P14-E: (1) single-pass 4-row x 128-col/thread mHC post+pre (WG=40 at H=5120, WG=32 at H=4096)
+// Host model: (1) single-pass 4-row x 128-col/thread mHC post+pre (WG=40 at H=5120, WG=32 at H=4096)
 // coverage, SLM budget, POST=1 == mhc_post + POST=0 bit-exactness, and FP64 ref parity;
 // (2) pipelined 4-tile group-128 W8A8 slm_pipe_a8<16, 4> vs slm_body_a8<16, 2> bit-exactness (kStore & kSplit).
 void test_p14e_single_pass_and_pf_dense_a8() {
@@ -327,7 +327,7 @@ void test_p14e_single_pass_and_pf_dense_a8() {
       }
     }
     for (uint8_t v : seen) cov_ok = cov_ok && (v == 1);
-    expect(cov_ok, "mHC P14-E single-pass WG=" + std::to_string(wg) + " covers H=" + std::to_string(H) + " exactly once");
+    expect(cov_ok, "mHC single-pass WG=" + std::to_string(wg) + " covers H=" + std::to_string(H) + " exactly once");
 
     // Verify POST=1 single-pass == mhc_post then POST=0 single-pass bit-for-bit, and matches mhc_pre_ref <= 1e-5.
     k::MhcShape s;
@@ -461,7 +461,7 @@ void test_p14e_single_pass_and_pf_dense_a8() {
                                           k::bf16_value(k::bf16_bits(xref[static_cast<size_t>(r) * H + h]))));
     }
     expect(bit_eq && max_m <= 1e-5 && max_x <= 2e-2,
-           "mHC P14-E single-pass H=" + std::to_string(H) + " POST==post+pre bit-exact & matches mhc_pre_ref");
+           "mHC single-pass H=" + std::to_string(H) + " POST==post+pre bit-exact & matches mhc_pre_ref");
   }
 
   // 2. Host model of slm_pipe_a8<16, 4> (tile-outer, to_s8_operand_dw, coalesced 4-tile store, PfA8::ready group-128)
@@ -581,12 +581,12 @@ void test_p14e_single_pass_and_pf_dense_a8() {
       dw_op[(k4 * 16 + lane) * 2 + 1] = static_cast<uint16_t>(w32 >> 16);
     }
   if (std::memcmp(ref_op, dw_op, sizeof(ref_op)) != 0) a8_exact = false;
-  expect(a8_exact, "pf_dense P14-E slm_pipe_a8<16,4> == slm_body_a8<16,2> bit-exact (aligned/unaligned/kSplit) & dw pack");
+  expect(a8_exact, "pf_dense slm_pipe_a8<16,4> == slm_body_a8<16,2> bit-exact (aligned/unaligned/kSplit) & dw pack");
 }
 
 void test_p15e_double_buffered_mpk_slm() {
   namespace k = xenithium::kernels;
-  // Verify P15-E double-buffered SLM layout for MhcPreLagMpkSmallK (BR=1,4,8, WG=20),
+  // Verify double-buffered SLM layout for MhcPreLagMpkSmallK (BR=1,4,8, WG=20),
   // MhcPreLagMpkMidK (kSub=8, WG=20), and mpk128 (kSub=8, WG=16): rold [0, half) and rnew [half, work)
   // are disjoint, exactly fit kSlmWorkBytes, and yield bit-identical res_new and lagged mix across R=1,2,4,8,16.
   struct SlmCfg {
@@ -639,7 +639,7 @@ void test_p15e_double_buffered_mpk_slm() {
       if (slm[i] != rold_ref[i] || slm[half_u16 + i] != rnew_ref[i]) slm_ok = false;
     }
   }
-  expect(slm_ok, "mHC P15-E double-buffered SLM rold/rnew exact layout & bit parity (WG=20 BR=1/4/8, WG=16 kSub=8)");
+  expect(slm_ok, "mHC double-buffered SLM rold/rnew exact layout & bit parity (WG=20 BR=1/4/8, WG=16 kSub=8)");
 }
 
 }  // namespace

@@ -1,5 +1,5 @@
 # Changed by khr0za.
-# Publishes a GitHub Release when its tag is pushed: an annotated tag vX.Y.Z on master or a release/* branch, whose
+# Publishes a GitHub Release when its tag is pushed: an annotated tag vX.Y.Z on main, master or a release/* branch, whose
 # message is the release's text (docs/releasing.md). Nothing is built here, so the release is out within a minute: the
 # gates run before the tag, on a machine with Arc cards, and Docker users build the image from the release's source
 # (docker compose build).
@@ -39,8 +39,8 @@ jobs:
           [[ $TAG =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || fail "not a release tag vX.Y.Z"
           [[ $(git cat-file -t "refs/tags/$TAG") == tag ]] ||
             fail "not annotated: git tag -a $TAG --cleanup=verbatim -F notes.md (its message is the release's text)"
-          git branch -r --contains "$TAG" | grep -qE '^ *origin/(master|release/.+)$' ||
-            fail "its commit is on neither master nor a release/* branch"
+          git branch -r --contains "$TAG" | grep -qE '^ *origin/(main|master|release/.+)$' ||
+            fail "its commit is on neither main, master nor a release/* branch"
           git tag --list --format='%(contents)' "$TAG" > "$RUNNER_TEMP/notes.md"
           [[ -n $(tr -d '[:space:]' < "$RUNNER_TEMP/notes.md") ]] || fail "the tag's message is empty: it is the release's text"
           # Latest only for the highest release, so a fix to an older version does not take the place of a newer one.

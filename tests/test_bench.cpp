@@ -530,7 +530,7 @@ void test_report() {
               bare.find("<section id=\"setup\"><h2><span class=\"ttl\">Everything the run recorded</span></h2><dl class=\"setup\">") != std::string::npos &&
               bare.find("<dt>context</dt>") == std::string::npos && bare.find(">Setup<") == std::string::npos &&
               bare.find("<b>This run did not record how its server was started</b>") != std::string::npos &&
-              bare.find("git clone https://github.com/khr0za/Xenithium\ncd Xenithium</pre>") != std::string::npos &&
+              bare.find("git clone https://github.com/khr0za/blueshift\ncd blueshift</pre>") != std::string::npos &&
               bare.find("did not record its revision: you get the newest code") != std::string::npos &&
               bare.find("<pre class=\"cmd\">build/blueshift-bench run \\\n  --url http://e/v1 \\\n  --suite quick \\\n  --seed 7") != std::string::npos &&
               bare.find("--mode") == std::string::npos && bare.find("--corpus generic</pre>") != std::string::npos &&
@@ -572,7 +572,7 @@ void test_report() {
           "run file: the server's build, oneAPI, drafter and launch, the benchmark's command and the driver survive the round trip");
     const std::string rerun = b::render_html(reported);
     CHECK(rerun.find("<details class=\"launch rerun\"><summary>Run this yourself: step by step, from a fresh machine</summary>") != std::string::npos &&
-              rerun.find("git clone https://github.com/khr0za/Xenithium\ncd Xenithium\ngit checkout abc1234</pre>") != std::string::npos &&
+              rerun.find("git clone https://github.com/khr0za/blueshift\ncd blueshift\ngit checkout abc1234</pre>") != std::string::npos &&
               rerun.find("scripts/install-deps.sh\nsource scripts/oneapi-env.sh\nsycl-ls</pre>") != std::string::npos &&
               rerun.find("scripts/build-host.sh blueshift-server blueshift-bench</pre>") != std::string::npos &&
               rerun.find("changes that were never committed") != std::string::npos && rerun.find("the same cards: <b>2x Intel Arc Pro B65 Graphics, 32 GB</b> (TP 2)") != std::string::npos &&

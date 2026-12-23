@@ -210,7 +210,7 @@ struct SplitInput {
   std::vector<uint64_t> layer_dense;    // [40] per-card TP4 dense bytes
   std::vector<uint64_t> layer_experts;  // [40] per-card TP4 routed expert bytes
   uint64_t lm_head_bytes = 0;           // Stage 1 output.weight + output_norm.weight
-  uint64_t dspark_embed_bytes = 0;      // Stage 1 token_embd VRAM (0 with P17-E host-pinned Socket-1 gather)
+  uint64_t dspark_embed_bytes = 0;      // Stage 1 token_embd VRAM (0 with the host-pinned Socket-1 gather)
   uint64_t dspark_runtime_bytes = 0;    // Stage 1 GPU DSpark runtime bytes when --mtp active
   uint64_t stage1_extra_bytes = 0;      // Stage 1 prefix_logits (when slots > 1)
   int slots = 1;
@@ -264,7 +264,7 @@ inline StageBudget evaluate_stage(const Config &cfg, const SplitInput &in, int s
   return b;
 }
 
-// Stage 1 runs DSpark in each cycle too. Wave 5 (UD-Q4_K_XL, 16 slots, depth 2): 6 ms, the time that about 1.5 GiB more
+// Stage 1 runs DSpark in each cycle too. Measured (UD-Q4_K_XL, 16 slots, depth 2): 6 ms, the time that about 1.5 GiB more
 // overflow costs a stage.
 inline constexpr uint64_t kDsparkOverflowBytes = 1536ull << 20;
 

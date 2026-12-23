@@ -89,7 +89,7 @@ elseif(XENITHIUM_CONSOLE AND XENITHIUM_NPM AND EXISTS ${XENITHIUM_CONSOLE_SRC}/p
     VERBATIM)
 else()
   if(XENITHIUM_CONSOLE)
-    message(STATUS "xenithium: npm not found: blueshift-launch --web serves a placeholder page (-DXENITHIUM_NPM=/path/to/npm builds the app)")
+    message(STATUS "blueshift: npm not found: blueshift-launch --web serves a placeholder page (-DXENITHIUM_NPM=/path/to/npm builds the app)")
   endif()
 endif()
 if(XENITHIUM_CONSOLE_BUILT)

@@ -447,7 +447,7 @@ void test_golden() {
         std::vector<float> o(static_cast<size_t>(T) * H), q8(OK);
         for (int t = 0; t < T; ++t) {
           const float *kv = cmp[3].ref.data() + static_cast<size_t>(t) * OK;
-          // quantize_row_q8_K_ref. Derived from ggml (llama.cpp), MIT License, Copyright (c) 2023-2024 The ggml authors.
+          // quantize_row_q8_K_ref. Derived from ggml (llama.cpp), MIT License, Copyright (c) 2023-2026 The ggml authors.
           for (int b0 = 0; b0 < OK; b0 += 256) {
             float amax = 0, mx = 0;
             for (int j = b0; j < b0 + 256; ++j)

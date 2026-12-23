@@ -46,8 +46,8 @@ void reject(F fn, const std::string &part) {
   throw std::runtime_error("expected rejection for " + part);
 }
 
-// Independent GGML dequantize_row_mxfp4 reference (llama-b70 47a6f4e1, ggml-quants.c).
-// MIT License, Copyright (c) 2023-2024 The ggml authors.
+// Independent GGML dequantize_row_mxfp4 reference (llama.cpp, ggml-quants.c).
+// MIT License, Copyright (c) 2023-2026 The ggml authors.
 void dequantize_row_mxfp4(const uint8_t *src, float *dst, int n) {
   constexpr int8_t code[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
   for (int i = 0; i < n / 32; ++i) {

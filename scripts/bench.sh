@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Changed by khr0za.
-# blueshift-bench (docs/bench.md) against a fresh xenithium server, or against any other endpoint.
+# blueshift-bench (docs/bench.md) against a fresh Blueshift server, or against any other endpoint.
 #
 #   scripts/bench.sh                       standard suite on a server started here from server.env (~18 min)
 #   scripts/bench.sh dspine                the run's name suffix (default: default)

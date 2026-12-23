@@ -373,7 +373,7 @@ class StepAdapter final : public core::StepModel, public core::Pp2DecodePipeline
   }
   std::vector<RowClasses> conf_layouts(int sequences) const override {
     // Capability handshake for BatchEngine without altering StepModel's vtable:
-    // enable arbitrary zero-pad per-slot BatchWindow (#49) only when M provides verify_window().
+    // enable arbitrary zero-pad per-slot BatchWindow only when M provides verify_window().
     if (sequences == 0 && spark_.limit() > 0 && spark_.supports_verify_window() && spark_.varlen_het())
       return {RowClasses{0, 0, 0}};
     if constexpr (kDraft) {

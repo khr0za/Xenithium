@@ -1,5 +1,5 @@
-// Host gate for Basalt Brief 4 (dual-order SAM drafter + hybrid DSpark + cold-start fix)
-// and Brief 5 (DeepSeek-V4.1 prefix KvPages + prefix_anchor + RAM archive + mixed-load ITL guard).
+// Host gate for the suffix drafter (dual-order SAM drafter + hybrid DSpark + cold-start fix)
+// and the prefix cache (DeepSeek-V4.1 prefix KvPages + prefix_anchor + RAM archive + mixed-load ITL guard).
 // Runs entirely on host CPU (zero GPU commands).
 #include <algorithm>
 #include <array>
@@ -1243,7 +1243,7 @@ void test_mixed_load_itl_guard() {
            "ITL guard GapWarnings attributes long inter-token decode gap to prefill");
   }
 
-  // Step 4 (Phase 13B regression): prefill_share=0.50 with prefill_stall_ms=0 (itl_guard=false)
+  // Step 4 (regression): prefill_share=0.50 with prefill_stall_ms=0 (itl_guard=false)
   // still enforces the hard 256-token mixed prefill cap while keeping idle cold prefill at full chunk.
   {
     ItlFakeModel fm_share;
@@ -1277,15 +1277,15 @@ void test_mixed_load_itl_guard() {
     int max_sh_pf = 0;
     for (int r : fm_share.mixed_pf_calls) max_sh_pf = std::max(max_sh_pf, r);
     expect(done && col.toks[1] == hash_reference(p_dec, 96) && col.toks[2] == hash_reference(p_long, 4),
-           "P7-A prefill_share=0.50 mixed prefill preserves exact reference outputs");
+           "prefill_share=0.50 mixed prefill preserves exact reference outputs");
     expect(!fm_share.mixed_pf_calls.empty() && max_sh_pf <= 256 && itl_sh.pf_holds > 0 &&
                fm_share.decode_calls_during_pf >= 5,
-           "P7-A prefill_share=0.50 enforces <= 256-row chunks and smooth decode interleaving even with stall_ms=0");
+           "prefill_share=0.50 enforces <= 256-row chunks and smooth decode interleaving even with stall_ms=0");
   }
 }
 
 // =====================================================================================================================
-// Part E: P5-E Grammar-Aware Draft Pruning (#31) & Zero-Pad Heterogeneous Multi-Slot BatchEngine (#49, #50, 64-row)
+// Part E: Grammar-Aware Draft Pruning & Zero-Pad Heterogeneous Multi-Slot BatchEngine (64-row)
 // =====================================================================================================================
 
 // Deterministic cyclic JSON/tool-call grammar constraint:
@@ -1366,7 +1366,7 @@ void test_p5e_grammar_draft_pruning_and_forced_tokens() {
     tail_mask[0] = 1ull << 7;  // unique real token 7
     const auto sum = d::inspect_grammar_mask(tail_mask.data(), 1000, 9);
     expect(!sum.unconstrained && !sum.token_allowed && sum.forced_token == 7,
-           "P5-E grammar mask: ignores phantom bits >= vocab on non-64-aligned vocabularies");
+           "grammar mask: ignores phantom bits >= vocab on non-64-aligned vocabularies");
   }
 
   auto spec = std::make_shared<JsonCycleSpec>(kVocab);
@@ -1381,7 +1381,7 @@ void test_p5e_grammar_draft_pruning_and_forced_tokens() {
     std::vector<float> bad_conf = {0.9f, 0.8f, 0.7f};
     const auto st_bad = d::prune_draft_chain_grammar(bad_chain, *live, spec.get(), emitted, kVocab, 5, &bad_conf);
     expect(bad_chain.empty() && bad_conf.empty() && st_bad.kept == 0 && st_bad.pruned == 3 && st_bad.forced == 0,
-           "P5-E grammar prune: drops entire dead draft chain when draft[0] is illegal at a multi-choice state");
+           "grammar prune: drops entire dead draft chain when draft[0] is illegal at a multi-choice state");
 
     // Case B: legal draft[0] = kTokValA, illegal draft[1] = 888 at forced state 3 ->
     // keeps kTokValA and replaces dead tail with forced chain {kTokClose, kTokOpen, kTokKey}!
@@ -1390,7 +1390,7 @@ void test_p5e_grammar_draft_pruning_and_forced_tokens() {
     const std::vector<int32_t> want_mix = {JsonCycleConstraint::kTokValA, JsonCycleConstraint::kTokClose,
                                            JsonCycleConstraint::kTokOpen, JsonCycleConstraint::kTokKey};
     expect(mix_chain == want_mix && st_mix.pruned == 2 && st_mix.forced == 3,
-           "P5-E grammar prune: trims illegal suffix and chains uniquely forced JSON syntax tokens");
+           "grammar prune: trims illegal suffix and chains uniquely forced JSON syntax tokens");
 
     // Case C: MarkovBeamTree branch pruning keeps legal branch and removes illegal branch + its child.
     d::spark::MarkovBeamTree tree{};
@@ -1409,7 +1409,7 @@ void test_p5e_grammar_draft_pruning_and_forced_tokens() {
     const int pruned_nodes = d::prune_beam_tree_grammar(tree, *live, spec.get(), emitted, kVocab);
     expect(pruned_nodes == 2 && tree.count == 3 && tree.ids[1] == JsonCycleConstraint::kTokValA &&
                tree.ids[2] == JsonCycleConstraint::kTokClose && tree.parent[2] == 1,
-           "P5-E grammar tree prune: removes illegal beam branches and descendants while keeping valid paths");
+           "grammar tree prune: removes illegal beam branches and descendants while keeping valid paths");
   }
 
   // 2. End-to-end BatchEngine constrained decoding: lossless parity (greedy + sampled) AND
@@ -1444,9 +1444,9 @@ void test_p5e_grammar_draft_pruning_and_forced_tokens() {
     // Without grammar pruning, wrong drafts waste 6 verify rows on every step (23 steps * 7 = 161 rows).
     // With grammar pruning + forced-token chaining, forced transitions collapse into ~6-8 verify calls!
     expect(got == ref_greedy && got.size() == 24,
-           "P5-E BatchEngine grammar pruning: greedy constrained output is bit-identical to unspeculated baseline");
+           "BatchEngine grammar pruning: greedy constrained output is bit-identical to unspeculated baseline");
     expect(m.verify_calls.load() <= 10 && m.verify_rows.load() <= 36,
-           "P5-E BatchEngine grammar pruning: eliminates dead illegal drafts and collapses forced JSON tokens");
+           "BatchEngine grammar pruning: eliminates dead illegal drafts and collapses forced JSON tokens");
   }
 
   // Stochastic sampled (temperature > 0, fixed seed) lossless parity under grammar pruning.
@@ -1476,7 +1476,7 @@ void test_p5e_grammar_draft_pruning_and_forced_tokens() {
     bc.log_interval_s = 0;
     const auto got = run_one_fresh(m, bc, prompt, sp_samp);
     expect(got == ref_samp && got.size() == 24 && m.verify_calls.load() <= 10,
-           "P5-E BatchEngine grammar pruning: sampled constrained output preserves bit-exact parity with fewer steps");
+           "BatchEngine grammar pruning: sampled constrained output preserves bit-exact parity with fewer steps");
   }
 
   // Pure multi-choice constraint (zero forced tokens) with illegal drafter: every dead draft is pruned to 0!
@@ -1530,11 +1530,11 @@ void test_p5e_grammar_draft_pruning_and_forced_tokens() {
     bc.log_interval_s = 0;
     const auto got = run_one_fresh(m, bc, prompt, sp_choice);
     expect(got == ref_choice && got.size() == 24 && m.illegal_drafts_verified == 0 && m.inner.verify_rows.load() <= 28,
-           "P5-E BatchEngine grammar pruning: zero illegal draft rows verified on multi-choice grammar");
+           "BatchEngine grammar pruning: zero illegal draft rows verified on multi-choice grammar");
   }
 }
 
-// 16-slot heterogeneous zero-pad StepModel opting into BatchEngine's P5-E BatchWindow (#49) + U(R) cost (#50).
+// 16-slot heterogeneous zero-pad StepModel opting into BatchEngine's BatchWindow + U(R) cost.
 struct HetWindowFakeModel final : core::StepModel {
   SpecFakeModel inner;
   d::DraftCostNNLS cost{1.0, 8.5, 0.18, 0.12};
@@ -1667,14 +1667,14 @@ void test_p5e_zero_pad_het_batch_engine() {
   const double novel_avg_rows = hm.novel_slot_steps > 0 ? static_cast<double>(hm.novel_slot_rows) / hm.novel_slot_steps : 0.0;
   bool exact = done && hm.errors == 0;
   for (int i = 0; i < 8 && exact; ++i) exact &= (col.toks[static_cast<uint64_t>(i + 1)] == refs[static_cast<size_t>(i)]);
-  expect(exact, "P5-E BatchEngine B=8 zero-pad heterogeneous batch matches solo references bit-for-bit");
+  expect(exact, "BatchEngine B=8 zero-pad heterogeneous batch matches solo references bit-for-bit");
   expect(hm.multi_width_steps > 0 && hm.max_step_rows <= 64 && copy_avg_rows > novel_avg_rows &&
              hm.copy_slot_steps < hm.novel_slot_steps,
-         "P5-E BatchEngine B=8 allocates deeper zero-pad rows per step to high-accept slots within 64-row cap");
+         "BatchEngine B=8 allocates deeper zero-pad rows per step to high-accept slots within 64-row cap");
 }
 
 // =====================================================================================================================
-// Part F: P7-A Cross-Session RAM REST / SuffixDecoding Corpus + ACL 2025 Token Recycling
+// Part F: Cross-Session RAM REST / SuffixDecoding Corpus + ACL 2025 Token Recycling
 // =====================================================================================================================
 
 void test_p7a_ram_rest_and_token_recycling() {
@@ -1705,7 +1705,7 @@ void test_p7a_ram_rest_and_token_recycling() {
   bool chain_ok = chain.from_global_corpus && chain.match_len >= 16 && chain.tokens.size() == 12 &&
                   chain.confidence >= 0.90f && req2.replaces_launch(chain);
   for (int i = 0; i < 12 && chain_ok; ++i) chain_ok &= (chain.tokens[static_cast<size_t>(i)] == 400 + i);
-  expect(chain_ok, "P7-A GlobalRamCorpus cross-session REST chain hits with match_len >= 16 and launch-skip");
+  expect(chain_ok, "GlobalRamCorpus cross-session REST chain hits with match_len >= 16 and launch-skip");
 
   const auto tree = req2.propose_tree(31, 12, 3, kVocab, false);
   bool tree_valid = tree.is_tree() && tree.parents.size() == tree.tokens.size() + 1 && tree.parents[0] == -1 &&
@@ -1720,12 +1720,12 @@ void test_p7a_ram_rest_and_token_recycling() {
   for (int i = 0; i < 12 && primary_first; ++i)
     primary_first &= (tree.tokens[static_cast<size_t>(i)] == 400 + i && tree.parents[static_cast<size_t>(i + 1)] == i);
   expect(tree_valid && has_branch_b && primary_first,
-         "P7-A GlobalRamCorpus REST tree packs primary chain first with valid topological sibling branches");
+         "GlobalRamCorpus REST tree packs primary chain first with valid topological sibling branches");
 
   // Document boundary isolation: tail of doc_a must NOT bleed into start of doc_b.
   std::vector<int32_t> doc_a_end(doc_a.end() - 6, doc_a.end());
   const auto no_bleed = corpus->query_rest_chain(doc_a_end, 8, 3, kVocab);
-  expect(no_bleed.tokens.empty(), "P7-A GlobalRamCorpus enforces kDocBoundary isolation between documents");
+  expect(no_bleed.tokens.empty(), "GlobalRamCorpus enforces kDocBoundary isolation between documents");
 
   // ACL 2025 Token Recycling [vocab_id][k=8] adjacency matrix and zero-cost draft tree.
   const int32_t top_from_77[] = {88, 89, 90, 91};
@@ -1737,7 +1737,7 @@ void test_p7a_ram_rest_and_token_recycling() {
   int32_t rec_out[8] = {};
   const int rn = corpus->read_recycled(77, rec_out, 8);
   expect(rn == 4 && rec_out[0] == 88 && rec_out[1] == 89 && rec_out[2] == 90 && rec_out[3] == 91,
-         "P7-A Token Recycling stores and reads top-k adjacency rows lock-free");
+         "Token Recycling stores and reads top-k adjacency rows lock-free");
 
   const auto rec_tree = corpus->query_recycle_tree(77, 16, 6, kVocab);
   bool rec_ok = rec_tree.from_recycling && rec_tree.is_tree() && rec_tree.tokens.size() >= 6 &&
@@ -1745,7 +1745,7 @@ void test_p7a_ram_rest_and_token_recycling() {
                 rec_tree.tokens[0] == 88;
   for (size_t j = 1; j < rec_tree.parents.size() && rec_ok; ++j)
     rec_ok &= (rec_tree.parents[j] >= 0 && rec_tree.parents[j] < static_cast<int>(j));
-  expect(rec_ok, "P7-A Token Recycling builds valid multi-branch draft tree when no suffix matches");
+  expect(rec_ok, "Token Recycling builds valid multi-branch draft tree when no suffix matches");
 
   // Lock-free reader latency check (< 50 us).
   std::vector<double> lat_us;
@@ -1757,12 +1757,12 @@ void test_p7a_ram_rest_and_token_recycling() {
     if (p.tokens.empty()) ++g_fail;
   }
   std::sort(lat_us.begin(), lat_us.end());
-  expect(lat_us[lat_us.size() / 2] < 50.0, "P7-A GlobalRamCorpus lock-free REST tree lookup median < 50 us");
+  expect(lat_us[lat_us.size() / 2] < 50.0, "GlobalRamCorpus lock-free REST tree lookup median < 50 us");
 
   // O(1) clear invalidates prior corpus and recycler entries.
   corpus->clear();
   expect(corpus->query_rest_chain(stem, 8, 3, kVocab).tokens.empty() && corpus->read_recycled(77, rec_out, 8) == 0,
-         "P7-A GlobalRamCorpus clear() invalidates prior corpus and recycled transitions cleanly");
+         "GlobalRamCorpus clear() invalidates prior corpus and recycled transitions cleanly");
 
   // 2. End-to-end BatchEngine cross-session REST bypass + Token Recycling fallback parity.
   struct CrossSessionModel final : core::StepModel {
@@ -1926,9 +1926,9 @@ void test_p7a_ram_rest_and_token_recycling() {
     const int drafts_s2 = m.inner.draft_calls.load() - drafts_before_s2;
     const int ver_s2 = m.inner.verify_calls.load() - ver_before_s2;
     expect(done && col.toks[2] == ref_s2 && col.toks[2].size() == 24,
-           "P7-A BatchEngine cross-session RAM REST output is bit-identical to unspeculated baseline");
+           "BatchEngine cross-session RAM REST output is bit-identical to unspeculated baseline");
     expect(st.lookup_accepted_tokens >= 16 && drafts_s2 == 0 && ver_s2 <= 3,
-           "P7-A BatchEngine cross-session RAM REST skips neural drafter completely on Session 2 (tau >= 8)");
+           "BatchEngine cross-session RAM REST skips neural drafter completely on Session 2 (tau >= 8)");
   }
 }
 
@@ -2154,7 +2154,7 @@ void test_p9_b1_nopad_and_draftless_lookup() {
 }
 
 // =====================================================================================================================
-// Part H: P10-D Draftless Lookup Graph Stability, CSA Bound Guard, and 16K-64K Lookup Cost (< 0.1 ms)
+// Part H: Draftless Lookup Graph Stability, CSA Bound Guard, and 16K-64K Lookup Cost (< 0.1 ms)
 // =====================================================================================================================
 
 void test_p10d_draftless_lookup_graph_and_16k_guard() {
@@ -2168,7 +2168,7 @@ void test_p10d_draftless_lookup_graph_and_16k_guard() {
   q_ok &= (core::csa_graph_bound(1) == 1024 && core::csa_graph_bound(1024) == 1024 &&
            core::csa_graph_bound(1025) == 2048 && core::csa_graph_bound(2175) == 4096 &&
            core::csa_graph_bound(16384) == 16384 && core::csa_graph_bound(16385) == 32768);
-  expect(q_ok, "P10-D draftless quantization omits R=2..6 and CSA bound helper matches power-of-2 StepGraphKey bounds");
+  expect(q_ok, "draftless quantization omits R=2..6 and CSA bound helper matches power-of-2 StepGraphKey bounds");
 
   // 2. Draftless StepModel tracking (rows, CSA bound) recordings on 2K and 16K non-repetitive prose/code
   //    prompts with dense 3..6-gram collisions and warm Token Recycling transitions.
@@ -2326,7 +2326,7 @@ void test_p10d_draftless_lookup_graph_and_16k_guard() {
     ref2k = col.toks[1];
     ref16k = col.toks[2];
     expect(m0.verify_calls == 0 && m0.step_calls == 254 && m0.recordings.size() == 2,
-           "P10-D XEN_LOOKUP=0 stays pure rows=1 with zero lookup overhead and 1 graph per CSA bound");
+           "XEN_LOOKUP=0 stays pure rows=1 with zero lookup overhead and 1 graph per CSA bound");
   }
 
   // Default auto draftless lookup (XEN_LOOKUP=4, XEN_LOOKUP_DEEP=1) on 2K then 16K:
@@ -2355,9 +2355,9 @@ void test_p10d_draftless_lookup_graph_and_16k_guard() {
       if (bound > 16384) crossed_32k = true;
     }
     expect(ok1 && ok2 && col.toks[1] == ref2k && col.toks[2] == ref16k,
-           "P10-D auto draftless lookup matches XEN_LOOKUP=0 bit-for-bit on 2K and 16K prompts");
+           "auto draftless lookup matches XEN_LOOKUP=0 bit-for-bit on 2K and 16K prompts");
     expect(all_row1 && rec_after_2k == 1 && m4.recordings.size() == 2 && !crossed_32k,
-           "P10-D auto draftless lookup records only 1 graph at 2K (4096) and 1 at 16K (16384), zero R=2..6/16 stalls");
+           "auto draftless lookup records only 1 graph at 2K (4096) and 1 at 16K (16384), zero R=2..6/16 stalls");
   }
 
   // 3. Genuine copying 16K prompt near the 16384 CSA boundary: accelerates on R=16 while staying strictly inside 16384.
@@ -2393,7 +2393,7 @@ void test_p10d_draftless_lookup_graph_and_16k_guard() {
       stayed_16k &= (bound == 16384);
     }
     expect(got.size() == 24 && st.lookup_accepted_tokens >= 15 && no_small_rows && stayed_16k,
-           "P10-D copying 16K prompt accelerates via quantized wide verify without crossing 16384->32768 prematurely");
+           "copying 16K prompt accelerates via quantized wide verify without crossing 16384->32768 prematurely");
   }
 
   // 4. 64K context lookup CPU latency check (< 0.1 ms = 100 us per step on misses and hits).
@@ -2425,14 +2425,14 @@ void test_p10d_draftless_lookup_graph_and_16k_guard() {
     std::sort(us.begin(), us.end());
     const double med_us = us[us.size() / 2];
     const double p99_us = us[(us.size() * 99) / 100];
-    std::printf("  [BENCH] P10-D 64K draftless lookup: median=%.2f us, p99=%.2f us\n", med_us, p99_us);
+    std::printf("  [BENCH] 64K draftless lookup: median=%.2f us, p99=%.2f us\n", med_us, p99_us);
     expect(med_us < 100.0 && p99_us < 100.0,
-           "P10-D 64K context draftless push+propose stays strictly below 0.1 ms (100 us) median & p99");
+           "64K context draftless push+propose stays strictly below 0.1 ms (100 us) median & p99");
   }
 }
 
 // =====================================================================================================================
-// Part I: P12-B 16K Multi-Chunk PromptSkipPlan + Prefix CoW Snapshot Hit Regression Guard
+// Part I: 16K Multi-Chunk PromptSkipPlan + Prefix CoW Snapshot Hit Regression Guard
 // =====================================================================================================================
 
 void test_p12b_16k_prefix_skip_and_cow_hit() {
@@ -2654,7 +2654,7 @@ void test_p12b_16k_prefix_skip_and_cow_hit() {
     eng.stop();
     expect(ok1 && ok2 && cold_refused == 3 && fm.snap_refused_skipped == 6 && fm.snap_saves == 0 && st.prefix_hits == 0 &&
                warm_rows == 16235,
-           "P12-B repro: uncapped multi-chunk PromptSkipPlan refuses 4K/8K/12K snapshots and yields warm cached=0");
+           "repro: uncapped multi-chunk PromptSkipPlan refuses 4K/8K/12K snapshots and yields warm cached=0");
   }
 
   // 2. Post-fix verification: capping skip_end at each call boundary saves 4K/8K/12K exact snapshots,
@@ -2705,7 +2705,7 @@ void test_p12b_16k_prefix_skip_and_cow_hit() {
                hits_after_1 == 0 && col.toks[1] == ref_16k && (hits_after_2 - hits_after_1) == 12288 && warm_rows == 3947 &&
                col.toks[2] == ref_16k && fm.snap_restores >= 2 && (hits_after_3 - hits_after_2) == 8192 &&
                div8k_rows == (9000 - 8192) && col.toks[3] == ref_div8k,
-           "P12-B fix: 16K warm prefix hits cached=12288 (3947 rows, bit-exact), 8K sibling hits cached=8192, intra-chunk skip=" +
+           "fix: 16K warm prefix hits cached=12288 (3947 rows, bit-exact), 8K sibling hits cached=8192, intra-chunk skip=" +
                std::to_string(static_cast<int>(skip_pct)) + "%");
   }
 
@@ -2752,7 +2752,7 @@ void test_p12b_16k_prefix_skip_and_cow_hit() {
 }
 
 // =====================================================================================================================
-// Part J: P14-B 1.0 TiB RAM-REST + Multi-Order SuffixDrafter Beam-Tree Fusion & Zero-Latency Async Prefetch
+// Part J: 1.0 TiB RAM-REST + Multi-Order SuffixDrafter Beam-Tree Fusion & Zero-Latency Async Prefetch
 // =====================================================================================================================
 
 struct P14bTreeCheck {
@@ -3074,7 +3074,7 @@ void test_p14b_ram_rest_beam_tree_fusion_and_prefetch() {
     expect(res.modified && res.grafted_nodes == 9 && res.pruned_nodes == 9 && res.beam0_depth_before == 5 &&
                res.beam0_depth_after == 14 && chk.valid && chk.max_depth == 14 && ext_ok &&
                sam.last_graft_count() == 9 && sam.last_graft_mask() != 0ull,
-           "P14-B fuse_beam_tree extends Beam-0 depth-5 leaf to depth 14 inside R=16 with intact Beam-0 IDs & parents");
+           "fuse_beam_tree extends Beam-0 depth-5 leaf to depth 14 inside R=16 with intact Beam-0 IDs & parents");
 
     // Partial root match (3-gram match_len=3) grafts cleanly onto an 8-node beam8 tree inside R <= 16.
     std::vector<int32_t> doc_part = {904, 905, 906, 501, 777, 778, 779};
@@ -3086,7 +3086,7 @@ void test_p14b_ram_rest_beam_tree_fusion_and_prefetch() {
     const auto chk_b8 = check_p14b_tree(b8_drafts, b8_parents, 16, 15);
     bool has_part_tok = std::find(b8_drafts.begin(), b8_drafts.end(), 777) != b8_drafts.end();
     expect(r_b8.modified && r_b8.pruned_nodes <= 1 && chk_b8.valid && chk_b8.max_depth >= 12 && has_part_tok,
-           "P14-B fuse_beam_tree grafts both Beam-0 leaf extension and partial root match into beam8 tree inside R<=16");
+           "fuse_beam_tree grafts both Beam-0 leaf extension and partial root match into beam8 tree inside R<=16");
   }
 
   // (a2) End-to-end BatchEngine test: non-empty DSpark beam16 tree + GlobalRamCorpus Beam-0 depth-5 leaf extension
@@ -3134,7 +3134,7 @@ void test_p14b_ram_rest_beam_tree_fusion_and_prefetch() {
       ref_max_d = m_ref.max_verified_depth.load();
     }
 
-    // P14-B (lookup = 3): Session 1 populates GlobalRamCorpus -> Session 2 fuses Beam-0 depth-5 leaf to depth 15!
+    // With lookup = 3, Session 1 populates GlobalRamCorpus -> Session 2 fuses Beam-0 depth-5 leaf to depth 15!
     P14bBeamTreeModel m_p14(1);
     m_p14.rule_stem = b0_5;
     m_p14.rule_cont = leaf_cont;
@@ -3162,7 +3162,7 @@ void test_p14b_ram_rest_beam_tree_fusion_and_prefetch() {
     expect(done2 && col.toks[2] == ref_out && ref_out.size() == 20 && m_p14.tree_errors.load() == 0 &&
                ref_max_d == 5 && m_p14.max_verified_rows.load() <= 16 && m_p14.max_verified_depth.load() >= 12 &&
                ver_s2 < ref_verifies && st.lookup_accepted_tokens >= 8,
-           "P14-B BatchEngine fuses GlobalRamCorpus Beam-0 leaf into beam16 tree (depth=" +
+           "BatchEngine fuses GlobalRamCorpus Beam-0 leaf into beam16 tree (depth=" +
                std::to_string(m_p14.max_verified_depth.load()) + ", R<=" +
                std::to_string(m_p14.max_verified_rows.load()) + ", verifies " + std::to_string(ver_s2) + " vs " +
                std::to_string(ref_verifies) + ", bit-exact)");
@@ -3191,7 +3191,7 @@ void test_p14b_ram_rest_beam_tree_fusion_and_prefetch() {
     sam.observe(10, 0);
     const bool skip_lo = sam.rate() < 0.50f && !sam.replaces_beam_launch(prop);
     expect(skip_hi && skip_lo,
-           "P14-B replaces_beam_launch fires on match_len=5 (depth 8..15, rate>=0.50) and gates off at rate<0.50");
+           "replaces_beam_launch fires on match_len=5 (depth 8..15, rate>=0.50) and gates off at rate<0.50");
 
     // End-to-end BatchEngine DSpark skip on an exact 5-token root match (stem4 + first_tok = match_len 5,
     // strictly below both legacy 6-gram first_draft skip and 16-gram replaces_launch!).
@@ -3247,7 +3247,7 @@ void test_p14b_ram_rest_beam_tree_fusion_and_prefetch() {
     expect(ok2 && col.toks[2] == ref_skip && ref_skip.size() == 14 && drafts_s2 == 0 && ver_s2 <= 2 &&
                m_skip.max_verified_rows.load() <= 16 && m_skip.tree_errors.load() == 0 && st.lookup_steps > 0 &&
                st.lookup_accepted_tokens >= 10,
-           "P14-B high-confidence match_len>=5 root match skips GPU DSpark (draft_calls=0, R<=16, bit-exact)");
+           "high-confidence match_len>=5 root match skips GPU DSpark (draft_calls=0, R<=16, bit-exact)");
   }
 
   // (c) Fallback when GlobalRamCorpus has no hit: original DSpark beam tree stays bit-identical.
@@ -3262,7 +3262,7 @@ void test_p14b_ram_rest_beam_tree_fusion_and_prefetch() {
     auto p_copy = orig_p;
     const auto res = sam.fuse_beam_tree(d_copy, p_copy, {}, 16, 15, 5, kVocab);
     expect(!res.modified && d_copy == orig_d && p_copy == orig_p && sam.last_graft_mask() == 0ull,
-           "P14-B fuse_beam_tree leaves DSpark beam tree bit-identical when GlobalRamCorpus has no hit");
+           "fuse_beam_tree leaves DSpark beam tree bit-identical when GlobalRamCorpus has no hit");
 
     // End-to-end novel prompt: zero hits -> every verified DSpark tree is bit-identical to original.
     std::vector<int32_t> novel_p = {1701, 1702, 1703, 1704, 1705, 1706, 1707, 1708};
@@ -3288,7 +3288,7 @@ void test_p14b_ram_rest_beam_tree_fusion_and_prefetch() {
       expect(got == ref_novel && m_nov.tree_verify_calls.load() > 0 &&
                  m_nov.unchanged_tree_verifies.load() == m_nov.tree_verify_calls.load() &&
                  m_nov.tree_errors.load() == 0,
-             "P14-B BatchEngine preserves bit-identical DSpark beam tree on GlobalRamCorpus miss");
+             "BatchEngine preserves bit-identical DSpark beam tree on GlobalRamCorpus miss");
     }
   }
 
@@ -3355,7 +3355,7 @@ void test_p14b_ram_rest_beam_tree_fusion_and_prefetch() {
     stop_writer.store(true, std::memory_order_relaxed);
     writer.join();
     expect(repeated_ok && pf.completed_jobs() >= 40,
-           "P14-B SuffixPrefetcher is thread-safe across 64 repeated steps, concurrent ingestion, and cancellation");
+           "SuffixPrefetcher is thread-safe across 64 repeated steps, concurrent ingestion, and cancellation");
 
     // End-to-end BatchEngine repeated steps + mid-flight request cancellation + post-cancel exact completion.
     P14bBeamTreeModel m_c(2);
@@ -3398,7 +3398,7 @@ void test_p14b_ram_rest_beam_tree_fusion_and_prefetch() {
 
     expect(got_some && fin_cancel && col.fin[10] == core::Finish::cancelled && fin_after &&
                col.fin[11] == core::Finish::length && col.toks[11] == ref_after && m_c.tree_errors.load() == 0,
-           "P14-B BatchEngine async prefetch handles repeated steps and mid-flight cancellation cleanly");
+           "BatchEngine async prefetch handles repeated steps and mid-flight cancellation cleanly");
   }
 }
 

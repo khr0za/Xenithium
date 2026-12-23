@@ -5,7 +5,7 @@
 //   prefill(n tokens)   forward in chunks of Model::max_rows() at pos, logits for the last row only; pos += n
 //   step(token)         forward of 1 row at pos with logits; pos += 1
 //
-// The drafter seam (Session 3B, DSpark). A DraftHook set with set_draft_hook turns on the engine's verify + accept path:
+// The drafter seam (DSpark). A DraftHook set with set_draft_hook turns on the engine's verify + accept path:
 //   prefill             each chunk's taps go to DraftHook::commit(position, taps, rows)
 //   first_drafts        DraftHook::draft(anchor = the first output token, pos, depth)
 //   verify(segment)     forward of T = 1 + drafts rows (T <= kVerifyRowsMax) at pos with logits and taps for all T rows.
@@ -35,7 +35,7 @@ namespace xenithium::arch::inkling2 {
 
 inline constexpr int kVerifyRowsMax = 8;  // the anchor + 7 drafts: the model's verify window
 
-// What a drafter gives the adapter. Session 3B's DSpark implements it over Model::pack()'s dspark.* tensors.
+// What a drafter gives the adapter. DSpark (dspark_hook.hpp) implements it over Model::pack()'s dspark.* tensors.
 class DraftHook {
  public:
   virtual ~DraftHook() = default;

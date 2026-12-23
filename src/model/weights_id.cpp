@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · a checkpoint folder's identity (weights_id.hpp).
 #include "xenithium/model/weights_id.hpp"
 

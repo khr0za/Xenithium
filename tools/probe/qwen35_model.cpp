@@ -665,7 +665,7 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
         check(ev::write_lp(path, dump, &err), "log-probs (top " + std::to_string(kLpK) + ") -> " + path + (err.empty() ? "" : ": " + err));
       }
       if (want_kl)
-        std::printf("KL(reference || xenithium) %s rows %s, ref top %d + tail bucket (a lower bound on the full-vocab KL); "
+        std::printf("KL(reference || blueshift) %s rows %s, ref top %d + tail bucket (a lower bound on the full-vocab KL); "
                     "ppl columns use each engine's own last-row target\n%s",
                     files[si].c_str(), rl(R).c_str(), refs[si].k, kls.table().c_str());
     }
@@ -788,7 +788,7 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
               std::to_string(calls) + " idle calls)");
     const double t_again = run(d2);
     check(a == b && a == c2 && a == d2 && !a.empty(), "KV lending: the prompt's last-slice logits are the same bits filled / kept / given back / lent again");
-    std::printf("KV lending, %d-token prefill (native xenithium, %s): filling %.1f ms, kept %.1f ms, given back (per-call repack) %.1f ms, lent again %.1f ms\n", len,
+    std::printf("KV lending, %d-token prefill (native blueshift, %s): filling %.1f ms, kept %.1f ms, given back (per-call repack) %.1f ms, lent again %.1f ms\n", len,
                 m.cards() == 1 ? "one B70" : "two B70s", t_fill, t_kept, t_repack, t_again);
     check(m.wire_errors() == 0, "KV lending: no mailbox timeout");
   }
@@ -845,7 +845,7 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
           ms[ci].push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts).count());
           if (rep == 0) m.logits(last, lgs[ci]);
         }
-      std::printf("prefill A/B %s chunk 0 (%d tokens), %d rounds (native xenithium, %s), last-slice logits vs case 0:\n", files[si].c_str(), len,
+      std::printf("prefill A/B %s chunk 0 (%d tokens), %d rounds (native blueshift, %s), last-slice logits vs case 0:\n", files[si].c_str(), len,
                   std::max(1, pf_reps), m.cards() == 1 ? "one B70" : "two B70s");
       std::printf("  %-28s %10s %9s %8s %9s %10s %10s\n", "case", "median ms", "tok/s", "vs 0 %", "bits", "max |d|", "KL last");
       for (size_t ci = 0; ci < cases.size(); ++ci) {
@@ -953,7 +953,7 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
           m.prefill(tk.data(), pf_calls[ri]);
           if (rep > 0) ms[ci][ri].push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts).count());
         }
-    std::printf("\nprefill calls at position %lld -> %lld (native xenithium, %s), wall ms per call, median of %d:\n", static_cast<long long>(p0),
+    std::printf("\nprefill calls at position %lld -> %lld (native blueshift, %s), wall ms per call, median of %d:\n", static_cast<long long>(p0),
                 static_cast<long long>(m.position(0)), m.cards() == 1 ? "one B70" : "two B70s", reps);
     std::printf("  | rows |");
     for (const auto &c : pf_cases) std::printf(" %s |", c.name.c_str());
@@ -1299,7 +1299,7 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
     const auto tf = std::chrono::steady_clock::now();
     for (int sl = 0; sl < m.slots(); ++sl) start_prompt(m, sl, fill);
     m.use_slot(0);
-    std::printf("\nstep A/B: %d slot(s) prefilled to position %lld in %.1f s (native xenithium, %s)\n", m.slots(), static_cast<long long>(at),
+    std::printf("\nstep A/B: %d slot(s) prefilled to position %lld in %.1f s (native blueshift, %s)\n", m.slots(), static_cast<long long>(at),
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - tf).count(), m.cards() == 1 ? "one B70" : "two B70s");
     const int N = generate > 0 ? generate : 32;
     size_t cur = 0;

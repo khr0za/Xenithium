@@ -1,6 +1,6 @@
 // Xenithium · deepseek41 n-gram table: row ids, IQ4_NL/Q6_K/Q8_0/MXFP8 row decode, gathers by direct reads.
 // The row ids follow llama.cpp's engram_hash (deepseek41.cpp) and the row decodes ggml's dequantize_row_* / OCP MXFP8.
-// Derived from ggml (llama.cpp), MIT License, Copyright (c) 2023-2024 The ggml authors.
+// Derived from ggml (llama.cpp), MIT License, Copyright (c) 2023-2026 The ggml authors.
 #include "xenithium/arch/deepseek41/engram_table.hpp"
 
 #include "engram_table.hpp"

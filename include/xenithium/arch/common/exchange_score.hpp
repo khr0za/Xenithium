@@ -1,7 +1,7 @@
 // Xenithium · the expert exchange's scoring, off the step path (arch/common/exchange.hpp). Host only: no card, no store.
 //
 // Why: counting a step's reads and scoring the placement scans every (slot, expert) counter (GLM: 12,096) two times
-// and sorts each slot. On the engine thread that was 0.95-1.02 ms of every decode step (core5, GLM UD-IQ4_XS).
+// and sorts each slot. On the engine thread that was 0.95-1.02 ms of every decode step (measured with GLM UD-IQ4_XS).
 //
 // The engine thread copies the cards' read counters into the scorer's buffer (begin_snapshot: no scan) and gives the
 // snapshot to the scorer (submit). The scorer's thread makes one job of it: the reads since the last snapshot go to the

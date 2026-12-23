@@ -5,18 +5,19 @@ set -euo pipefail
 NEW=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 SERVE=$1
 . "$NEW/local.env"
+: "${SERVICE:?local.env must name the systemd service, for example SERVICE=\"llm-slots\"}"
 curl -sf -m 5 -H @<(printf 'Authorization: Bearer %s' "$(cat "$KEY_FILE")") http://127.0.0.1:8000/manager/state | python3 -I -c '
 import json, sys
 s = json.load(sys.stdin)
 sys.exit("a model is loaded or a request waits: nothing changed" if s["queue"] or any(x["model"] for x in s["slots"]) else 0)'
 cp -a "$NEW/." "$SERVE/"
-rm -f "$SERVE/asrock-llm.service"
-UNIT=$(<"$SERVE/asrock-llm.service.in")
+rm -f "$SERVE/$SERVICE.service"
+UNIT=$(<"$SERVE/llm-slots.service.in")
 UNIT=${UNIT//@SERVE@/$SERVE}; UNIT=${UNIT//@RUN_USER@/$RUN_USER}; UNIT=${UNIT//@AFTER@/$AFTER}; UNIT=${UNIT//@NOTE@/$NOTE}
-sudo tee /etc/systemd/system/asrock-llm.service <<<"$UNIT" >/dev/null
+sudo tee "/etc/systemd/system/$SERVICE.service" <<<"$UNIT" >/dev/null
 sudo systemctl daemon-reload
-sudo systemctl enable asrock-llm
-sudo systemctl restart asrock-llm
+sudo systemctl enable "$SERVICE"
+sudo systemctl restart "$SERVICE"
 sleep 3
-systemctl is-active asrock-llm
+systemctl is-active "$SERVICE"
 echo "reserved: $(cat "$SERVE/run-manager/reserved.json" 2>/dev/null)"

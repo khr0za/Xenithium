@@ -32,29 +32,35 @@ Each changed file says so in a comment. Two changed files cannot hold a comment:
 and tests/data/settings_catalog.json.
 
 ggml / llama.cpp — the GGUF quantisation formats that the GGUF expert paths read.
-Parts of Xenithium are copied or derived from ggml and llama.cpp (https://github.com/ggml-org/llama.cpp), MIT License,
-Copyright (c) 2023-2024 The ggml authors: the IQ grid, sign and value tables (iq2xxs_grid, iq2xs_grid, iq2s_grid,
-iq3xxs_grid, iq1s_grid, ksigns_iq2xs, kmask_iq2xs, kvalues_iq4nl), the IQ and K-quant dequantisation routines
-(dequantize_row_*), the AVX-512 IQ codebooks of the CPU path, and the reference roundings that the host references and
-tests reproduce (quantize_row_q8_0 / quantize_row_q8_K, the YaRN rope cache). Each of these files carries the notice
-"Derived from ggml (llama.cpp), MIT License, Copyright (c) 2023-2024 The ggml authors.":
+Parts of Blueshift are copied or derived from ggml and llama.cpp (https://github.com/ggml-org/llama.cpp), MIT License,
+Copyright (c) 2023-2026 The ggml authors: the IQ grid, sign and value tables (iq2xxs_grid, iq2xs_grid, iq2s_grid,
+iq3xxs_grid, iq1s_grid, ksigns_iq2xs, kmask_iq2xs, kvalues_iq4nl), the MXFP4 layout and values, the IQ, K-quant and
+MXFP4 dequantisation routines (dequantize_row_*), the AVX-512 IQ codebooks of the CPU path, the row score of
+llama-perplexity's KL divergence, and the reference roundings that the host references and tests reproduce
+(quantize_row_q8_0 / quantize_row_q8_K, the YaRN rope cache). Each of these files carries a notice with that copyright line:
+  include/xenithium/kernels/moe/mxfp4.hpp
   include/xenithium/kernels/tile/iq_tile.hpp
-  src/kernels/moe/moe_iq_ref.cpp
-  src/kernels/moe/moe_iq.cpp
-  src/kernels/moe/moe_iq_dec.hpp
-  src/kernels/moe/moe_cpu_iq.cpp
-  src/kernels/moe/moe_cpu_iq_tables.hpp
-  src/model/gguf_dequant.cpp
+  src/arch/deepseek41/dspark.cpp
   src/arch/deepseek41/engram_table.cpp
+  src/arch/glm53/mtp_host.cpp
+  src/eval/kld_file.cpp
   src/kernels/attention/csa_ref.cpp
   src/kernels/attention/mla_ref.cpp
+  src/kernels/moe/moe_cpu_iq.cpp
+  src/kernels/moe/moe_cpu_iq_tables.hpp
+  src/kernels/moe/moe_iq.cpp
+  src/kernels/moe/moe_iq_dec.hpp
+  src/kernels/moe/moe_iq_ref.cpp
+  src/model/gguf_dequant.cpp
+  tests/test_deepseek4_arch.cpp
+  tests/test_engram_host.cpp
   tests/test_kda_host.cpp
   tests/test_mla_host.cpp
   tests/test_moe_iq_ds_host.cpp
 
 MIT License
 
-Copyright (c) 2023-2024 The ggml authors
+Copyright (c) 2023-2026 The ggml authors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -73,3 +79,56 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+Basalt — Inkling 2 Mini, its DSpark drafter and the KL-divergence score.
+Parts of Blueshift are derived from Basalt (https://github.com/jesdga95/basalt), MIT License. Each of these files says so:
+  include/xenithium/kernels/drafter/dspark.hpp
+  include/xenithium/kernels/moe/inkling2_ref.hpp
+  include/xenithium/kernels/tile/inkling2.hpp
+  src/arch/inkling2/weights.cpp
+  src/eval/kld_file.cpp
+  src/kernels/drafter/dspark.cpp
+  src/kernels/moe/inkling2_ref.cpp
+  src/model/basalt.cpp
+The other Inkling 2 files, include/xenithium/core/prefix_anchor.hpp, the suffix drafter (src/core/suffix_drafter.cpp) and
+the prompt window guard of the batch engine follow Basalt's design in our own code.
+
+MIT License
+
+Copyright (c) 2026 Jesús Gulfo
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+NemoChonk — the arch module "nemochonk", its kernels, the Tekken tokenizer and the Mistral chat format.
+Written by Mate Kukri (https://github.com/Niluthon/Xenithium/pull/94) and Niluthon for Xenithium, Apache License 2.0.
+Changed by khr0za. The prompts in tests/data/chat_golden_nemochonk.json are the output of mistral-common 1.13.1
+(https://github.com/mistralai/mistral-common, Apache License 2.0). No code of mistral-common is included.
+
+Test data from model repositories (tests/data). The MIT text above applies to the first two, with these copyright lines.
+  deepseek41_chat_template.jinja, engram/iq4nl_rows.bin (a few table rows, for one test) and the file headers in
+  deepseek4/ and deepseek41/: DeepSeek-V4-Flash and DeepSeek-V4.1-Flash, MIT License, Copyright (c) 2023 DeepSeek.
+  The template is based on Unsloth's version (https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF).
+  glm53_chat_template.jinja (a changed copy): GLM-5.3-Flash, MIT License, Copyright (c) 2026 Z.AI Co., Ltd.
+  muse_glimmer_chat_template.jinja: Muse-Glimmer-1.5-30B by Meta, Apache License 2.0.
+
+Fonts and npm packages of the web console: dashboard/console/THIRD-PARTY-NOTICES.md.
+
+Published ideas, in our own code: DSpark (arXiv:2607.05147), DFlash (arXiv:2602.06036), HOBBIT (arXiv:2411.01433),
+MoE-Spec (arXiv:2602.16052), SP-MoE (arXiv:2510.10302), REST (arXiv:2311.08252), SuffixDecoding (arXiv:2411.04975) and
+Token Recycling (arXiv:2408.08696).

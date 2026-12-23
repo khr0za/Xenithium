@@ -1,7 +1,7 @@
 // Xenithium · Inkling 2 Mini's DSpark drafter: the weights' descriptors, the host reference of the whole draft (feature
 // commit, 8-row block, Markov head, draft head), prefix acceptance and the adaptive draft depth.
 //
-// Contract: /srv/data/b70-inkling-design/blueprint.md, "DSpark block and target verification", steps 1-5. The kernels and
+// The steps in the comments below: 1 commits the features, 2-4 run the block and draft, 5 verifies. The kernels and
 // their CPU reference are in xenithium/kernels/drafter/dspark.hpp. Nothing here reads the .basalt loader: the target engine
 // fills a DsparkWeightsDesc with views of the pack's dspark.* tensors and the target's head and embedding.
 #pragma once
@@ -176,7 +176,7 @@ class DsparkDeviceDrafter {
                         std::string &err);
 
   /// The device path against the host reference on the same inputs (`host` initialized from the same weights, and the same
-  /// head and embedding as `shared`). For Step 4 on a card: commits `rows` host tap rows to both, drafts k at pos0 + rows.
+  /// head and embedding as `shared`). To check the drafter on a card: commits `rows` host tap rows to both, drafts k at pos0 + rows.
   struct Check {
     int n = 0;
     int ids_equal = 0;          // drafts equal to the host's, a prefix count

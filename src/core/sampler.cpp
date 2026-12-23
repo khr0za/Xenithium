@@ -1,3 +1,4 @@
+// Changed by khr0za.
 #include "xenithium/core/sampler.hpp"
 #include "xenithium/util/gumbel.hpp"
 

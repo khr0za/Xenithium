@@ -137,7 +137,7 @@ folder of its own, named by `XEN_DRAFTER_MODEL` — download it the same way and
 
 > **Not tested since the upstream merge of December 23, 2026.** That merge (the original engine up to `9ffd2773`) changed how
 > card memory is reserved and how long one part of a prompt can be. Nobody has run these two models on cards with
-> it. Until a test passes, serve them with a build from before the merge.
+> it. Until a test passes, treat both as untested.
 
 These two run from the GGUF files that llama.cpp uses (IQ2_XXS and similar IQ quants), not from a safetensors
 checkpoint: their routed experts are far larger than two cards' VRAM. `blueshift-bake` writes a model folder from the

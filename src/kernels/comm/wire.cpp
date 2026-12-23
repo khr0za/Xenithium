@@ -4146,7 +4146,7 @@ void hop3::ce_clean_dirty_inbox(sycl::queue &q, const WireQuad &quad, size_t inb
   });
 }
 
-// 3-stage split Copy-Engine RS+AG API for P17-B/P17-D dual-stream M0/M1 parity-slot overlap:
+// 3-stage split Copy-Engine RS+AG API for dual-stream M0/M1 parity-slot overlap:
 // M0 uses parity=0 (Slot 2/3 half 0, Hop-3 slice 0) while M1 uses parity=1 (Slot 2/3 half 1, Hop-3 slice 2).
 hop3::CeReduceHandle hop3::ce_reduce_rs_start(sycl::queue &q, int rows, int n, const float *part, const PairWire &wire,
                                               int parity, bf16 *out, bool dual_parity) {

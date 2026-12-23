@@ -1,10 +1,10 @@
-// Host parity gate for DeepSeek-V4.1-Flash Basalt prefill-1024 batching and LM-head screening:
+// Host parity gate for DeepSeek-V4.1-Flash prefill-1024 batching and LM-head screening:
 //   1. Batched 1,024-row CSA prefill: shared scratch slab layout & VRAM sizing (TP2/TP4/TP8),
 //      window-wrap > 160 win_batch vs win_ring commit, ratio-1/2 trailing-only kv.open store,
 //      single-pass online-softmax attention parity, and block-diagonal Woa across TP2/TP4/TP8.
 //   2. Batched 1,024-row Engram prefill: single-pass ESIMD gate-and-add parity vs fp64 engram_ref_add
 //      and equivalence between 32-row loop and 1,024-row batched execution.
-//   3. BR=32/64 mHC prefill tiles: bit-exact equality vs 9ae8f103's BR=8 DPAS path and parity vs
+//   3. BR=32/64 mHC prefill tiles: bit-exact equality vs the BR=8 DPAS path and parity vs
 //      fp64 mhc_pre_ref / mhc_post_ref across R=1..1024 (POST=false and POST=true, lag_pre=true).
 //   4. Default-on resident XEN_DS_PROMPT_STREAM + Layer-20 Prompt-Skip: env rules without stealing
 //      cold-tier VRAM, and bit-exact 40-layer causal-cone prefill + DSpark taps + decode parity.
@@ -1265,7 +1265,7 @@ void test_lm_head_screening_parity() {
 }
 
 // ========================================================================================================
-// 6. P5-C prefill-10k parity: PP2 microbatching, multi-row shared-KV CSA, GPU IQ4_NL Engram, W8A8 Woa
+// 6. prefill-10k parity: PP2 microbatching, multi-row shared-KV CSA, GPU IQ4_NL Engram, W8A8 Woa
 // ========================================================================================================
 
 // Host mirror of model_group.cpp::csa_attn_online_impl<RB> (4 or 8 Q rows/WG sharing 64-key KV tiles).
@@ -1893,7 +1893,7 @@ void test_p7f_csa_kv_ram_tier() {
     const auto b_pp0_256 = ds::csa_kv_tier_plan_budget(c_pp0);
     const auto b_pp1_256 = ds::csa_kv_tier_plan_budget(c_pp1);
     ok &= (b_pp0_256.saved_vram_total + b_pp1_256.saved_vram_total) >= 36 * kGiB;
-    expect(ok, "P7-F CSA KV tier budget: 0-overhead short ctx, +18.4..38.4 GiB freed on B=8..16 TP8/PP2");
+    expect(ok, "CSA KV tier budget: 0-overhead short ctx, +18.4..38.4 GiB freed on B=8..16 TP8/PP2");
   }
 
   // 7b. Bit-exact emulated VRAM + DDR4 shadow + split ik/lat tables: eviction, zero-copy re-eviction,
@@ -2109,7 +2109,7 @@ void test_p7f_csa_kv_ram_tier() {
     multi.release_slot(0);
     multi.release_slot(1);
     ok &= multi.check_invariants();
-    expect(ok, "P7-F CSA KV tiering: 0-bit-drift evict/promote, 0-copy HotClean, CoW cold unshare, atomic cap guard");
+    expect(ok, "CSA KV tiering: 0-bit-drift evict/promote, 0-copy HotClean, CoW cold unshare, atomic cap guard");
   }
 }
 
@@ -2239,7 +2239,7 @@ void test_p9_resident_prefill_fast() {
         ds::plan_resident_wire_and_slab(1024, kCap, kPairRows, kWireUnitTp4, 256u * kMiB, sp_pp2);
     ok &= ws_pp2.slab.csa_rows == 1024 && ws_pp2.slab.eng_rows == 1024 &&
           std::min<size_t>(8u, ws_pp2.wire_room / kWireUnitTp4) == 8u;
-    expect(ok, "P9/P11-C resident pass refinement & wire/slab planner (pass1a=" + std::to_string(ref1a.pass) +
+    expect(ok, "resident pass refinement & wire/slab planner (pass1a=" + std::to_string(ref1a.pass) +
                    " fold1a=" + std::to_string(fold1a) + " mid_pass=" + std::to_string(ref_mid.pass) +
                    " fold_big=" + std::to_string(fold_big) + " vt=" + std::to_string(ws_vt.slab.csa_rows) + "/" +
                    std::to_string(ws_vt.slab.eng_rows) + " vt512=" + std::to_string(ws_vt512.slab.csa_rows) + "/" +
@@ -2498,7 +2498,7 @@ void test_p11b_csa_prefill_turbo() {
     ok &= (u_off - L.idx_score_off) >= 1024u * 16384u * sizeof(uint32_t);
     ok &= U4k.ids_off % 256 == 0 && U4k.masks_off % 256 == 0 && U4k.counts_off % 256 == 0;
     ok &= U1k.qgroups == 256 && U1k.max_keys == 2048 && U1k.total_bytes < 3u * kMiB;
-    expect(ok, "P11-B CSA union cache layout & 0-VRAM slab-tail aliasing (TP8 4K=10.0MiB <= 24.4MiB tail, PP2 1K=2.5MiB)");
+    expect(ok, "CSA union cache layout & 0-VRAM slab-tail aliasing (TP8 4K=10.0MiB <= 24.4MiB tail, PP2 1K=2.5MiB)");
   }
 
   // 9b. Parallel 4-way bijective top-512 union merge (full DsPfCsaUnionMergeK + tiled fallback) vs serial 4-way merge.
@@ -2704,7 +2704,7 @@ void test_p11b_csa_prefill_turbo() {
       parallel_tiled_merge(lists, q_live, tile_id, tile_m);
       ok &= (par_id == ref_id && par_m == ref_m && tile_id == ref_id && tile_m == ref_m);
     }
-    expect(ok, "P11-B parallel 4-way top-512 union merge (full + tiled) bit-exact vs serial merge (0..2,048 keys)");
+    expect(ok, "parallel 4-way top-512 union merge (full + tiled) bit-exact vs serial merge (0..2,048 keys)");
   }
 
   // 9c. TP8/TP4/TP2 sharded CSA index scoring + allgather bit-exact parity vs replicated single-rank scoring.
@@ -2783,12 +2783,12 @@ void test_p11b_csa_prefill_turbo() {
         ok &= (dev_ids == ref_ids && dev_blks == ref_blks);
       }
     }
-    expect(ok, "P11-B TP8/TP4/TP2 sharded CSA index scoring & host-staged gather: 0-diff parity vs replicated");
+    expect(ok, "TP8/TP4/TP2 sharded CSA index scoring & host-staged gather: 0-diff parity vs replicated");
   }
 }
 
 void test_p14c_prefill_plan_and_csa_tile() {
-  // 10a. Tightened P14-C prompt-group VRAM planner (2-slot P.sel, raw MXFP8 P.eng, 512-row shared sub-pass,
+  // 10a. Tightened prompt-group VRAM planner (2-slot P.sel, raw MXFP8 P.eng, 512-row shared sub-pass,
   //      kPrefillWireMaxFold = 8): unlocks G=8192 on TP8 bare (2,506 MiB free), restores full G=4096/8192 on
   //      post-EP2 TP8 DSpark B=16 (1,328 MiB free), and restores batched CSA/Engram (512/512) even at 171.5 MiB.
   {
@@ -2878,7 +2878,7 @@ void test_p14c_prefill_plan_and_csa_tile() {
           ws_tight.slab.csa_rows == 512 && ws_tight.slab.eng_rows == 512 &&
           (ref_tight.group_bytes + ref_tight.stream_bytes + ws_tight.slab.total_bytes) <= tight171;
 
-    expect(ok, "P14-C tightened VRAM planner (G=8192 bare pass=" + std::to_string(ref8k.pass) + " fold=" +
+    expect(ok, "tightened VRAM planner (G=8192 bare pass=" + std::to_string(ref8k.pass) + " fold=" +
                    std::to_string(fold8k) + ", mid8k pass=" + std::to_string(ref_mid8k.pass) +
                    ", EP2 B=16 rows=" + std::to_string(ref_ep2.rows) + " pass=" + std::to_string(ref_ep2.pass) +
                    ", tight 171.5 MiB rows=" + std::to_string(ref_tight.rows) + " pass=" +
@@ -2886,7 +2886,7 @@ void test_p14c_prefill_plan_and_csa_tile() {
                    std::to_string(ws_tight.slab.eng_rows) + ")");
   }
 
-  // 10b. True PromptSkipPlan target selection: skips interior non-snapshot chunks while preserving P12-B 16K warm snapshots.
+  // 10b. True PromptSkipPlan target selection: skips interior non-snapshot chunks while preserving 16K warm snapshots.
   {
     bool ok = true;
     constexpr int64_t kAlign = 128;
@@ -2929,7 +2929,7 @@ void test_p14c_prefill_plan_and_csa_tile() {
     ok &= ds::prompt_skip_target(4096, 2432, kPrompt16k, 4096, 256, kAlign, true) == kPrompt16k;
     ok &= ds::prompt_skip_target(4096, 2560, kPrompt16k, 4096, 256, kAlign, true) == 4096 + 2560;
 
-    expect(ok, "P14-C True PromptSkipPlan target preserves P12-B 12288/8192/prefix_mark snapshots while skipping interior chunks");
+    expect(ok, "True PromptSkipPlan target preserves 12288/8192/prefix_mark snapshots while skipping interior chunks");
   }
 
   // 10c. DsPfCsaScoreMt4QK 4-Q/WG tiled K-sharing bit-exact parity + single-barrier batch_shard_idx coverage.
@@ -3048,7 +3048,7 @@ void test_p14c_prefill_plan_and_csa_tile() {
         }
       }
     }
-    expect(ok, "P14-C DsPfCsaScoreMt4QK 4-Q/WG K-sharing (0-diff bits) & single-barrier batch_shard_idx coverage");
+    expect(ok, "DsPfCsaScoreMt4QK 4-Q/WG K-sharing (0-diff bits) & single-barrier batch_shard_idx coverage");
   }
 
   // 10d. 512-row shared_expert_add_subpass chunking bit-exact parity vs full-pass shared expert.
@@ -3083,7 +3083,7 @@ void test_p14c_prefill_plan_and_csa_tile() {
     run_shared(0, M, y_ref);
     for (int r0 = 0; r0 < M; r0 += ds::kPrefillSharedMaxBatch)
       run_shared(r0, std::min(ds::kPrefillSharedMaxBatch, M - r0), y_sub);
-    expect(y_ref == y_sub, "P14-C 512-row shared_expert_add_subpass bit-exact vs full pass");
+    expect(y_ref == y_sub, "512-row shared_expert_add_subpass bit-exact vs full pass");
   }
 }
 
@@ -3132,7 +3132,7 @@ void test_p16b_cold_mxfp4_prefill_stream_and_skip() {
     const ds::PromptStreamEnv all_off = ds::prompt_stream_env();
     ok &= !all_off.enabled_for(true, false) && !all_off.enabled_for(false, true) &&
           all_off.cold_reserve_bytes(true, kHot22GiB) == 0;
-    expect(ok, "P16-B PromptStreamEnv cold MXFP4 defaults, 25%-capped 1 GiB reserve, and explicit overrides");
+    expect(ok, "PromptStreamEnv cold MXFP4 defaults, 25%-capped 1 GiB reserve, and explicit overrides");
   }
 
   // 11b. Cold prompt VRAM floor preserves untouched headroom across --reserve 2.0/2.5/3.5/0.5 and env overrides.
@@ -3144,7 +3144,7 @@ void test_p16b_cold_mxfp4_prefill_stream_and_skip() {
     ok &= ds::cold_prompt_floor_gib(0.5, false, 3.0) == 0.5;
     ok &= ds::cold_prompt_floor_gib(2.0, true, 1.0) == 1.0;
     ok &= ds::cold_prompt_floor_gib(2.0, true, -1.0) == 0.0;
-    expect(ok, "P16-B cold_prompt_floor_gib honors --reserve 2.0/2.5/3.5/0.5 and explicit overrides");
+    expect(ok, "cold_prompt_floor_gib honors --reserve 2.0/2.5/3.5/0.5 and explicit overrides");
   }
 
   // 11c. Cold stream partition planner across UD-Q4_K_XL TP8 (G=4096), PP2 S0/S1 (G=1024), and tight budgets.
@@ -3214,7 +3214,7 @@ void test_p16b_cold_mxfp4_prefill_stream_and_skip() {
         ds::plan_cold_stream_partition(1024, 32, 128, kStrideTp4, 110, 512, kWireTp4, 7u * kStrideTp4, sp_s0);
     ok &= p_none.slots == 0 && p_none.ring_bytes == 0;
 
-    expect(ok, "P16-B cold stream partition (TP8 G=4096, PP2 S0/S1 G=1024, tight 318/118 MiB, under-min fallback)");
+    expect(ok, "cold stream partition (TP8 G=4096, PP2 S0/S1 G=1024, tight 318/118 MiB, under-min fallback)");
   }
 
   // 11d. Cold parallel PromptSkip parity + wire parity tracking across mixed streaming & CPU-pool fallback layers.
@@ -3264,7 +3264,7 @@ void test_p16b_cold_mxfp4_prefill_stream_and_skip() {
     }
     // Verify the first decode step on pw (parity = pair_parity) never collides with the last prefill pw slot!
     ok &= (streamed > 30 && pooled >= 1 && last_pw_slot != pair_parity);
-    expect(ok, "P16-B cold PromptSkip snapshot target & mixed stream/pool wire parity alternation");
+    expect(ok, "cold PromptSkip snapshot target & mixed stream/pool wire parity alternation");
   }
 }
 

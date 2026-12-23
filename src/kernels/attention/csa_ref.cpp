@@ -1,6 +1,6 @@
 // Xenithium · DeepSeek-V4.1 CSA host reference (host-only, precise floating point). Sums in double; the values that
 // llama.cpp keeps as fp32 tensors are rounded to fp32 at the same points.
-// Derived from ggml (llama.cpp), MIT License, Copyright (c) 2023-2024 The ggml authors.
+// Derived from ggml (llama.cpp), MIT License, Copyright (c) 2023-2026 The ggml authors.
 #include "xenithium/kernels/attention/csa_ref.hpp"
 
 #include <algorithm>

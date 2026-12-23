@@ -986,7 +986,7 @@ void pp2_balanced_split() {
     return static_cast<uint64_t>((usable_gib - reserve_gib) * static_cast<double>(kGiB));
   };
 
-  // Case 1: UD-IQ3_XXS mixed-quant profile matching live asrock-gpu TP4 residency (Stage 0 = 25,865,748,480 B, Stage 1 = 29,714,546,688 B).
+  // Case 1: UD-IQ3_XXS mixed-quant profile matching a real TP4 residency on eight cards (Stage 0 = 25,865,748,480 B, Stage 1 = 29,714,546,688 B).
   // Early layers [0..19]: 3x iq2_xxs/mxfp4, 2x iq2_xs/mxfp4, 5x iq2_s/mxfp4, 5x iq3_xxs/mxfp4, 5x iq2_s/q3_k.
   // Late layers [20..39]: 5x iq3_xxs/mxfp4, 10x q3_k/mxfp4, 4x iq3_xxs/q3_k, 1x q3_k/q3_k.
   std::vector<d::LayerTypes> iq3_types(40);
@@ -1018,7 +1018,7 @@ void pp2_balanced_split() {
            "PP2 UD-IQ3_XXS bare stays at split=20 with 0 overflow and zero cross-stage CSA");
   }
   {
-    // P17-E: PP2 B=1 PEARL (1x64K, --reserve 0.50, 31.43 GiB usable VRAM) unlocks split=20 with 0 cold experts
+    // PP2 B=1 PEARL (1x64K, --reserve 0.50, 31.43 GiB usable VRAM) unlocks split=20 with 0 cold experts
     // once Stage 1 token_embd (1.233 GiB) moves to Socket-1 pinned host RAM + 320 KiB device staging buffer.
     constexpr uint64_t kEmbBytes = 129280ull * 5120ull * 2ull;
     constexpr uint64_t kStageBufBytes = 32ull * 5120ull * 2ull + 32ull * 4ull;
@@ -1046,7 +1046,7 @@ void pp2_balanced_split() {
                plan_host.stage1.overflow_bytes == 0 && plan_host.stage0.est_cold_experts == 0 &&
                plan_host.stage1.est_cold_experts == 0 && plan_host.cross.empty() &&
                free_after_s1 >= (512ull << 20),
-           "P17-E PP2 B=1 PEARL (1x64K, 31.43 GiB usable) unlocks balanced split=20 with 0 cold experts, zero cross-stage CSA, and >=512 MiB prompt-group headroom");
+           "PP2 B=1 PEARL (1x64K, 31.43 GiB usable) unlocks balanced split=20 with 0 cold experts, zero cross-stage CSA, and >=512 MiB prompt-group headroom");
   }
   {
     // PP2 + GPU DSpark (16 slots x 16K, --reserve 0.50 GiB AND 1.50 GiB; and 5 slots x 16K, --reserve 1.00 GiB):
@@ -1221,7 +1221,7 @@ void p12b_prefix_skip_and_kprof_contract() {
     }
   }
   expect(snap_win_exact && capped.final_out == full_ref.second && uncapped_win_missing,
-         "P12-B PromptSkipPlan capped at chunk end keeps 40-layer sliding window + 12-token continuation bit-exact (while uncapped leaves upper window missing)");
+         "PromptSkipPlan capped at chunk end keeps 40-layer sliding window + 12-token continuation bit-exact (while uncapped leaves upper window missing)");
 
   // A lower-only snapshot at L: a prompt of L + kUpperSpan tokens gets the cold run's last output, windows (the last 128
   // rows of every layer) and drafter rows (the last 144 of layers 37..39), in one call or in several. With one row less
@@ -1255,7 +1255,7 @@ void p12b_prefix_skip_and_kprof_contract() {
   }
   const double pct_16k = 100.0 * (1.0 - static_cast<double>(kept_upper) / static_cast<double>(full_upper));
   expect(pos0 == 16235 && pct_16k > 65.0,
-         "P12-B 16,235-token prefix-safe chunked PromptSkipPlan still skips " + std::to_string(static_cast<int>(pct_16k)) + "% of upper-layer compute");
+         "16,235-token prefix-safe chunked PromptSkipPlan still skips " + std::to_string(static_cast<int>(pct_16k)) + "% of upper-layer compute");
 
   // 2. Verify KPROF sampling schedule, graph-replay retention (>=87.5%), and log line formatting contract.
   constexpr int kPeriod = 8;
@@ -1266,13 +1266,13 @@ void p12b_prefix_skip_and_kprof_contract() {
   int sampled_16 = 0, graph_16 = 0, sampled_128 = 0, graph_128 = 0;
   for (uint64_t s = 1; s <= 128; ++s) {
     const bool samp = should_sample(s, false);
-    if (s == 1) expect(!samp, "P12-B KPROF step 1 runs graph replay so warmup/recording never pollutes profile");
-    if (s == 2) expect(samp, "P12-B KPROF step 2 samples immediately so short 15-step probes emit [KPROF]");
+    if (s == 1) expect(!samp, "KPROF step 1 runs graph replay so warmup/recording never pollutes profile");
+    if (s == 2) expect(samp, "KPROF step 2 samples immediately so short 15-step probes emit [KPROF]");
     if (s <= 16) (samp ? ++sampled_16 : ++graph_16);
     (samp ? ++sampled_128 : ++graph_128);
   }
   expect(sampled_16 == 2 && graph_16 == 14 && sampled_128 == 16 && graph_128 == 112,
-         "P12-B KPROF preserves graph replay on 87.5% of decode steps (112/128) while sampling 2/16 on short probes");
+         "KPROF preserves graph replay on 87.5% of decode steps (112/128) while sampling 2/16 on short probes");
 
   // Verify decode & prefill KPROF line format contains all required component fields and non-negative accounting.
   const double dense = 6.12, head = 1.05, csa_idx = 1.80, csa_attn = 4.20, engram = 0.45, moe = 21.30, wire = 7.40, mhc = 3.18;
@@ -1299,7 +1299,7 @@ void p12b_prefix_skip_and_kprof_contract() {
              has_all(dec_s, {"[KPROF]", "decode", "dspark=", "dense=", "csa_idx=", "csa_attn=", "engram=", "moe=", "wire=", "mhc=", "host_other="}) &&
              has_all(pf_s, {"[KPROF]", "[PFPROF]", "prefill", "dense=", "csa_idx=", "csa_attn=", "engram=", "moe=", "wire=", "mhc=", "host_other="}) &&
              has_all(ds_s, {"[KPROF]", "[DPROF]", "dspark", "calls=", "mean="}),
-         "P12-B KPROF decode/prefill/DSpark breakdown formatting includes all required component fields and exact sum parity");
+         "KPROF decode/prefill/DSpark breakdown formatting includes all required component fields and exact sum parity");
 }
 
 struct P12ePath64 {
@@ -1423,7 +1423,7 @@ void p12e_native_tree_commit_and_async_overlap_contract() {
     const P12ePath64 packed = P12ePath64::pack(full_path, 64);
     bool ok = true;
     for (int j = 0; j < 64; ++j) ok &= (packed.get(j) == static_cast<uint32_t>(full_path[j]));
-    expect(ok, "P12-E NativeTreePath64 packs and unpacks all 64 tree row indices bit-exactly");
+    expect(ok, "NativeTreePath64 packs and unpacks all 64 tree row indices bit-exactly");
   }
 
   // 2. Verify single-launch ESIMD multi-layer KV gather (bf16/fp8/fp4, TP8 40L and PP2 22/18L, wrap & multi-slot).
@@ -1528,7 +1528,7 @@ void p12e_native_tree_commit_and_async_overlap_contract() {
     }
   }
   expect(gather_exact,
-         "P12-E single-launch ESIMD KV gather matches scalar q.memcpy bit-exactly across bf16/fp8/fp4, TP8/PP2 stages, ring wrap, and K.seg");
+         "single-launch ESIMD KV gather matches scalar q.memcpy bit-exactly across bf16/fp8/fp4, TP8/PP2 stages, ring wrap, and K.seg");
 
   // 3. Verify overlapped async DSpark pre-draft hit, miss, stochastic skip, and EOS drain parity vs sync oracle.
   {
@@ -1550,7 +1550,7 @@ void p12e_native_tree_commit_and_async_overlap_contract() {
     const uint64_t h1_sync = sync_m.run_dspark(3, 777, 5, greedy);
     expect(h1_async == h1_sync && async_m.hits == 1 && async_m.misses == 0 && async_m.submits == 1 &&
                async_m.kprof_calls == 1 && async_m.kprof_active == 0,
-           "P12-E async tree pre-draft hit returns bit-exact draft with 0 extra submits and exact KPROF count");
+           "async tree pre-draft hit returns bit-exact draft with 0 extra submits and exact KPROF count");
 
     // Step 2: Anchor miss (pred_anchor=888, real_anchor=999) — KV cache commit stays exact and fallback matches sync.
     const int path2[2] = {0, 4};
@@ -1561,29 +1561,29 @@ void p12e_native_tree_commit_and_async_overlap_contract() {
     const uint64_t h2_sync = sync_m.run_dspark(5, 999, 5, greedy);
     expect(h2_async == h2_sync && async_m.misses == 1 && async_m.spark_committed == 5 &&
                async_m.cache == sync_m.cache && async_m.kprof_active == 0,
-           "P12-E async tree pre-draft miss drains cleanly, preserves DSpark KV cache, and matches sync oracle bit-for-bit");
+           "async tree pre-draft miss drains cleanly, preserves DSpark KV cache, and matches sync oracle bit-for-bit");
 
     // Step 3: Stochastic mode (inv_temp > 0) skips pre-launch so sync_slot_sample_params updates sample_pos first.
     const int submits_before = async_m.submits;
     const int path3[2] = {0, 1};
     async_m.accept_tree_path(0, 5, path3, 2, 123, stoch);
     expect(!async_m.async_pending && async_m.submits == submits_before,
-           "P12-E stochastic mode skips pre-launch inside accept_tree_path to preserve exact sample_pos");
+           "stochastic mode skips pre-launch inside accept_tree_path to preserve exact sample_pos");
     const uint64_t h3_async = async_m.draft_beam_tree(0, 123, 5, stoch);
     for (int j = 1; j < 2; ++j) sync_m.ring[static_cast<size_t>(5 + j)] = sync_m.ring[static_cast<size_t>(5 + path3[j])];
     sync_m.pos = 7;
     const uint64_t h3_sync = sync_m.run_dspark(7, 123, 5, stoch);
     expect(h3_async == h3_sync && async_m.kprof_active == 0,
-           "P12-E stochastic beam draft matches sync oracle bit-for-bit");
+           "stochastic beam draft matches sync oracle bit-for-bit");
 
     // Step 4: EOS / drain path closes async_pending and KPROF cleanly without draft_beam_tree.
     const int path4[1] = {0};
     async_m.accept_tree_path(0, 7, path4, 1, 2, greedy);
     expect(async_m.async_pending && async_m.kprof_active == 1,
-           "P12-E EOS step pre-draft arms async_pending and KPROF timer");
+           "EOS step pre-draft arms async_pending and KPROF timer");
     async_m.drain_async();
     expect(!async_m.async_pending && async_m.kprof_active == 0,
-           "P12-E drain_async closes pending pre-draft and KPROF timer cleanly on EOS");
+           "drain_async closes pending pre-draft and KPROF timer cleanly on EOS");
   }
 }
 
@@ -1875,7 +1875,7 @@ void p17e_pp2_stage1_host_embed_contract() {
     }
   }
   expect(diff_bits == 0,
-         "P17-E gather_stage1_embed_rows + device staging DMA matches direct table gather with 0 differing bits across rows 1..64");
+         "gather_stage1_embed_rows + device staging DMA matches direct table gather with 0 differing bits across rows 1..64");
 
   // Error checks: negative id, out-of-range id, zero rows, null pointers.
   const int32_t bad_neg[1] = {-1};
@@ -1885,14 +1885,14 @@ void p17e_pp2_stage1_host_embed_contract() {
              throws([&] { d::gather_stage1_embed_rows(table.data(), kVocab, kHidden, bad_hi, 1, host_stage.data()); }) &&
              throws([&] { d::gather_stage1_embed_rows(table.data(), kVocab, kHidden, ok_id, 0, host_stage.data()); }) &&
              throws([&] { d::gather_stage1_embed_rows(nullptr, kVocab, kHidden, ok_id, 1, host_stage.data()); }),
-         "P17-E gather_stage1_embed_rows rejects invalid ids, row counts, and null pointers");
+         "gather_stage1_embed_rows rejects invalid ids, row counts, and null pointers");
 
   // Exact per-card VRAM savings audit on DeepSeek-V4.1-Flash (129,280 x 5,120 BF16).
   constexpr uint64_t kFullEmbBytes = 129280ull * 5120ull * 2ull;
   constexpr uint64_t kDevStageBytes = 32ull * 5120ull * 2ull + 32ull * 4ull;
   constexpr uint64_t kNetSavedCard = kFullEmbBytes - kDevStageBytes;
   expect(kFullEmbBytes == 1323827200ull && kDevStageBytes == 327808ull && kNetSavedCard == 1323499392ull,
-         "P17-E frees 1,323,499,392 B (1.2326 GiB/card, 4.9304 GiB across 4 Stage 1 cards) net VRAM");
+         "frees 1,323,499,392 B (1.2326 GiB/card, 4.9304 GiB across 4 Stage 1 cards) net VRAM");
 }
 
 }  // namespace

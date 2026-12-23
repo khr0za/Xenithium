@@ -1745,7 +1745,7 @@ void check_iq_prefill(sycl::queue &q, k::MoeShape s, k::MoeWeights w, const std:
 // MXFP4 down has 18 or 9 blocks per row. The last tile holds two blocks or one.
 // One device runs each card's blob and adds the partials. y vs a double reference on
 // iq_dequant_row's weights (bf16 x, g, u, h; x and h rounded to int8 in groups of 32 as the kernels do): NMSE <= kBound.
-// Without that rounding the reference failed 5 of 12 checks at NMSE 9.9e-4 on core5 (cfb97378). Steps of 1 to 32 rows,
+// Without that rounding the reference failed 5 of 12 checks at NMSE 9.9e-4 on a B70. Steps of 1 to 32 rows,
 // 3 slots: 2 experts with different row masks and a null blob (a host-pool expert: its partial must stay untouched).
 template <int C>
 void check_iq_shards(sycl::queue &q) {

@@ -218,7 +218,7 @@ sycl::event i2_ctrl(sycl::queue &q, int T, int E, int rank, float *d, const floa
   });
 }
 
-// The 40db9840 kernels: one work-group per row (and stream). The wide kernels of 0f82a7f gave wrong rows at T > 1.
+// One work-group per row (and stream). Kernels that took several rows per work-group gave wrong rows at T > 1.
 size_t i2_wide_mix_scratch_floats(int T) { return static_cast<size_t>(T) * 256; }  // the router scores of each row
 
 namespace {

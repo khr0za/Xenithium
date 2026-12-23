@@ -61,7 +61,7 @@ preset() {
   P_ENVS=(XEN_MODEL_ENV=)
   case $1 in
     qwen4-35b)
-      # PLACEHOLDER: the final A/B flags for build 596b2bf3 will be confirmed after the live run.
+      # PLACEHOLDER: the final A/B flags will be confirmed after the live run.
       P_MODEL=${QWEN4_MODEL:-$M/Qwen4-35B-A3B-FP8}
       P_DRAFTER=${QWEN4_DRAFTER:-$M/Qwen4-35B-A3B-DFlash2}
       P_KV=${KV:-bf16}

@@ -31,11 +31,11 @@ struct DSparkOptions {
   //  0: legacy fixed-bucket padding, 1: unpadded varlen + zero-pad BatchWindow + NNLS DraftCost.
   int varlen = -1;
   // -1: auto (coarse row-bucket slot=-1 tail masking when varlen heterogeneous window is active),
-  //  0: exact unpadded row count (no tail masking), 1: coarse row-bucket tail masking (#20).
+  //  0: exact unpadded row count (no tail masking), 1: coarse row-bucket tail masking.
   int coarse_buckets = -1;
 };
 
-// Coarse step row buckets for graph-replay reuse across R <= 64 (#20).
+// Coarse step row buckets for graph-replay reuse across R <= 64.
 // Matches Battlemage DPAS M=4/8/16/32/64 tile boundaries and canonical B=1..16
 // batch widths with at most 10 distinct graph shapes instead of 64.
 inline constexpr int kCoarseStepBuckets[] = {1, 2, 4, 8, 12, 16, 24, 32, 48, 64};
@@ -52,8 +52,8 @@ constexpr int coarse_step_bucket(int active_rows, int cap = kernels::kStepRows64
   return aligned < cap ? aligned : cap;
 }
 
-// Zero-pad heterogeneous per-slot step descriptor (#49) with coarse-bucket
-// slot = -1 tail masking (#20). Active slots pack contiguously in [0, active_rows)
+// Zero-pad heterogeneous per-slot step descriptor with coarse-bucket
+// slot = -1 tail masking. Active slots pack contiguously in [0, active_rows)
 // with zero inter-slot padding; optional tail rows [active_rows, bucket_rows) carry
 // slot = -1 and never mutate any slot's KV or position state.
 struct BatchWindowRow {
@@ -214,7 +214,7 @@ inline std::vector<BatchWindow> pack_batch_windows(const std::vector<core::StepM
   return windows;
 }
 
-// Grammar-aware draft pruning helpers (#31): inspect vocabulary allowed-token bitsets
+// Grammar-aware draft pruning helpers: inspect vocabulary allowed-token bitsets
 // in O(1) when legal, prune dead drafts before verification, and substitute/extend
 // uniquely forced grammar tokens without mutating the live constraint.
 struct GrammarMaskSummary {
@@ -941,7 +941,7 @@ inline TreeRejectionResult verify_tree_rejection_cands(
   return res;
 }
 
-// Per-slot draft demand and optimal global multi-slot budget allocation (#50).
+// Per-slot draft demand and optimal global multi-slot budget allocation.
 struct SlotDraftDemand {
   int slot = 0;
   int max_depth = 0;
@@ -1150,7 +1150,7 @@ struct DepthAcceptCalibrator {
 // Online exact 3-parameter non-negative least squares (NNLS) fit of per-step
 // target verify latency c(R) = c_0 + c_1 * R + c_u * U(R) (c_0, c_1, c_u >= 0)
 // where U(R) = E * (1 - (1 - k_e / E)^R) models MoE unique-expert occupancy
-// across R = 1..64 on Battlemage, with exponential decay (#50).
+// across R = 1..64 on Battlemage, with exponential decay.
 class DraftCostNNLS {
  public:
   static constexpr int kDefaultExperts = 384;  // DeepSeek-V4.1 routed experts
@@ -1308,7 +1308,7 @@ class DraftCostNNLS {
         max_extra);
   }
 
-  // Exact global multi-slot draft budget allocation across B concurrent slots (#50).
+  // Exact global multi-slot draft budget allocation across B concurrent slots.
   // Because per-slot expected token gain is concave in draft depth, marginal-gain
   // water-filling yields the exact global optimum for every total row count R <= row_budget.
   MultiSlotAllocation allocate_multi_slot(const std::vector<SlotDraftDemand> &demands, int row_budget,
@@ -2022,7 +2022,7 @@ class DSparkSchedule {
       verified_.push_back({s.slot, int(tokens_.size()), s.rows, 0, -1, -1, false, {}, m_.position(s.slot)});
       tokens_.insert(tokens_.end(), s.tokens, s.tokens + s.rows);
     }
-    // Zero-pad heterogeneous BatchWindow (#49) keeps each slot at exact active rows s.rows.
+    // Zero-pad heterogeneous BatchWindow keeps each slot at exact active rows s.rows.
     // Legacy padded runs keep a shared bucket width bounded by context.
     for (auto &s : verified_) {
       s.width = (unpad_b1 || zero_pad_het) ? s.rows

@@ -13,6 +13,7 @@
 // that rounding. The router reads the unrounded normed row in both.
 //
 // A row's result does not depend on the rows beside it: RefModel runs a call's rows one after the other.
+// Parts derived from Basalt (https://github.com/jesdga95/basalt), MIT License, Copyright (c) 2026 Jesús Gulfo.
 #pragma once
 
 #include <cstddef>

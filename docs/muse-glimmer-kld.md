@@ -35,10 +35,10 @@ log-prob below -16.
 ## Before you start
 
 - [ ] `python3 scripts/muse_kld.py selftest` prints `selftest ok`.
-- [ ] Python with torch, transformers and tokenizers: `/home/agents/graph-venv/bin/python` on desktop.
-- [ ] Disk: a set takes 2.1 GB as `.kld` and 4.1 GB as `.f32`. Do not use `/tmp` on desktop, it is RAM.
-- [ ] RAM for the Hugging Face run: the checkpoint is 56 GiB. A `coordinator run` command on desktop is limited to
-      65 GB, which leaves almost no room. Use a job with a higher limit, or use the engine's BF16 run as the reference.
+- [ ] Python with torch, transformers, tokenizers and SymPy. Set `PY` to it below.
+- [ ] Disk: a set takes 2.1 GB as `.kld` and 4.1 GB as `.f32`. Do not use `/tmp` if it is a RAM disk.
+- [ ] RAM for the Hugging Face run: the checkpoint is 56 GiB. A memory limit of 65 GB leaves almost no room.
+      With less RAM, use the engine's BF16 run as the reference.
 - [ ] `blueshift-probe` is built. Its command `muse-logits` writes the engine's logits, `[chunks][255][202048]` in fp32. The
       command passed a syntax check only: **it has not run on a card.** The engine rounds each logit to BF16.
 - [ ] The kernel tests pass on a card, in this order: `xenithium-test-w8g32`, `xenithium-test-gqa-muse`, then the older
@@ -47,16 +47,15 @@ log-prob below -16.
 
 ## 1. Make the token sets
 
-Run on desktop, in the repo, with `PY`, `REF` and `OUT` set:
+Run in the repo, with `PY`, `REF` and `OUT` set to your own paths. `wiki.test.raw` is the test file of WikiText-2 (raw):
 
 ```bash
-PY=/home/agents/graph-venv/bin/python
-REF=/srv/storage14/coordinator-data/models/Muse-Glimmer-1.5-30B-Uncensored
-OUT=/srv/storage14/coordinator-data/muse-kld && mkdir -p $OUT
+PY=python3
+REF=~/models/Muse-Glimmer-1.5-30B-Uncensored
+OUT=~/muse-kld && mkdir -p $OUT
 
-cp /srv/storage14/coordinator-data/models/inkling-2-mini/wiki.test.raw $OUT/wiki.txt
-git show 3cdce511:src/text/tokenizer.cpp > $OUT/code.txt
-git show 3cdce511:src/text/jinja.cpp >> $OUT/code.txt
+cp wiki.test.raw $OUT/wiki.txt
+cat src/text/tokenizer.cpp src/text/jinja.cpp > $OUT/code.txt
 $PY - > $OUT/math.txt <<'PYEOF'
 import ast, glob, os, sympy
 d = os.path.dirname(sympy.__file__)
@@ -71,7 +70,7 @@ for s in code math wiki; do $PY scripts/muse_kld.py tokens --model $REF --text $
 $PY scripts/muse_kld.py tokens --model $REF --text $OUT/wiki.txt --chunks 1 --ctx 4096 --out $OUT/long.tok
 ```
 
-The math set is the docstrings of SymPy, which is already on desktop. `long` is one chunk of 4,096 ids: the sliding
+The math set is the docstrings of SymPy. The results above used an older state of the two code files. `long` is one chunk of 4,096 ids: the sliding
 window is 2,048, so the 512-id chunks never reach it.
 
 ## 2. Make the reference

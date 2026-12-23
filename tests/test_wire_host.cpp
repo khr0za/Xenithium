@@ -666,7 +666,7 @@ bool two_slice_int8_rs_ag() {
   return true;
 }
 
-// Verify P11-C: 2-hop TP8 inbox + 4-slot OctDma recover fold=32 (4,096 rows in 1 call) inside the
+// Verify 2-hop TP8 inbox + 4-slot OctDma recover fold=32 (4,096 rows in 1 call) inside the
 // existing v6p9 stream budget, 8-slice 4-slot streaming ring matches 1-slice bit-for-bit across
 // R=2048/4096 (BF16/FP32/INT8) with zero slot-reuse hazard, and active_tokens trims tail padding.
 bool prefill_pipe_4k() {
@@ -833,7 +833,7 @@ bool prefill_pipe_4k() {
       }
     }
   }
-  std::printf("TP8 P11-C fold=32 4K single-pass (22.5 MiB/fold, 720 MiB) + 8-slice 4-slot ring + live_tokens passed\n");
+  std::printf("TP8 fold=32 4K single-pass (22.5 MiB/fold, 720 MiB) + 8-slice 4-slot ring + live_tokens passed\n");
   return true;
 }
 
@@ -1010,7 +1010,7 @@ bool replay(int layers, Format format, bool rs) {
   }
   return true;
 }
-// Verify P13-C: fused striped decode RS + SLM token-peak INT8 quantisation across R=1..16 (and R=32, 64),
+// Verify fused striped decode RS + SLM token-peak INT8 quantisation across R=1..16 (and R=32, 64),
 // H=4096/5120, Hop1_BF16=0/1, dense (MoeRows==0) and MoE (MoeRows>0), plus recorded step-graph replay safety.
 bool fused_decode_rs_i8() {
   namespace k = xenithium::kernels;
@@ -1274,11 +1274,11 @@ bool fused_decode_rs_i8() {
       }
     }
   }
-  std::printf("TP8 P13-C fused decode RS+INT8 (R=1..16,32,64, H=4096/5120, dense+MoE, graph replay) passed, max_socket_delta=0\n");
+  std::printf("TP8 fused decode RS+INT8 (R=1..16,32,64, H=4096/5120, dense+MoE, graph replay) passed, max_socket_delta=0\n");
   return true;
 }
 
-// Verify P14-E: multi-slice OctRsTakeSliceI8K ring bit-exactness across fold=2..32 and R=512..8192,
+// Verify multi-slice OctRsTakeSliceI8K ring bit-exactness across fold=2..32 and R=512..8192,
 // 4-slot Copy-Engine slice pipeline ordering (init_submit=min(nslices,4), reuse k+3 after WaitAdd(k)),
 // and fused striped prefill AG + mhc_post_pre (gather_take_stripe_128 + single_pass_row_block) bit-exactness.
 bool p14e_prefill_ring_and_fused_mhc() {
@@ -1553,12 +1553,12 @@ bool p14e_prefill_ring_and_fused_mhc() {
     if (res_fuse != res_sep || x_fuse != x_sep) return false;
   }
 
-  std::printf("TP8 P14-E multi-slice OctRsTakeSliceI8K ring (fold=2..32, R=512..8192) and fused striped AG+mHC passed\n");
+  std::printf("TP8 multi-slice OctRsTakeSliceI8K ring (fold=2..32, R=512..8192) and fused striped AG+mHC passed\n");
   return true;
 }
 
-// The words of the all-gather and of Hop 1 in a card's inbox. Decode sums keep a word for each value: c0fdb693 packed
-// them too, and xenithium-test-wire lost all eight cards at 9 rows. This checks the layout, not the GPU kernels.
+// The words of the all-gather and of Hop 1 in a card's inbox. Decode sums keep a word for each value: with those packed
+// too, xenithium-test-wire lost all eight cards at 9 rows. This checks the layout, not the GPU kernels.
 bool p27_prompt_slice_layout() {
   namespace k = xenithium::kernels;
   namespace mail = k::mail;
@@ -1645,7 +1645,7 @@ bool p27_prompt_slice_layout() {
   return true;
 }
 
-// Verify P15-E: 32-core wide OctReduceScatterI8WideK (R=2..16, H=4096/5120, uninitialized scratch tolerance,
+// Verify 32-core wide OctReduceScatterI8WideK (R=2..16, H=4096/5120, uninitialized scratch tolerance,
 // self-resetting sent[60..61] graph replay), TP8 striped decode OctDmaRsAgMhcPostPreMpkK (R=2..16),
 // and TP4 QuadReduceMhcPostPreMpkK (R=1..16) bit-exact parity and deadlock-free concurrency bounds.
 bool p15e_wide_rs_and_decode_wire_mhc_mpk() {
@@ -1873,11 +1873,11 @@ bool p15e_wide_rs_and_decode_wire_mhc_mpk() {
     }
   }
 
-  std::printf("TP4/TP8 P15-E wide OctReduceScatterI8WideK and fused decode Wire+mHC MPK (R=1..16, H=4096/5120) passed\n");
+  std::printf("TP4/TP8 wide OctReduceScatterI8WideK and fused decode Wire+mHC MPK (R=1..16, H=4096/5120) passed\n");
   return true;
 }
 
-// Verify P17-A: Copy-Engine intra-socket RS+AG for TP8 prefill (8-slice 4-slot ring + dual-parity M0/M1),
+// Verify Copy-Engine intra-socket RS+AG for TP8 prefill (8-slice 4-slot ring + dual-parity M0/M1),
 // TP4 prefill CE BF16/FP32 RS+AG (15,360 B/tok vs 30,720 B/tok), 64 B flag isolation, Hop-3 backoff cuts,
 // and eager OctDmaRsAgMhcPostPreMpkK sent[62] copy-completion mirror across wraparound.
 bool p17a_ce_intra_socket_and_decode_hooks() {
@@ -2218,11 +2218,11 @@ bool p17a_ce_intra_socket_and_decode_hooks() {
     if (!hop3::ready(copy_done, epoch)) return false;
   }
 
-  std::printf("TP8/TP4 P17-A Copy-Engine intra-socket RS+AG (15,360 B/tok), dual-parity, and eager MPK mirror passed\n");
+  std::printf("TP8/TP4 Copy-Engine intra-socket RS+AG (15,360 B/tok), dual-parity, and eager MPK mirror passed\n");
   return true;
 }
 
-// Verify P18-C1: Decode Copy-Engine intra-socket RS+AG (kQuadCeMinRows=12 TP4, kOctDecodeCeMinRows=16 TP8),
+// Verify Decode Copy-Engine intra-socket RS+AG (kQuadCeMinRows=12 TP4, kOctDecodeCeMinRows=16 TP8),
 // kWideRsMaxTokens=64 lifted MPK/wide-RS bounds, dedicated 2,880 KiB/card dec_recv (0 quad.inbox pollution),
 // disjoint 8 KiB graph-mode flags & device counters, and bit-exact TP8/TP4 + OctCeAgMhcPostPreMpkK parity at R=8..32.
 bool p18c1_decode_ce_and_r32_mpk() {
@@ -2466,7 +2466,7 @@ bool p18c1_decode_ce_and_r32_mpk() {
       if (inbox_sentinel[r] != k::kPairMailEmpty) return false;
   }
 
-  std::printf("TP8/TP4 P18-C1 decode CE (R>=12 TP4, R>=16 TP8), R=32 MPK bounds, and StepGraph replay passed\n");
+  std::printf("TP8/TP4 decode CE (R>=12 TP4, R>=16 TP8), R=32 MPK bounds, and StepGraph replay passed\n");
   return true;
 }
 }  // namespace
@@ -2485,15 +2485,15 @@ int main() {
     return 1;
   }
   if (!prefill_pipe_4k()) {
-    std::fprintf(stderr, "Hop 3 P11-C 4K single-pass fold=32 or 8-slice streaming ring failed\n");
+    std::fprintf(stderr, "Hop 3 4K single-pass fold=32 or 8-slice streaming ring failed\n");
     return 1;
   }
   if (!fused_decode_rs_i8()) {
-    std::fprintf(stderr, "Hop 3 P13-C fused decode RS+INT8 parity or graph-recording check failed\n");
+    std::fprintf(stderr, "Hop 3 fused decode RS+INT8 parity or graph-recording check failed\n");
     return 1;
   }
   if (!p14e_prefill_ring_and_fused_mhc()) {
-    std::fprintf(stderr, "Hop 3 P14-E multi-slice ring or fused striped AG+mHC check failed\n");
+    std::fprintf(stderr, "Hop 3 multi-slice ring or fused striped AG+mHC check failed\n");
     return 1;
   }
   if (!p27_prompt_slice_layout()) {
@@ -2501,15 +2501,15 @@ int main() {
     return 1;
   }
   if (!p15e_wide_rs_and_decode_wire_mhc_mpk()) {
-    std::fprintf(stderr, "Hop 3 P15-E wide RS+INT8 or fused decode Wire+mHC MPK check failed\n");
+    std::fprintf(stderr, "Hop 3 wide RS+INT8 or fused decode Wire+mHC MPK check failed\n");
     return 1;
   }
   if (!p17a_ce_intra_socket_and_decode_hooks()) {
-    std::fprintf(stderr, "Hop 3 P17-A Copy-Engine intra-socket RS+AG or decode hook check failed\n");
+    std::fprintf(stderr, "Hop 3 Copy-Engine intra-socket RS+AG or decode hook check failed\n");
     return 1;
   }
   if (!p18c1_decode_ce_and_r32_mpk()) {
-    std::fprintf(stderr, "Hop 3 P18-C1 decode CE intra-socket or R=32 MPK check failed\n");
+    std::fprintf(stderr, "Hop 3 decode CE intra-socket or R=32 MPK check failed\n");
     return 1;
   }
   if (!quad()) {

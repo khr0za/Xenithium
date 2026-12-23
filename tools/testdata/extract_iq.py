@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Extract GLM-5.3-Flash IQ expert bytes and gguf-py reference values for the moe-iq tests (tests/test_moe_iq_host.cpp).
 # Reads the GGUF shards with plain seek + read (no mmap, no GGUFReader). Reads only the headers and the bytes of the
-# chosen experts. Port lead rules: it stops when MemAvailable < 30 GiB and when a run would read more than 2 GB.
+# chosen experts. It stops when MemAvailable < 30 GiB and when a run would read more than 2 GB.
 # The expert types come from the file (UD-IQ2_XXS: iq2_xxs / iq2_s gate and up, iq3_xxs / iq4_xs down. UD-IQ4_XS:
 # iq3_s / iq4_xs gate and up, iq4_xs / q6_K down).
 #
@@ -18,7 +18,7 @@
 #                      (each row 4096), down rows 0-63, down rows 4000-4095 (each row 2048).
 #   L{LL}.x            fp32 x [32][4096]: z ~ N(0, 1) (seed 1234, the same z for all layers) times blk.L.ffn_norm.weight
 #                      (a normalised hidden state has RMS 1 before the norm weight). SWAP POINT: replace with the
-#                      golden FFN-norm output of layer L ([rows][4096] fp32) when the port lead's golden data exists.
+#                      golden FFN-norm output of layer L ([rows][4096] fp32) when golden data exists.
 #   index.json         the same facts for humans and Python.
 import argparse
 import json
@@ -127,7 +127,7 @@ def mem_available_gib():
     return 0.0
 
 
-MAX_READ = 2 << 30  # port lead rule: at most 2 GB of tensor data for each run
+MAX_READ = 2 << 30  # at most 2 GB of tensor data for each run
 
 
 def read_at(path, off, n, stats):
@@ -149,7 +149,7 @@ def raw(a):
     if not shards:
         sys.exit("%s: no .gguf file" % a.gguf)
     ma = mem_available_gib()
-    if ma < 30.0:  # port lead rule: GGUF reads only with MemAvailable >= 30 GiB
+    if ma < 30.0:  # GGUF reads only with MemAvailable >= 30 GiB
         sys.exit("MemAvailable %.1f GiB < 30 GiB: stop" % ma)
     print("MemAvailable %.1f GiB" % ma)
     os.makedirs(a.out, exist_ok=True)

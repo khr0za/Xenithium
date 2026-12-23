@@ -24,7 +24,7 @@
 //      1,680 B), card c's rows start at c x (rows x part) of the expert's down data, and they are the map's bytes. An
 //      exchange and its reverse (an expert comes back from the extent that back_fill wrote) give the map's bytes, and no
 //      read reaches the drive. =0: the same with the GGUF row stride. (Pack 1's cards share super-blocks: never packed.)
-// The folder: XEN_TEST_DIR, else /srv/data when it can be written (tmpfs refuses O_DIRECT: the store then reads
+// The folder: XEN_TEST_DIR, else /var/tmp when it can be written (tmpfs refuses O_DIRECT: the store then reads
 // buffered, and the test prints that), else /tmp.
 #include <unistd.h>
 
@@ -481,7 +481,7 @@ void test_off(const std::string &dir, uint64_t slot_bytes) {
 
 int main() {
   const char *env = std::getenv("XEN_TEST_DIR");
-  const std::string base = env != nullptr && *env ? env : ::access("/srv/data", W_OK) == 0 ? "/srv/data" : "/tmp";
+  const std::string base = env != nullptr && *env ? env : ::access("/var/tmp", W_OK) == 0 ? "/var/tmp" : "/tmp";
   std::string tmpl = base + "/iq-direct-test-XXXXXX";
   if (::mkdtemp(tmpl.data()) == nullptr) {
     std::printf("[FAIL] mkdtemp in %s\n", base.c_str());

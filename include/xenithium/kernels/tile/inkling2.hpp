@@ -20,9 +20,10 @@
 //     [64-byte head: FP32 {s_gate, s_up, s_down, 0, ...} (Q8_0: 1, 1, 1)]
 //     [gate: F rows of E][up: F rows of E][down: E rows of F], padded to a multiple of 64 bytes.
 //     gate at kI2ExpertHead, up at kI2ExpertHead + F x row_bytes(E), down at kI2ExpertHead + 2 F x row_bytes(E).
-//   A half-open range [f0, f1) of the F intermediate channels (the TP2 shard, Step 4) packs alone as an expert of
+//   A half-open range [f0, f1) of the F intermediate channels (the TP2 shard) packs alone as an expert of
 //   F' = f1 - f0: gate / up rows [f0, f1) and columns [f0, f1) of every down row. f0 and f1 are multiples of 64
 //   (NVFP4) or 32 (Q8_0): 576 is both.
+// Parts derived from Basalt (https://github.com/jesdga95/basalt), MIT License, Copyright (c) 2026 Jesús Gulfo.
 #pragma once
 
 #include <bit>

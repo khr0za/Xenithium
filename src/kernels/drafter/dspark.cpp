@@ -1,4 +1,5 @@
 // Xenithium · the DSpark drafter's kernels (xenithium/kernels/drafter/dspark.hpp): the CPU reference, then the B70 launchers.
+// Parts derived from Basalt (https://github.com/jesdga95/basalt), MIT License, Copyright (c) 2026 Jesús Gulfo.
 #include "xenithium/kernels/drafter/dspark.hpp"
 
 #include <algorithm>
@@ -1061,7 +1062,7 @@ sycl::event head_rescore_pick(sycl::queue &q, const DsHeadDev &hd, const float2_
       sycl::group_barrier(g);
       Best b{ninf, std::numeric_limits<int32_t>::max()};
       for (int c = t; c < n; c += kPickItems) b = better(b, {ex[c], static_cast<int32_t>(static_cast<int64_t>(list[c] & 31) * a.tiles + (list[c] >> 5))});
-      const Best best = group_best(g, b);   // every item holds the pick (Basalt ee91017: never a stale *prev)
+      const Best best = group_best(g, b);   // every item holds the pick (never a stale *prev)
       float s = 0.f;
       for (int64_t tl = t; tl < a.tiles; tl += kPickItems)
         if (part[tl].y() > 0.f) s += part[tl].y() * sycl::exp(part[tl].x() - best.v);

@@ -375,6 +375,6 @@ case $cmd in
   open) open_browser ;;
   run) run_foreground "$@" ;;
   stop-server) stop_server "$@" ;;
-  help|-h|--help) sed -n '2,19p' "$0" ;;
+  help|-h|--help) sed -n '3,20p' "$0" ;;
   *) die "unknown command '$cmd' (start, stop, restart, status, token, logs, open, run, stop-server, help)" ;;
 esac

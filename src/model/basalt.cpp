@@ -1,4 +1,5 @@
 // The .basalt container reader (xenithium/model/basalt.hpp).
+// Parts derived from Basalt (https://github.com/jesdga95/basalt), MIT License, Copyright (c) 2026 Jesús Gulfo.
 #include "xenithium/model/basalt.hpp"
 
 #include <fcntl.h>

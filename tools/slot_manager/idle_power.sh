@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # idle_power.sh on|off <cards>            cards: 0-7, or a list such as 1,2
 # idle_power.sh status <cards> [seconds]  settings, and the watts over that time (default 10)
-# "on" lets an unused card fall to about 6 W: power/control=on, ASPM L1 on its three links, forcewake_all one time. IDLE_POWER.md has the tests.
+# "on" lets an unused card fall to about 6 W: power/control=on, ASPM L1 on its three links, forcewake_all one time.
 # "off" puts the saved values back. A card that a process has open is not changed (exit 3). A wrong read-back restores the card (exit 2).
 [ "$EUID" = 0 ] || exec sudo -n "$0" "$@"
 set -u

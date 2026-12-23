@@ -33,7 +33,7 @@ scripts/docker.sh build              # or the image (it reports v0.2.0)
 
 1. Run the gates on the release commit (`scripts/test.sh` with the cards free: host and GPU). Nothing runs them after
    the tag: GitHub's machines have no Arc cards.
-2. Merge it to `master` and push.
+2. Merge it to `main` and push.
 3. Write the release's text to a file (Markdown: a line on what the release is, then a few points in plain words,
    with commit hashes where they help), then tag and push:
 
@@ -44,7 +44,7 @@ scripts/docker.sh build              # or the image (it reports v0.2.0)
 
    `--cleanup=verbatim` keeps the text as written (without it git drops the lines that start with `#`, the Markdown
    headings).
-4. The tag starts `.github/workflows/release.yml`: it checks the tag (`vX.Y.Z`, annotated with a message, on `master`
+4. The tag starts `.github/workflows/release.yml`: it checks the tag (`vX.Y.Z`, annotated with a message, on `main`
    or a `release/*` branch) and publishes the GitHub Release with the tag's message as its text, marked latest when it
    is the highest version. It builds nothing and takes about a minute; follow it under the Actions tab.
 
@@ -58,3 +58,5 @@ git tag -a v0.2.1 --cleanup=verbatim -F notes.md && git push origin v0.2.1   # s
 
 If the workflow refuses the tag, nothing is published: delete it (`git push origin :refs/tags/vX.Y.Z && git tag -d
 vX.Y.Z`), fix what it names, and tag again. A published tag is never moved.
+
+<!-- Changed by khr0za. -->

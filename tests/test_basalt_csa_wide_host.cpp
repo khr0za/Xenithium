@@ -1,5 +1,5 @@
-// Comprehensive host parity gate for Basalt Brief 3 (wide R=1..64 CSA verify, native 64-bit causal tree bitmask,
-// cross-row KV tile reuse) and Basalt Brief 5 (DeepSeek-V4.1 CSA FP8 E4M3 and FP4 E2M1 KV cache quantization).
+// Comprehensive host parity gate for wide CSA (R=1..64 verify, native 64-bit causal tree bitmask,
+// cross-row KV tile reuse) and for DeepSeek-V4.1's CSA FP8 E4M3 and FP4 E2M1 KV cache quantization.
 // Runs purely on host with zero GPU commands (compiled with -fsycl -fsycl-host-only to verify csa.hpp directly).
 #include <algorithm>
 #include <array>

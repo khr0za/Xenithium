@@ -651,7 +651,7 @@ std::string bench_command(const RunInfo &i, bool &rebuilt, std::vector<std::stri
 }
 
 // Where the engine's code is published (the clone step of "Run this yourself").
-constexpr std::string_view kRepoUrl = "https://github.com/khr0za/Xenithium";
+constexpr std::string_view kRepoUrl = "https://github.com/khr0za/blueshift";
 
 // "Run this yourself": the run repeated from a fresh machine, for someone who has never run the engine. Numbered steps,
 // each a short why, its commands (one copy button each) and what to look for: what is needed, the code at the run's
@@ -681,7 +681,7 @@ std::string rerun_html(const Run &run, const Settings &s) {
   // 1. the code at the run's revision
   const bool dirty = rev.size() > 6 && rev.compare(rev.size() - 6, 6, "-dirty") == 0;
   const std::string commit = dirty ? rev.substr(0, rev.size() - 6) : rev;
-  std::string clone = "git clone " + std::string(kRepoUrl) + "\ncd Xenithium";
+  std::string clone = "git clone " + std::string(kRepoUrl) + "\ncd blueshift";
   if (!commit.empty() && commit != "unknown") clone += "\ngit checkout " + shell_word(commit);
   std::string clone_after;
   if (commit.empty() || commit == "unknown") clone_after = "This run did not record its revision: you get the newest code, which may give other numbers.";
@@ -773,7 +773,7 @@ std::string rerun_html(const Run &run, const Settings &s) {
   bool rebuilt = false;
   std::vector<std::string> dropped;
   const std::string bench = bench_command(i, rebuilt, dropped);
-  std::string bench_after = "Run it in a second terminal, in the <code>Xenithium</code> folder, while the server is running";
+  std::string bench_after = "Run it in a second terminal, in the <code>blueshift</code> folder, while the server is running";
   if (i.seconds > 0) bench_after += ": this run took " + duration_text(i.seconds);
   bench_after += ". It talks to <code>http://127.0.0.1:8000/v1</code> unless <code>--url</code> says otherwise: change it if your server listens elsewhere.";
   if (rebuilt) bench_after += " This run did not record its command, so this one is rebuilt from its settings.";

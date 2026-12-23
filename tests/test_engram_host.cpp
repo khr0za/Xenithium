@@ -7,6 +7,7 @@
 //   XEN_DS_ROWS     the gguf-py rows file (default: tests/data/engram/iq4nl_rows.bin in the source tree)
 //   XEN_DS_GOLDEN   llama.cpp dump folder with INDEX.json, all stages (optional)
 //   XEN_DS_GOLDEN_IDS  llama.cpp dump folder with ids and rows only, e.g. 4 texts x ~200 tokens (optional)
+// Derived from ggml (llama.cpp), MIT License, Copyright (c) 2023-2026 The ggml authors.
 #include <sys/stat.h>
 #include <unistd.h>
 

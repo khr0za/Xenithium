@@ -1,4 +1,4 @@
-"""Stands in for xenithium-server in the tests and in mock_manager.py. It answers like the engine, with made-up text and speeds."""
+"""Stands in for blueshift-server in the tests and in mock_manager.py. It answers like the engine, with made-up text and speeds."""
 import json
 import os
 import random

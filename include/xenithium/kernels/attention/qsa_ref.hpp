@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · QSA constants, rotary table and the host reference (host-only: no SYCL). The
 // semantics are in qsa.hpp. Built with precise floating point (xenithium_pack): the rotary table
 // and the 8-bit KV codes must round like IEEE.

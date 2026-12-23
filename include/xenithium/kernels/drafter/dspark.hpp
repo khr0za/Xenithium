@@ -1,7 +1,7 @@
 // Xenithium · the DSpark drafter's own kernels for Inkling 2 Mini (the pack's `dspark.*` tensors).
 //
-// The math follows /srv/data/b70-inkling-design/blueprint.md, "DSpark block and target verification", and the private
-// Basalt reference (basalt-sm86-inkling b1d6885: src/models/inkling2/dspark.cpp, kernels/dspark.cu):
+// The math follows the Basalt engine (https://github.com/jesdga95/basalt: src/models/inkling2/dspark.cpp and its
+// kernels/dspark.cu):
 //   mix       f_j = gamma_j * RMS(sum_i coeff[j][i] tap_i), coeff = softmax(fuse_weight[j]) made in FP64, eps 1e-6.
 //   context   k = rope(k_ctx_norm * RMS_head(Wk_ctx f_j), p), v = Wv_ctx f_j for draft layer j = 0..2 (FP16 cells).
 //   block     8 rows at p..p+7, bidirectional over the block, layers 0 and 2 see [max(0, p - 1024), p), layer 1 sees [0, p).
@@ -11,6 +11,7 @@
 //             The pick is the lowest ID with the maximum, its confidence the exact softmax probability.
 // Every kernel has a CPU reference (the `_ref` functions) that builds without SYCL, for tests/test_dspark_host.cpp.
 // The SYCL / ESIMD launchers exist only when the compiler is a SYCL compiler (SYCL_LANGUAGE_VERSION).
+// Parts derived from Basalt (https://github.com/jesdga95/basalt), MIT License, Copyright (c) 2026 Jesús Gulfo.
 #pragma once
 
 #include <cstddef>
@@ -212,7 +213,7 @@ sycl::event markov_step(sycl::queue &q, const float *ctx_h, const float *ctx_f, 
 /// Exhaustive head logits into logits[n_vocab], a sub-group per row.
 sycl::event head_exact(sycl::queue &q, const DsHeadDev &hd, const float *h, const float *latent, float *logits);
 /// The pick over logits[n_vocab] in one work-group: lowest-ID argmax, its exact probability, and the pick's w1 row copied
-/// for the next step. Every work-item reads the pick from the group reduction, never from *prev (Basalt ee91017).
+/// for the next step. Every work-item reads the pick from the group reduction, never from *prev.
 sycl::event head_pick(sycl::queue &q, const float *logits, int64_t n_vocab, int32_t *prev, int32_t *ids, float *conf, int i,
                       const uint16_t *w1, uint16_t *w1_row);
 /// Int32 words per 32-value group of a screen activation record.
@@ -231,7 +232,7 @@ sycl::event head_screen_step(sycl::queue &q, const DsHeadDev &hd, const float *b
                              float2_t *cand, float2_t *part);
 /// Basalt px::collect + pick in one work-group: candidates within kScreenDelta of the best (over kScreenMaxCand: the best
 /// kScreenMaxCand by approximate score, radix-selected), rescored exactly, the lowest-ID exact best is the pick, its
-/// probability 1 / max(1, sum). All items copy the pick's w1 row from the group's reduction (Basalt ee91017).
+/// probability 1 / max(1, sum). All items copy the pick's w1 row from the group's reduction.
 sycl::event head_rescore_pick(sycl::queue &q, const DsHeadDev &hd, const float2_t *cand, const float2_t *part, const float *h,
                               const float *latent, int32_t *prev, int32_t *ids, float *conf, int i, const uint16_t *w1, uint16_t *w1_row);
 /// Once at load: F = H x out_w (BF16 [kWidth][kRank]) as Q8_0 and b_F = H x out_b, a work-group per vocabulary row.

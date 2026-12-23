@@ -1,3 +1,4 @@
+// Changed by khr0za.
 #include "xenithium/rt/device.hpp"
 
 #include <stdexcept>
@@ -13,7 +14,7 @@ sycl::device find_sycl_device(ze_device_handle_t target) {
       if (sycl::get_native<sycl::backend::ext_oneapi_level_zero>(dev) == target) return dev;
     }
   }
-  throw std::runtime_error("xenithium: no SYCL device matches the Level Zero device");
+  throw std::runtime_error("blueshift: no SYCL device matches the Level Zero device");
 }
 
 Device::Device(const l0::Loader &loader, size_t index) : index_(index) {

@@ -702,7 +702,7 @@ std::optional<json::Value> read_server_config(const Client &client) {
 std::optional<Run> run_from_json(std::string_view text, std::string &err) {
   json::Value root;
   if (!json::parse(text, root, &err)) return std::nullopt;
-  if (text_at(root, "tool") != "xenithium-bench") return err = "not a xenithium-bench run file", std::nullopt;
+  if (text_at(root, "tool") != "xenithium-bench") return err = "not a blueshift-bench run file", std::nullopt;
   if (static_cast<int>(number_at(root, "schema")) > kRunSchema) return err = "the run file is of a newer schema than this tool reads", std::nullopt;
   Run run;
   RunInfo &i = run.info;

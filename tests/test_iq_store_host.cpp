@@ -409,7 +409,7 @@ void test_cgroup_room() {
   CHECK(iq_cgroup_room(root.string(), "/none") == UINT64_MAX, "cgroup: no files = no limit");
   put("a/b", "memory.current", std::to_string(70 * G));
   CHECK(iq_cgroup_room(root.string(), "/a/b/c") == 0, "cgroup: a level over its limit gives 0");
-  // core5's slice (68.76 GiB limit): 70.58 GB in use, 37.80 GB of it inactive and 31.21 GB active file pages that exited
+  // A real slice (68.76 GiB limit): 70.58 GB in use, 37.80 GB of it inactive and 31.21 GB active file pages that exited
   // scopes left, above a clean 64 GiB / 68 GiB scope (1 GiB, half of it pages read once). The scope's own limit sets
   // the room (memory.current alone gave 3.0 GiB at the slice).
   constexpr uint64_t M = 1ull << 20, GB = 1000000000ull, slice = 68 * G + 778 * M;

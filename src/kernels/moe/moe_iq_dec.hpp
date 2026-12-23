@@ -1,6 +1,6 @@
 // Xenithium · GGUF expert decoders and shared MoE device dispatch.
 // DP4A and prefill decode super-blocks. Grouped decode gathers one DPAS group at a time.
-// Derived from ggml (llama.cpp), MIT License, Copyright (c) 2023-2024 The ggml authors.
+// Derived from ggml (llama.cpp), MIT License, Copyright (c) 2023-2026 The ggml authors.
 #pragma once
 
 #include "xenithium/arch/deepseek41/mxfp4_e8m0_palette.hpp"

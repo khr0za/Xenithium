@@ -1300,7 +1300,7 @@ void exchange() {
          "exchange: a limit over 8, a limit that is not a number, and a switch other than on|off are refused");
 }
 
-// P5-E (#50): U(R) MoE occupancy cost curve in DraftCostNNLS + global multi-slot draft budget allocation.
+// U(R) MoE occupancy cost curve in DraftCostNNLS + global multi-slot draft budget allocation.
 void p5e_moe_nnls_and_multi_slot_alloc() {
   const double u1 = d::DraftCostNNLS::moe_unique_experts(1);
   const double u8 = d::DraftCostNNLS::moe_unique_experts(8);
@@ -1309,7 +1309,7 @@ void p5e_moe_nnls_and_multi_slot_alloc() {
   const double u64_ref = 384.0 * (1.0 - std::pow(1.0 - 6.0 / 384.0, 64.0));
   expect(std::abs(u1 - 6.0) < 1e-12 && u8 > u1 && u32 > u8 && u64 > u32 &&
              std::abs(u64 - u64_ref) < 1e-9 && (u64 - u32) < (u32 - 0.0),
-         "P5-E U(R): exact concave MoE unique-expert occupancy curve across R=1..64");
+         "U(R): exact concave MoE unique-expert occupancy curve across R=1..64");
 
   // Exact 3-parameter NNLS fit on Battlemage MoE latency c(R) = c0 + c1*R + cu*U(R).
   d::DraftCostNNLS nnls(1.0);
@@ -1325,7 +1325,7 @@ void p5e_moe_nnls_and_multi_slot_alloc() {
   expect(nnls.calibrated() && nnls.moe_calibrated() &&
              std::abs(nnls.c0() - true_c0) < 1e-6 && std::abs(nnls.c1() - true_c1) < 1e-6 &&
              std::abs(nnls.cu() - true_cu) < 1e-6 && max_err < 1e-5,
-         "P5-E NNLS: exact 3-parameter recovery of c0 + c1*R + cu*U(R) across R=1..64");
+         "NNLS: exact 3-parameter recovery of c0 + c1*R + cu*U(R) across R=1..64");
 
   // Pure linear data keeps cu == 0 cleanly; adversarial inputs preserve c0, c1, cu >= 0.
   d::DraftCostNNLS lin(1.0);
@@ -1339,7 +1339,7 @@ void p5e_moe_nnls_and_multi_slot_alloc() {
   expect(std::abs(lin.c0() - 10.2) < 1e-6 && std::abs(lin.c1() - 0.45) < 1e-6 && lin.cu() <= 1e-9 &&
              neg.c0() > 0.0 && neg.c1() == 0.0 && neg.cu() == 0.0 &&
              pure_u.c0() <= 1e-6 && pure_u.c1() <= 1e-6 && std::abs(pure_u.cu() - 0.25) < 1e-6,
-         "P5-E NNLS: KKT non-negativity across pure linear, decreasing, and pure-U(R) regimes");
+         "NNLS: KKT non-negativity across pure linear, decreasing, and pure-U(R) regimes");
 
   // Global multi-slot budget allocation at B=16 with R <= 64: 4 hot SAM/code slots vs 12 cold slots.
   std::vector<d::SlotDraftDemand> demands;
@@ -1366,10 +1366,10 @@ void p5e_moe_nnls_and_multi_slot_alloc() {
              alloc.tokens_per_ms > unif_tps && alloc.tokens_per_ms > plain_tps &&
              alloc_coarse.total_rows <= alloc_coarse.bucket_rows && alloc_coarse.bucket_rows <= 64 &&
              alloc_coarse.bucket_rows == d::coarse_step_bucket(alloc_coarse.total_rows, 64),
-         "P5-E allocator: B=16 global water-filling favors hot slots over cold slots and beats uniform d=2 within R<=64");
+         "allocator: B=16 global water-filling favors hot slots over cold slots and beats uniform d=2 within R<=64");
 }
 
-// Fake 16-slot 64-row model supporting native zero-pad BatchWindow + slot=-1 masked tail (#49, #20).
+// Fake 16-slot 64-row model supporting native zero-pad BatchWindow + slot=-1 masked tail.
 struct WindowModel64 : MultiModel<16> {
   int64_t position(int slot) const { return pos[slot]; }
   int step_rows_cap() const { return d::kStepRowsCap; }
@@ -1484,7 +1484,7 @@ struct WindowModel64 : MultiModel<16> {
   }
 };
 
-// P5-E (#49, #20, 64-row sizing): zero-pad heterogeneous BatchWindow, slot=-1 tail masking, and 64-row B=16 steps.
+// 64-row sizing: zero-pad heterogeneous BatchWindow, slot=-1 tail masking, and 64-row B=16 steps.
 void p5e_batch_window_tail_mask_and_64row() {
   // 1. Coarse bucket table properties across R = 1..64.
   std::vector<int> distinct_buckets;
@@ -1499,7 +1499,7 @@ void p5e_batch_window_tail_mask_and_64row() {
   expect(mono && distinct_buckets.size() <= 10 &&
              d::coarse_step_bucket(1, 64) == 1 && d::coarse_step_bucket(13, 64) == 16 &&
              d::coarse_step_bucket(42, 64) == 48 && d::coarse_step_bucket(64, 64) == 64,
-         "P5-E coarse buckets: R=1..64 maps monotonically to <= 10 coarse graph shapes");
+         "coarse buckets: R=1..64 maps monotonically to <= 10 coarse graph shapes");
 
   // 2. Zero-pad heterogeneous BatchWindow packing + slot=-1 tail safety + exact picks/logits/rollback.
   WindowModel64 wm;
@@ -1547,13 +1547,13 @@ void p5e_batch_window_tail_mask_and_64row() {
     window_ok &= (wm.pos[s] == 10 + s + keep);
   }
   expect(window_ok,
-         "P5-E BatchWindow: B=16 heterogeneous [6..1] packs 50 rows into 1 coarse 64-row window with 14 safe slot=-1 tail rows");
+         "BatchWindow: B=16 heterogeneous [6..1] packs 50 rows into 1 coarse 64-row window with 14 safe slot=-1 tail rows");
 
   // 3. Full 64-row B=16 multi-slot step (16 x 4 = 64 rows, 0 masked tail rows) + 64-row StepAdapter sizing.
   WindowModel64 wm64;
   d::StepAdapter<WindowModel64> a64(wm64, 128, {.varlen = 1, .coarse_buckets = 1});
   expect(a64.step_rows_at(8) == 48 && a64.step_rows_at(16) == 64 && a64.unequal_classes(),
-         "P5-E 64-row sizing: StepAdapter exposes 48 rows at B=8 and full 64 rows at B=16 when step_rows_cap=64");
+         "64-row sizing: StepAdapter exposes 48 rows at B=8 and full 64 rows at B=16 when step_rows_cap=64");
 
   std::vector<core::StepModel::SpecSeg> segs64;
   std::vector<std::vector<int32_t>> in64(16), ref64(16);
@@ -1573,7 +1573,7 @@ void p5e_batch_window_tail_mask_and_64row() {
   for (int s = 0; s < 16; ++s)
     for (int j = 0; j < 4; ++j)
       full64_ok &= (picks64[static_cast<size_t>(s * 4 + j)] == ref64[s][static_cast<size_t>(j + 1)]);
-  expect(full64_ok, "P5-E 64-row step: 16 x 4 = 64 active rows execute in one single unsplit window with exact picks");
+  expect(full64_ok, "64-row step: 16 x 4 = 64 active rows execute in one single unsplit window with exact picks");
 
   // 4. End-to-end B=16 BatchEngine over 64-row WindowModel64 with mixed acceptance.
   WindowModel64 eng_m;
@@ -1599,7 +1599,7 @@ void p5e_batch_window_tail_mask_and_64row() {
   for (int i = 0; i < 16; ++i)
     e2e_ok &= (sink.fin[static_cast<uint64_t>(i + 1)] == core::Finish::length &&
                sink.toks[static_cast<uint64_t>(i + 1)] == want_toks[i]);
-  expect(e2e_ok, "P5-E BatchEngine B=16: 64-row zero-pad heterogeneous decode matches solo references bit-for-bit");
+  expect(e2e_ok, "BatchEngine B=16: 64-row zero-pad heterogeneous decode matches solo references bit-for-bit");
 
   // 5. check_options 64-row auto-sizing for multi-slot DSpark vs 32-row default compatibility.
   char tmp[] = "dspark64-XXXXXX";
@@ -1625,10 +1625,10 @@ void p5e_batch_window_tail_mask_and_64row() {
                       d::check_options(o_b16_spark).step_rows == 64 &&
                       d::check_options(o_b16_explicit32).step_rows == 32;
   std::filesystem::remove_all(tmp);
-  expect(opt_ok, "P5-E options: B=8/16 DSpark auto-sizes step_rows to 64 while bare/B<=4/explicit-32 preserve 32");
+  expect(opt_ok, "options: B=8/16 DSpark auto-sizes step_rows to 64 while bare/B<=4/explicit-32 preserve 32");
 }
 
-// P7-B: StepAdapter draft_sampling bridge, candidate-tile logits_cands (zero full-vocab copy),
+// StepAdapter draft_sampling bridge, candidate-tile logits_cands (zero full-vocab copy),
 // exact stochastic rejection in serve.hpp, and R=64 EcoSpec native tree width.
 void p7b_stochastic_rejection_and_cands() {
   struct CandsModel64 : WindowModel64 {
@@ -1701,7 +1701,7 @@ void p7b_stochastic_rejection_and_cands() {
   CandsModel64 cm;
   d::StepAdapter<CandsModel64> a(cm, 128, {.tree = 64, .tree_seqs = 1, .varlen = 1, .coarse_buckets = 1});
   expect(a.cand_tiles() == 32 && a.step_rows_at(1) == 64 && a.seg_rows_max() == 64,
-         "P7-B StepAdapter: exposes cand_tiles=32 and R=64 EcoSpec native tree capacity");
+         "StepAdapter: exposes cand_tiles=32 and R=64 EcoSpec native tree capacity");
 
   a.begin(0);
   a.draft_sampling(0, 0x123456789ull, 42ull, 1.0f / 0.7f);
@@ -1709,7 +1709,7 @@ void p7b_stochastic_rejection_and_cands() {
   expect(cm.last_samp_slot == 0 && cm.last_samp_key == 0x123456789ull && cm.last_samp_pos == 42ull &&
              std::fabs(cm.last_samp_inv_t - (1.0f / 0.7f)) < 1e-6f && tls_sp.seed == 0x123456789ull &&
              tls_sp.pos == 42ull && std::fabs(tls_sp.inv_temp - (1.0f / 0.7f)) < 1e-6f,
-         "P7-B StepAdapter: draft_sampling forwards coupled Gumbel params to DSparkGpu TLS bridge and model");
+         "StepAdapter: draft_sampling forwards coupled Gumbel params to DSparkGpu TLS bridge and model");
 
   // Candidate-tile logits_cands through StepAdapter avoids full-vocab logits() completely.
   const auto pr = prompt_of(9, 12);
@@ -1726,7 +1726,7 @@ void p7b_stochastic_rejection_and_cands() {
   a.accept({{static_cast<int>(rej_cands.path.size()), rej_cands.emitted.data(), 0, nullptr}});
   expect(cm.cand_calls > 0 && cm.full_logits_calls == fl0 && !rej_cands.emitted.empty() &&
              rej_cands.emitted[0] >= 0 && rej_cands.emitted[0] < kVocab,
-         "P7-B StepAdapter: verify_rejection_cands runs exact stochastic rejection with zero full-vocab logits copy");
+         "StepAdapter: verify_rejection_cands runs exact stochastic rejection with zero full-vocab logits copy");
 
   // Full BatchEngine sampled run (T=1.0, top_k=16) uses logits_cands exclusively during decode.
   CandsModel64 em;
@@ -1746,7 +1746,7 @@ void p7b_stochastic_rejection_and_cands() {
   engine.stop();
   expect(done && sink.fin[1] == core::Finish::length && sink.toks[1].size() == 12 &&
              em.cand_calls > 0 && em.full_logits_calls == 1 && em.errors == 0,
-         "P7-B BatchEngine: T=1.0 top_k=16 decode uses StepAdapter::logits_cands with zero decode full-vocab copy");
+         "BatchEngine: T=1.0 top_k=16 decode uses StepAdapter::logits_cands with zero decode full-vocab copy");
 }
 
 }  // namespace

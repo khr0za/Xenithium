@@ -1,3 +1,4 @@
+// Derived from ggml (llama.cpp), MIT License, Copyright (c) 2023-2026 The ggml authors.
 #include "dspark_weights.hpp"
 
 #include <algorithm>

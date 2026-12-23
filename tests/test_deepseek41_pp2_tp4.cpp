@@ -1305,7 +1305,7 @@ void p14c_dspark_ep2_vram_and_pp2_b1_overlap() {
     }
     check(collects == 6, "Carry destructor drains pending B=1 pre-draft");
   }
-  std::puts("P14-C EP2xTP4 DSpark VRAM reclaim (+1.13/+1.28 GiB/card), split parity, and PP2 B=1 async pre-draft PASS");
+  std::puts("EP2xTP4 DSpark VRAM reclaim (+1.13/+1.28 GiB/card), split parity, and PP2 B=1 async pre-draft PASS");
 }
 
 void p15b_pp2_b1_pearl_overlap() {
@@ -1323,19 +1323,19 @@ void p15b_pp2_b1_pearl_overlap() {
     const auto c4 = pp::build_linear_pearl_candidates(tok4, 4, &last, true, 5, kVocab, true);
     check(c4.size() == 4 && c4[0].anchor == 104 && !c4[0].shifted_leaf && c4[0].expected_keep == 4 &&
               c4[1].anchor == 201 && c4[2].anchor == 202 && c4[3].anchor == 203,
-          "P15-B linear direct lookahead + alternates");
+          "linear direct lookahead + alternates");
 
     // Case B: Full k=5 verified (rlen=6): cand[0] is shifted leaf 105 + 5 alternates (6 * 5 = 30 <= 32 rows).
     const int32_t tok6[6] = {100, 101, 102, 103, 104, 105};
     const auto c6 = pp::build_linear_pearl_candidates(tok6, 6, &last, true, 5, kVocab, true);
     check(c6.size() == 6 && c6[0].anchor == 105 && c6[0].shifted_leaf && c6[0].expected_keep == 6 &&
               c6[1].anchor == 201 && c6[5].anchor == 205,
-          "P15-B linear shifted leaf + 5 alternates");
+          "linear shifted leaf + 5 alternates");
 
     // Case C: allow_multi == false (catching up committed < p0) restricts to 1 candidate (zero duplicate commits).
     const auto c1 = pp::build_linear_pearl_candidates(tok6, 6, &last, true, 5, kVocab, false);
     check(c1.size() == 1 && c1[0].anchor == 105 && c1[0].shifted_leaf,
-          "P15-B allow_multi=false emits single candidate");
+          "allow_multi=false emits single candidate");
 
     // Match logic: shifted full-accept hit, alternate hit, and miss.
     std::vector<d::DraftRow> p1_rows(6);
@@ -1347,16 +1347,16 @@ void p15b_pp2_b1_pearl_overlap() {
     const auto hit_full = pp::match_linear_pearl_hit(c6, p1_rows, 6, 6, 106);
     check(hit_full.hit && hit_full.full_p2 && hit_full.row.ids == std::vector<int32_t>{107, 108, 109, 110} &&
               hit_full.row.alternate == std::vector<int32_t>{307, 308, 309, 310},
-          "P15-B shifted full-accept match slices ids/alt/conf cleanly");
+          "shifted full-accept match slices ids/alt/conf cleanly");
     const auto p2_toks = pp::build_p2_tokens(c6[0], p1_rows[0], 5, 0.02f, kVocab);
     check(p2_toks == std::vector<int32_t>{106, 107, 108, 109},
-          "P15-B build_p2_tokens applies confidence cutoff cleanly");
+          "build_p2_tokens applies confidence cutoff cleanly");
 
     const auto hit_alt = pp::match_linear_pearl_hit(c6, p1_rows, 6, 3, 203);
     check(hit_alt.hit && !hit_alt.full_p2 && hit_alt.row.ids.size() == 5 && hit_alt.row.ids[0] == 403,
-          "P15-B runner-up alternate hit");
+          "runner-up alternate hit");
     const auto miss = pp::match_linear_pearl_hit(c6, p1_rows, 6, 2, 9999);
-    check(!miss.hit && !miss.full_p2, "P15-B miss returns clean empty hit");
+    check(!miss.hit && !miss.full_p2, "miss returns clean empty hit");
   }
 
   // 2. Beam-tree PEARL planner (pruned child direct anchor + M=4 top-4 subtree re-rooting).
@@ -1383,32 +1383,32 @@ void p15b_pp2_b1_pearl_overlap() {
     const auto plan_trim = pp::plan_beam_pearl(trim_mask, trim_tok, &raw, true, kVocab);
     check(plan_trim.valid && plan_trim.leaf_row == 3 && plan_trim.leaf_depth == 3 &&
               plan_trim.submit_anchor == 50 && plan_trim.direct_anchor == 50,
-          "P15-B trimmed beam tree selects pruned Beam-0 child as direct anchor");
+          "trimmed beam tree selects pruned Beam-0 child as direct anchor");
 
     // Case B: Full verify tree reaches leaf 5(60) with no pruned child -> reroot mode anchored at 60.
     const auto plan_full = pp::plan_beam_pearl(raw.mask, raw.ids, &raw, true, kVocab);
     check(plan_full.valid && plan_full.leaf_row == 5 && plan_full.leaf_depth == 5 &&
               plan_full.submit_anchor == 60 && plan_full.direct_anchor == -1,
-          "P15-B full beam tree selects leaf token for top-4 subtree re-root");
+          "full beam tree selects leaf token for top-4 subtree re-root");
 
     // Re-root raw tree on Beam-0 child 20 (5 nodes) and Beam-1 child 21 (4 nodes), and reject stub < 4.
     d::spark::MarkovBeamTree sub0{}, sub1{}, stub{};
     check(pp::reroot_beam_tree(raw, 20, 4, sub0) && sub0.count == 5 && sub0.ids[0] == 20 && sub0.ids[4] == 60 &&
               sub0.parent[0] == -1 && sub0.parent[1] == 0 && sub0.parent[4] == 3 && sub0.mask.rows == 5 &&
               sub0.mask.max_depth == 4 && sub0.mask.depth[4] == 4,
-          "P15-B reroot_beam_tree extracts exact Beam-0 subtree with valid NativeTreeMask");
+          "reroot_beam_tree extracts exact Beam-0 subtree with valid NativeTreeMask");
     check(pp::reroot_beam_tree(raw, 21, 4, sub1) && sub1.count == 4 && sub1.ids[0] == 21 && sub1.ids[3] == 51 &&
               sub1.parent[0] == -1 && sub1.parent[3] == 2 && sub1.mask.max_depth == 3,
-          "P15-B reroot_beam_tree extracts exact Beam-1 alternate subtree");
+          "reroot_beam_tree extracts exact Beam-1 alternate subtree");
     check(!pp::reroot_beam_tree(raw, 21, 5, stub) && stub.count == 0,
-          "P15-B reroot_beam_tree rejects subtrees smaller than min_nodes");
+          "reroot_beam_tree rejects subtrees smaller than min_nodes");
 
     // Exact greedy_tree_accept_path on Beam-1 branch (0 -> 4 -> 5).
     const int32_t picks[6] = {21, 99, 99, 99, 31, 77};
     int path[d::NativeTreeMask::kMaxNodes]{};
     const int klen = pp::greedy_tree_accept_path(trim_mask, trim_tok, picks, path);
     check(klen == 3 && path[0] == 0 && path[1] == 4 && path[2] == 5,
-          "P15-B greedy_tree_accept_path walks exact matching branch");
+          "greedy_tree_accept_path walks exact matching branch");
   }
 
   // 3. Carry::PearlB1 lifecycle: P1+P2 staging/commit/rollback, clear_prediction preservation, and PearlGate self-gating.
@@ -1425,30 +1425,30 @@ void p15b_pp2_b1_pearl_overlap() {
       hist0[0].insert(hist0[0].end(), next_toks, next_toks + 4);
       pos0[0] += 4;
     });
-    check(pos0[0] == 20 && hist0[0].size() == 20, "P15-B stage_single_slot restores Stage 0 pos and seq cleanly");
+    check(pos0[0] == 20 && hist0[0].size() == 20, "stage_single_slot restores Stage 0 pos and seq cleanly");
 
     // Arm P1 linear hit + P2 lookahead, serve draft via take_drafts, check P2 match + commit + rollback parity.
     carry.arm_b1_pearl_lin(0, 106, 20, 4, {{107, 108, 109}, {207, 208, 209}, {0.9f, 0.8f, 0.7f}});
     carry.pearl.arm_p2(0, 20, 1, true, 1, {106, 107, 108, 109});
-    check(carry.width == 5 && carry.b1_pending(), "P15-B arm_b1_pearl_lin sets width > 0 double-submit guard");
+    check(carry.width == 5 && carry.b1_pending(), "arm_b1_pearl_lin sets width > 0 double-submit guard");
     auto got = carry.take_drafts({0}, {106}, 3, pos1);
     check(got.size() == 1 && got[0].ids == std::vector<int32_t>{107, 108, 109} && carry.width == 0 &&
               carry.pearl.current_step_from_pearl && carry.pearl.last_lin_anchor == 106,
-          "P15-B take_drafts serves PEARL hit, clears width, marks current_step_from_pearl, and saves last_lin");
-    check(carry.pearl.matches_p2(0, 20, next_toks, 4, true, 1), "P15-B P2 exact token/pos/window match");
+          "take_drafts serves PEARL hit, clears width, marks current_step_from_pearl, and saves last_lin");
+    check(carry.pearl.matches_p2(0, 20, next_toks, 4, true, 1), "P2 exact token/pos/window match");
 
     // clear_prediction clears pending P2/lin/beam while preserving last_lin, gate, and current_step_from_pearl.
     carry.clear_prediction();
     check(!carry.pearl.p2_ready && !carry.pearl.lin_ready && carry.pearl.current_step_from_pearl &&
               carry.pearl.last_lin_anchor == 106,
-          "P15-B clear_prediction preserves cross-step PEARL metadata");
+          "clear_prediction preserves cross-step PEARL metadata");
 
     // Commit on P2 hit, then partial-accept rollback preserves first == second == history.size().
     pp::commit_single_slot(pos0, hist0, 0, next_toks, 4);
     pos1[0] += 4;
     pp::rollback(2, pos0[0], pos1[0], hist0[0]);
     check(pos0[0] == 22 && pos1[0] == 22 && hist0[0].size() == 22 && hist0[0][20] == 106 && hist0[0][21] == 107,
-          "P15-B P2 commit + rollback preserves exact Stage 0 / Stage 1 history invariant");
+          "P2 commit + rollback preserves exact Stage 0 / Stage 1 history invariant");
 
     // Beam resolve -> take_beam_tree exact hit and EOS clear.
     d::spark::MarkovBeamTree p1_beam{};
@@ -1462,37 +1462,37 @@ void p15b_pp2_b1_pearl_overlap() {
       p1_beam.cum_prob[i] = 0.5f;
     }
     carry.pearl.arm_beam_ready(0, 26, 4, -1, 5, p1_beam);
-    check(carry.pearl.resolve_beam_hit(0, 26, 4, 70, 4), "P15-B beam resolve re-roots on top-1 depth-1 child");
+    check(carry.pearl.resolve_beam_hit(0, 26, 4, 70, 4), "beam resolve re-roots on top-1 depth-1 child");
     d::spark::MarkovBeamTree taken{};
     check(carry.pearl.take_beam_tree(0, 26, 70, taken) && taken.count == 4 && taken.ids[0] == 70 && taken.ids[3] == 73 &&
               !carry.pearl.beam_ready && carry.pearl.current_step_from_pearl,
-          "P15-B take_beam_tree returns re-rooted subtree and sets current_step_from_pearl");
+          "take_beam_tree returns re-rooted subtree and sets current_step_from_pearl");
 
     // PearlGate online tok/s self-gating: stays active when faster, suppresses 32 steps when degraded.
     pp::PearlGate gate;
     for (int i = 0; i < 6; ++i) gate.observe(false, 3, 20.0);  // 150 tok/s exact
     for (int i = 0; i < 6; ++i) gate.observe(true, 3, 14.0);   // 214 tok/s PEARL -> allowed
-    check(gate.allow() && gate.suppress == 0, "P15-B PearlGate stays enabled when PEARL tok/s beats exact");
+    check(gate.allow() && gate.suppress == 0, "PearlGate stays enabled when PEARL tok/s beats exact");
     gate.reset();
     for (int i = 0; i < 6; ++i) gate.observe(false, 3, 20.0);  // 150 tok/s exact
     for (int i = 0; i < 6; ++i) gate.observe(true, 1, 15.0);   // 66.7 tok/s degraded PEARL -> suppresses!
     check(gate.suppress == 32 && !gate.allow() && gate.suppress == 31,
-          "P15-B PearlGate suppresses PEARL for 32 steps when lagged acceptance degrades tok/s");
-    for (int i = 0; i < 31; ++i) check(!gate.allow(), "P15-B PearlGate holds suppression window");
-    check(gate.allow(), "P15-B PearlGate re-opens for periodic probe after 32 suppressed steps");
+          "PearlGate suppresses PEARL for 32 steps when lagged acceptance degrades tok/s");
+    for (int i = 0; i < 31; ++i) check(!gate.allow(), "PearlGate holds suppression window");
+    check(gate.allow(), "PearlGate re-opens for periodic probe after 32 suppressed steps");
   }
-  std::puts("P15-B PP2 B=1 concurrent Socket-1 PEARL DSpark + Socket-0 lookahead (linear, beam reroot, gate) PASS");
+  std::puts("PP2 B=1 concurrent Socket-1 PEARL DSpark + Socket-0 lookahead (linear, beam reroot, gate) PASS");
 }
 
 void p16b_cold_pp2_grouped_prefill(const d::Config &cfg) {
   // 1. Cold PP2 microbatch sizing (512 for <=2K, 1024 for 4K-16K) vs unchanged resident sizing (256 / 512).
   check(d::pp2_prompt_microbatch(2048, 1024, 32) == 256 && d::pp2_prompt_microbatch(16384, 1024, 32) == 512,
-        "P16-B resident PP2 microbatch must remain unchanged (256/512)");
+        "resident PP2 microbatch must remain unchanged (256/512)");
   check(d::pp2_cold_prompt_microbatch(1024, 1024, 32) == 512 && d::pp2_cold_prompt_microbatch(2048, 1024, 32) == 512 &&
             d::pp2_cold_prompt_microbatch(4096, 1024, 32) == 1024 &&
             d::pp2_cold_prompt_microbatch(16384, 1024, 32) == 1024 &&
             d::pp2_cold_prompt_microbatch(16384, 640, 32) == 640 && d::pp2_cold_prompt_microbatch(16384, 0, 32) == 0,
-        "P16-B cold PP2 microbatch must select 512 (<=2K) and 1024 (4K-16K), clamped and step_cap-aligned");
+        "cold PP2 microbatch must select 512 (<=2K) and 1024 (4K-16K), clamped and step_cap-aligned");
 
   // 2. Cross-stage step_cap_ alignment across all 4 (stage0_cold, stage1_cold) combinations guarantees identical Rcap
   //    and crossed sel[20] strides in pipeline_groups without corrupting P.sel[0][20].
@@ -1504,15 +1504,15 @@ void p16b_cold_pp2_grouped_prefill(const d::Config &cfg) {
       cap0 = aligned;
       cap1 = aligned;
       const int expect_cap = (s0_cold || s1_cold) ? k::kStepRows32 : k::kStepRows64;
-      check(cap0 == expect_cap && cap1 == expect_cap, "P16-B aligned PP2 step_cap_ mismatch");
+      check(cap0 == expect_cap && cap1 == expect_cap, "aligned PP2 step_cap_ mismatch");
       const int rcap = std::max(aligned, k::kStepRows32);
       const int chunks0 = 1024 / cap0, chunks1 = 1024 / cap1;
       const int max_sel_rows = std::min(chunks0, chunks1) * rcap;
-      check(max_sel_rows == 1024 && rcap == aligned, "P16-B crossed sel_rows stride invariant");
+      check(max_sel_rows == 1024 && rcap == aligned, "crossed sel_rows stride invariant");
       for (int rows : {1, 32, 256, 512, 777, 1024}) {
         const int sel_rows = std::min(max_sel_rows, std::max(rows, ((rows + aligned - 1) / aligned) * rcap));
         check(sel_rows >= rows && sel_rows <= max_sel_rows && (sel_rows % rcap) == 0,
-              "P16-B crossed sel_rows bounds and alignment");
+              "crossed sel_rows bounds and alignment");
       }
     }
   }
@@ -1531,7 +1531,7 @@ void p16b_cold_pp2_grouped_prefill(const d::Config &cfg) {
   const size_t s0_1024 = stage_group_bytes(1024u, kS0Extra);
   const size_t s1_1024 = stage_group_bytes(1024u, kS1Extra);
   check(kS1Extra == 41056u && s1_1024 > s0_1024 && (s1_1024 - s0_1024) == (1024u + kRcap) * (kS1Extra - kS0Extra),
-        "P16-B Stage 1 cold group budget must charge next_res + next_mix");
+        "Stage 1 cold group budget must charge next_res + next_mix");
   // Under a 105 MiB tight group budget, Stage 0 fits 1024 rows while Stage 1 accurately caps below 1024 (no OOM).
   const size_t tight_cap = 105ull << 20;
   int g0 = 0, g1 = 0;
@@ -1542,12 +1542,12 @@ void p16b_cold_pp2_grouped_prefill(const d::Config &cfg) {
   const int common_g = std::min(g0, g1);
   check(g0 == 1024 && g1 < 1024 && g1 >= 896 && common_g == g1 &&
             stage_group_bytes(static_cast<size_t>(g1), kS1Extra) <= tight_cap,
-        "P16-B Stage 1 cold budget prevents OOM and clamps common PP2 group_rows_");
+        "Stage 1 cold budget prevents OOM and clamps common PP2 group_rows_");
 
   // 4. Cold PP2 Stage 0 serve_group disarm & timeout-check lifecycle across streaming, fallback, and decode transition.
   const auto cross = pp::cross_stage_csa(cfg, 22);
   check(cross.kv_sources == std::vector<int>{20} && cross.sel_sources == std::vector<int>{20} && cross.cand_src == 20,
-        "P16-B rebalanced cold PP2 split=22 cross-stage CSA");
+        "rebalanced cold PP2 split=22 cross-stage CSA");
   bool s0_serve_armed = false;
   int s0_timeout_checks = 0;
   int s0_disarms = 0;
@@ -1569,11 +1569,11 @@ void p16b_cold_pp2_grouped_prefill(const d::Config &cfg) {
   };
   pp::prompt_pipeline(
       2048, d::pp2_cold_prompt_microbatch(2048, 1024, 32), sim_send,
-      [&] { check(!s0_serve_armed, "P16-B Stage 0 serve_group must be disarmed before swap"); },
+      [&] { check(!s0_serve_armed, "Stage 0 serve_group must be disarmed before swap"); },
       [&](pp::Chunk, bool) { ++s1_groups_done; });
   check(!s0_serve_armed && s1_groups_done == 4 && s0_timeout_checks >= 4 && s0_disarms >= 4,
-        "P16-B Stage 0 leaves zero stale serve_group pointers into next microbatch or decode");
-  std::puts("P16-B cold PP2 grouped prefill (microbatch, step_cap align, S1 budget, S0 serve_group disarm) PASS");
+        "Stage 0 leaves zero stale serve_group pointers into next microbatch or decode");
+  std::puts("cold PP2 grouped prefill (microbatch, step_cap align, S1 budget, S0 serve_group disarm) PASS");
 }
 
 // The rows of a PP2 half: by the drafts' worth, always the full budget, within each stream's room.
@@ -1631,7 +1631,7 @@ void p26_pp2_row_budget() {
 void p17b_pp2_two_mb_and_device_flag_handoff() {
   namespace core = xenithium::core;
 
-  // 1. Bare P13-A dead-code regression check: width = 1 activates Carry::has_step_plan() while width = 0 fails.
+  // 1. Dead-code regression check of the bare step: width = 1 activates Carry::has_step_plan() while width = 0 fails.
   {
     const int slots[8] = {0, 1, 2, 3, 4, 5, 6, 7};
     int64_t ends[16]{};
@@ -1644,14 +1644,14 @@ void p17b_pp2_two_mb_and_device_flag_handoff() {
     };
     pp::Carry broken;
     broken.predict(slots, 8, ends, 4096, input, 1, picks, empty_lengths, 0, /*next_width=*/0, 0.f, -1, no_draft);
-    check(!broken.has_step_plan() && broken.tokens.empty(), "pre-fix next_width=0 disables bare P13-A carry");
+    check(!broken.has_step_plan() && broken.tokens.empty(), "pre-fix next_width=0 disables the bare carry");
 
     pp::Carry fixed;
     fixed.predict(slots, 8, ends, 4096, input, 1, picks, empty_lengths, 0, /*next_width=*/1, 0.f, -1, no_draft);
     check(fixed.has_step_plan() && fixed.width == 1 && fixed.tokens == picks && fixed.mb0_slots.size() == 4,
-          "P17-B bare next_width=1 activates Carry::has_step_plan() and populates MB0 tokens");
+          "bare next_width=1 activates Carry::has_step_plan() and populates MB0 tokens");
     fixed.mb0_staged = true;
-    check(fixed.matches_mb0(slots, 4, ends, picks.data(), 1), "P17-B bare Carry::matches_mb0 hits on next step");
+    check(fixed.matches_mb0(slots, 4, ends, picks.data(), 1), "bare Carry::matches_mb0 hits on next step");
   }
 
   // 2. Device-flag cross-stage handoff cache-line isolation, wraparound readiness, and discard_if_pending().
@@ -1662,33 +1662,33 @@ void p17b_pp2_two_mb_and_device_flag_handoff() {
       for (int r = 0; r < pp::ranks; ++r) {
         const size_t loff = pp::flag_done_word_offset(lane, r);
         check(loff % pp::kFlagLineWords == 0 && (loff + pp::kFlagLineWords) * sizeof(uint32_t) <= 4096,
-              "P17-B flag_done line 64-byte aligned and inside 4 KiB page");
-        check(done_lines.insert(loff).second, "P17-B flag_done lines disjoint across (lane, rank)");
+              "flag_done line 64-byte aligned and inside 4 KiB page");
+        check(done_lines.insert(loff).second, "flag_done lines disjoint across (lane, rank)");
         for (uint32_t s = 0; s < pp::kFlagSrcRing; ++s) {
           const size_t soff = pp::flag_src_word_offset(lane, r, s);
-          check((soff + 1) * sizeof(uint32_t) <= 4096, "P17-B flag_src word inside 4 KiB page");
-          check(src_words.insert(soff).second, "P17-B flag_src ring slots disjoint across (lane, rank, slot)");
+          check((soff + 1) * sizeof(uint32_t) <= 4096, "flag_src word inside 4 KiB page");
+          check(src_words.insert(soff).second, "flag_src ring slots disjoint across (lane, rank, slot)");
         }
       }
     }
     check(!pp::flag_ready(0u, 1u) && pp::flag_ready(1u, 1u) && pp::flag_ready(2u, 1u),
-          "P17-B flag_ready monotonic check");
+          "flag_ready monotonic check");
     const uint32_t umax = std::numeric_limits<uint32_t>::max();
     check(!pp::flag_ready(umax, 0u) && pp::flag_ready(0u, 0u) && pp::flag_ready(1u, umax) &&
               !pp::flag_ready(umax - 1u, umax),
-          "P17-B flag_ready wraparound safety across UINT32_MAX");
+          "flag_ready wraparound safety across UINT32_MAX");
 
     pp::Handoff h;
     int gpu_waits = 0, host_discards = 0;
     h.set_pending([&] { ++gpu_waits; }, [&] { ++host_discards; });
-    check(h.pending(), "P17-B Handoff pending after set_pending");
+    check(h.pending(), "Handoff pending after set_pending");
     h.discard_if_pending();
     check(!h.pending() && gpu_waits == 0 && host_discards == 1,
-          "P17-B discard_if_pending runs host wait without submitting GPU wait kernel");
+          "discard_if_pending runs host wait without submitting GPU wait kernel");
     h.set_pending([&] { ++gpu_waits; }, [&] { ++host_discards; });
     h.consume();
     check(!h.pending() && gpu_waits == 1 && host_discards == 1,
-          "P17-B consume submits GPU wait without calling discard callback");
+          "consume submits GPU wait without calling discard callback");
   }
 
   // 3. Neutral preview_verify dispatch probe never mutates fake models ignoring two_phase_cmd_slot().
@@ -1709,19 +1709,19 @@ void p17b_pp2_two_mb_and_device_flag_handoff() {
     const bool handled = pp::dispatch_two_phase(fake, cmd);
     check(!handled && !cmd.handled && !cmd.supported && fake.preview == 0 && fake.width == 1 &&
               fake.cutoff == 0.f && fake.lengths.empty(),
-          "P17-B neutral dispatch probe preserves LegacyFake preview state");
+          "neutral dispatch probe preserves LegacyFake preview state");
   }
 
   // 4. 2-microbatch overlap planner invariants.
   {
     check(core::pp2_two_mb_first_half(4) == 2 && core::pp2_two_mb_first_half(5) == 3 &&
               core::pp2_two_mb_first_half(8) == 4 && core::pp2_two_mb_first_half(16) == 8,
-          "P17-B balanced half split");
-    check(!core::pp2_two_mb_can_overlap(2, 1, 3, 32), "P17-B B=3 drains back to B=1..3 PEARL path");
+          "balanced half split");
+    check(!core::pp2_two_mb_can_overlap(2, 1, 3, 32), "B=3 drains back to B=1..3 PEARL path");
     check(core::pp2_two_mb_can_overlap(8, 8, 16, 32) && core::pp2_two_mb_can_overlap(8, 6, 14, 32),
-          "P17-B balanced B=16 and staggered EOS B=14 stay overlapped");
-    check(!core::pp2_two_mb_can_overlap(8, 5, 13, 32), "P17-B imbalance > 2 triggers 1-half-cycle rebalance drain");
-    check(!core::pp2_two_mb_can_overlap(8, 10, 18, 8), "P17-B respects Stage 0 microbatch row cap");
+          "balanced B=16 and staggered EOS B=14 stay overlapped");
+    check(!core::pp2_two_mb_can_overlap(8, 5, 13, 32), "imbalance > 2 triggers 1-half-cycle rebalance drain");
+    check(!core::pp2_two_mb_can_overlap(8, 10, 18, 8), "respects Stage 0 microbatch row cap");
   }
 
   // 5. End-to-end deterministic 2-microbatch PP2 simulation (k=0,1,2, double-buffered sel[20],
@@ -1785,7 +1785,7 @@ void p17b_pp2_two_mb_and_device_flag_handoff() {
           s0_sel_lane[lane] = sl;
           for (size_t i = 0; i < sl.size(); ++i) {
             const int s = sl[i];
-            check(s0_pos[static_cast<size_t>(s)] == s1_pos[static_cast<size_t>(s)], "P17-B S0/S1 pos sync on start");
+            check(s0_pos[static_cast<size_t>(s)] == s1_pos[static_cast<size_t>(s)], "S0/S1 pos sync on start");
             uint64_t h = s0_h[static_cast<size_t>(s)];
             for (int j = 0; j < w; ++j) {
               h = mix_tok(h, toks[i * static_cast<size_t>(w) + static_cast<size_t>(j)]);
@@ -1824,7 +1824,7 @@ void p17b_pp2_two_mb_and_device_flag_handoff() {
 
         auto run_s1_and_accept = [&](int lane, const std::vector<int> &sl, const std::vector<int32_t> &toks,
                                      const std::vector<int> &rv, int w) {
-          check(lane_ready[lane] && dst_sel_lane[lane] == sl, "P17-B Stage 1 handoff lane ready and matching sel");
+          check(lane_ready[lane] && dst_sel_lane[lane] == sl, "Stage 1 handoff lane ready and matching sel");
           lane_ready[lane] = false;
           std::vector<uint64_t> acc_hashes(sl.size(), 0);
           for (size_t i = 0; i < sl.size(); ++i) {
@@ -1898,7 +1898,7 @@ void p17b_pp2_two_mb_and_device_flag_handoff() {
                                              static_cast<int>(dec.size()), 32)) {
               // Verify strict disjointness of concurrent Stage 0 and Stage 1 slot sets.
               for (int s : other)
-                check(std::find(inf.sl.begin(), inf.sl.end(), s) == inf.sl.end(), "P17-B disjoint slot sets");
+                check(std::find(inf.sl.begin(), inf.sl.end(), s) == inf.sl.end(), "disjoint slot sets");
               const int nl = inf.lane ^ 1;
               const bool defer_dst0 = (k_draft > 0) && (nl == 0);
               auto [ntoks, nrv, nw] = build_mb(other);
@@ -1928,17 +1928,17 @@ void p17b_pp2_two_mb_and_device_flag_handoff() {
             run_s1_and_accept(0, dec, toks, rv, w);
           }
         }
-        check(overlaps >= 10, "P17-B sustained zero-bubble 2-microbatch overlap");
+        check(overlaps >= 10, "sustained zero-bubble 2-microbatch overlap");
         for (int s = 0; s < B; ++s) {
           check(reqs[static_cast<size_t>(s)].out == ref_out[static_cast<size_t>(s)],
-                "P17-B 100% lossless bit-exact token equivalence vs single-batch reference");
+                "100% lossless bit-exact token equivalence vs single-batch reference");
           check(s0_pos[static_cast<size_t>(s)] == s1_pos[static_cast<size_t>(s)],
-                "P17-B final Stage 0 and Stage 1 positions match");
+                "final Stage 0 and Stage 1 positions match");
         }
       }
     }
   }
-  std::puts("P17-B PP2 2-microbatch deterministic decode, bare P13-A fix, and device-flag handoff PASS");
+  std::puts("PP2 2-microbatch deterministic decode, bare carry fix, and device-flag handoff PASS");
 }
 
 void p18a_spec_pp2_multi_root_forest() {
@@ -1992,23 +1992,23 @@ void p18a_spec_pp2_multi_root_forest() {
 
     const auto bplan = pp::plan_beam_pearl(cur_mask, cur_tok, &last_raw, true, kVocab);
     check(bplan.valid && bplan.leaf_row == 3 && bplan.leaf_depth == 3 && bplan.direct_anchor == -1,
-          "P18-A plan_beam_pearl selects Beam-0 leaf in reroot mode");
+          "plan_beam_pearl selects Beam-0 leaf in reroot mode");
 
     const int64_t p0 = 200;
     const auto forest = pp::build_spec_forest(0, p0, 4096, 32, kVocab, cur_mask, cur_tok, bplan, &p1_raw, &last_raw,
                                               true, /*target_lane=*/1);
     check(forest.valid && forest.root_count == 3 && forest.seg_rows == 5 && forest.total_rows == 15 &&
               forest.lane == 1 && forest.slot == 0,
-          "P18-A packs 3 roots (full-accept, d-1 reject, d-2 reject) into 3x5=15 rows <= 16");
+          "packs 3 roots (full-accept, d-1 reject, d-2 reject) into 3x5=15 rows <= 16");
     check(forest.roots[0].exit_node == 3 && forest.roots[0].exit_len == 4 && forest.roots[0].pos0 == 204 &&
               forest.roots[0].tree.ids[0] == 401 && forest.roots[0].tree.count == 5,
-          "P18-A Root 0 is full-accept top-1 bonus subtree at pos 204");
+          "Root 0 is full-accept top-1 bonus subtree at pos 204");
     check(forest.roots[1].exit_node == 2 && forest.roots[1].exit_len == 3 && forest.roots[1].pos0 == 203 &&
               forest.roots[1].tree.ids[0] == 201 && forest.roots[1].tree.count == 4,
-          "P18-A Root 1 is d-1 reject subtree at pos 203");
+          "Root 1 is d-1 reject subtree at pos 203");
     check(forest.roots[2].exit_node == 1 && forest.roots[2].exit_len == 2 && forest.roots[2].pos0 == 202 &&
               forest.roots[2].tree.ids[0] == 301 && forest.roots[2].tree.count == 4,
-          "P18-A Root 2 is d-2 reject subtree at pos 202");
+          "Root 2 is d-2 reject subtree at pos 202");
 
     // Verify CSA per-row prefix_end causal bound formula (prefix_end = vp - (popcount(mask) - 1)) across all 15 rows.
     for (int k = 0; k < forest.root_count; ++k) {
@@ -2017,8 +2017,8 @@ void p18a_spec_pp2_multi_root_forest() {
         const size_t r = static_cast<size_t>(k * forest.seg_rows + j);
         const int dep = std::popcount(forest.tree_mask[r]) - 1;
         const int prefix_end = forest.tree_pos[r] - dep;
-        check(prefix_end == static_cast<int>(rt.pos0), "P18-A CSA per-row prefix_end equals root pos0");
-        check(forest.seg_of_row[r] == k, "P18-A seg_of_row matches root segment");
+        check(prefix_end == static_cast<int>(rt.pos0), "CSA per-row prefix_end equals root pos0");
+        check(forest.seg_of_row[r] == k, "seg_of_row matches root segment");
       }
     }
 
@@ -2026,17 +2026,17 @@ void p18a_spec_pp2_multi_root_forest() {
     const auto m0 = pp::match_spec_forest(forest, 0, 204, forest.roots[0].tree.ids, forest.roots[0].tree.mask);
     check(m0.hit && m0.root_idx == 0 && m0.rows == 5 && m0.contiguous && m0.forest_rows[0] == 0 &&
               m0.forest_rows[4] == 4,
-          "P18-A exact contiguous match on Root 0");
+          "exact contiguous match on Root 0");
 
     const auto m1 = pp::match_spec_forest(forest, 0, 203, forest.roots[1].tree.ids, forest.roots[1].tree.mask);
     check(m1.hit && m1.root_idx == 1 && m1.rows == 4 && m1.contiguous && m1.forest_rows[0] == 5 &&
               m1.forest_rows[3] == 8,
-          "P18-A exact contiguous match on Root 1 (d-1 reject)");
+          "exact contiguous match on Root 1 (d-1 reject)");
 
     const auto m2 = pp::match_spec_forest(forest, 0, 202, forest.roots[2].tree.ids, forest.roots[2].tree.mask);
     check(m2.hit && m2.root_idx == 2 && m2.rows == 4 && m2.contiguous && m2.forest_rows[0] == 10 &&
               m2.forest_rows[3] == 13,
-          "P18-A exact contiguous match on Root 2 (d-2 reject)");
+          "exact contiguous match on Root 2 (d-2 reject)");
 
     // Trimmed non-contiguous subset of Root 0 (nodes {0(401), 1(402), 3(404)} -> branch at root, drops node 2 & 4).
     const int32_t sub_tok[3] = {401, 402, 404};
@@ -2045,37 +2045,37 @@ void p18a_spec_pp2_multi_root_forest() {
     const auto msub = pp::match_spec_forest(forest, 0, 204, sub_tok, sub_mask);
     check(msub.hit && msub.root_idx == 0 && msub.rows == 3 && !msub.contiguous && msub.forest_rows[0] == 0 &&
               msub.forest_rows[1] == 1 && msub.forest_rows[2] == 3,
-          "P18-A non-contiguous trimmed prefix subtree matches bit-exact");
+          "non-contiguous trimmed prefix subtree matches bit-exact");
 
     // Reject wrong token, wrong pos, wrong parent, and pure chain (chains route through linear step(), not tree).
     int32_t bad_tok[4] = {201, 202, 203, 9999};
     check(!pp::match_spec_forest(forest, 0, 203, bad_tok, forest.roots[1].tree.mask).hit,
-          "P18-A rejects token mismatch");
+          "rejects token mismatch");
     check(!pp::match_spec_forest(forest, 0, 204, forest.roots[1].tree.ids, forest.roots[1].tree.mask).hit,
-          "P18-A rejects position mismatch");
+          "rejects position mismatch");
     const int8_t chain_par[3] = {-1, 0, 1};
     const int32_t chain_tok[3] = {401, 402, 403};
     check(!pp::match_spec_forest(forest, 0, 204, chain_tok, d::NativeTreeMask::from_parents(chain_par, 3)).hit,
-          "P18-A rejects pure chain (routes to linear step)");
+          "rejects pure chain (routes to linear step)");
 
     // 3. Multi-root PearlB1::resolve_beam_hit + take_beam_tree routing for Root 0, Root 1, Root 2, and miss.
     for (int rk = 0; rk < 3; ++rk) {
       pp::Carry carry;
       carry.pearl.arm_forest(forest);
       const auto &rt = forest.roots[static_cast<size_t>(rk)];
-      check(carry.pearl.beam_ready && carry.pearl.forest_ready, "P18-A arm_forest enables beam_ready hook");
+      check(carry.pearl.beam_ready && carry.pearl.forest_ready, "arm_forest enables beam_ready hook");
       check(carry.pearl.resolve_beam_hit(0, rt.pos0, rt.exit_node, rt.tree.ids[0], 4),
-            "P18-A resolve_beam_hit routes matching forest root");
+            "resolve_beam_hit routes matching forest root");
       d::spark::MarkovBeamTree taken{};
       check(carry.pearl.take_beam_tree(0, rt.pos0, rt.tree.ids[0], taken) && taken.count == rt.tree.count &&
                 taken.ids[0] == rt.tree.ids[0] && carry.pearl.forest_ready,
-            "P18-A take_beam_tree serves forest root while keeping forest armed for pipeline_step");
+            "take_beam_tree serves forest root while keeping forest armed for pipeline_step");
     }
     {
       pp::Carry carry;
       carry.pearl.arm_forest(forest);
       check(!carry.pearl.resolve_beam_hit(0, 201, 0, 8888, 4) && !carry.pearl.beam_ready,
-            "P18-A resolve_beam_hit cleanly misses unspeculated exit");
+            "resolve_beam_hit cleanly misses unspeculated exit");
     }
   }
 
@@ -2200,7 +2200,7 @@ void p18a_spec_pp2_multi_root_forest() {
           std::vector<uint64_t> standalone;
           eval_tree_s0(s0_kv, s0_pos, cur_tree.ids, cur_tree.mask, standalone);
           check(stage1_in == standalone && s0_step_rows == standalone,
-                "P18-A extracted forest activations match standalone Stage 0 bit-for-bit");
+                "extracted forest activations match standalone Stage 0 bit-for-bit");
         } else {
           ++misses;
           eval_tree_s0(s0_kv, s0_pos, cur_tree.ids, cur_tree.mask, s0_step_rows);
@@ -2280,15 +2280,15 @@ void p18a_spec_pp2_multi_root_forest() {
         s0_pos += keep;
         s1_pos += keep;
         s1_h = s0_step_rows[static_cast<size_t>(last_node)];
-        check(s0_pos == s1_pos, "P18-A Stage 0 and Stage 1 positions remain strictly locked");
+        check(s0_pos == s1_pos, "Stage 0 and Stage 1 positions remain strictly locked");
 
         // Compare every accepted token + bonus against independent single-token reference!
         for (int j = 0; j < keep; ++j) {
           const int32_t tok = cur_tree.ids[path[j]];
           ref_h = mix_h(ref_h, tok);
           const int32_t ref_next = target_pick(ref_h, bias);
-          if (j + 1 < keep) check(ref_next == cur_tree.ids[path[j + 1]], "P18-A accepted draft matches reference");
-          else check(ref_next == bonus, "P18-A bonus token matches reference bit-for-bit");
+          if (j + 1 < keep) check(ref_next == cur_tree.ids[path[j + 1]], "accepted draft matches reference");
+          else check(ref_next == bonus, "bonus token matches reference bit-for-bit");
         }
         if (!stochastic && carry.pearl.beam_ready) {
           (void)carry.pearl.resolve_beam_hit(0, s1_pos, last_node, bonus, 4);
@@ -2299,13 +2299,13 @@ void p18a_spec_pp2_multi_root_forest() {
         const double hit_rate = forest_launches > 0 ? static_cast<double>(forest_hits) / forest_launches : 0.0;
         check(forest_launches >= 60 && misses >= 2 && hit_rate >= 0.65 && forest_hits >= root_hits[0] + 15 &&
                   root_hits[0] > 0 && root_hits[1] > 0 && root_hits[2] > 0,
-              "P18-A multi-root forest beats single-root P2 with hits across Root 0, Root 1, and Root 2");
+              "multi-root forest beats single-root P2 with hits across Root 0, Root 1, and Root 2");
       } else {
-        check(forest_hits == 0 && misses == kMaxSteps, "P18-A temp>0 non-greedy maintains 100% exact parity");
+        check(forest_hits == 0 && misses == kMaxSteps, "temp>0 non-greedy maintains 100% exact parity");
       }
     }
   }
-  std::puts("P18-A SpecPP2-B1 multi-root forest, CSA per-row prefix_end, and continuous hit/miss parity PASS");
+  std::puts("SpecPP2-B1 multi-root forest, CSA per-row prefix_end, and continuous hit/miss parity PASS");
 }
 
 // UD-IQ3_XXS, 16 slots x 8192, DSpark, --reserve 0.8: the server of the live PP2 runs.

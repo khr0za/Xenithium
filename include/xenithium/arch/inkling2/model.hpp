@@ -13,7 +13,7 @@
 // Activations are FP32 in both backends. Basalt's sm86 decode rounds the product inputs and the SiTU output to Q8_1.
 // This model does not. Its KLD is a separate result from Basalt's saved 0.00256.
 //
-// Step 4 (TP2 / hybrid) hooks: weights.hpp keeps the three split points as row ranges (attention heads 24/8 -> 12/4,
+// TP2 / hybrid hooks: weights.hpp keeps the three split points as row ranges (attention heads 24/8 -> 12/4,
 // expert intermediate 1152 -> 576, head 200,058 rows -> 2 shards). This file serves the single-card range only.
 #pragma once
 

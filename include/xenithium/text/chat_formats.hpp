@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the built-in chat formats (src/text/chat/): each arch's chat template rendered by hand over the
 // normalised request, its reasoning + tool-call output parser, and the Jinja-rendered format over the
 // checkpoint's own template. Behind text:ChatFormat (xenithium/text/chat.hpp); which arch uses which: chat_registry.cpp.

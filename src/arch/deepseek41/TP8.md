@@ -1,6 +1,6 @@
 # DeepSeek V4.1 Flash on eight B70s
 
-The wave 4 build could decode IQ1_S on eight cards. It could never select the grouped XMX expert path on eight cards. That distinction matters for long prompts. Each 32-token step routes at most 192 assignments across 384 experts per layer. A 2,108-token prompt provides 12,648 assignments per layer if grouped, or about 33 per expert on average. Actual reuse depends on routing skew.
+The first TP8 build could decode IQ1_S on eight cards. It could never select the grouped XMX expert path on eight cards. That distinction matters for long prompts. Each 32-token step routes at most 192 assignments across 384 experts per layer. A 2,108-token prompt provides 12,648 assignments per layer if grouped, or about 33 per expert on average. Actual reuse depends on routing skew.
 
 ## What the archived runs show
 
@@ -8,30 +8,26 @@ All rates below are aggregate tokens per second from uncached 2K runs. These mea
 
 | Build | MHz | B | Prefill | Decode | Mean time to first token, s |
 |---|---:|---:|---:|---:|---:|
-| DeepSeek TP8 wave 4 | 1800 | 1 | 103.2 | 30.66 | 20.477 |
-| DeepSeek TP8 wave 4 | 2100 | 1 | 190.4 | 30.59 | 11.086 |
-| DeepSeek TP8 wave 4 | 2100 | 16 | 212.1 | 46.79 | 159.053 |
+| DeepSeek TP8, first build | 1800 | 1 | 103.2 | 30.66 | 20.477 |
+| DeepSeek TP8, first build | 2100 | 1 | 190.4 | 30.59 | 11.086 |
+| DeepSeek TP8, first build | 2100 | 16 | 212.1 | 46.79 | 159.053 |
 | DeepSeek TP8 hybrid | 2100 | 1 | 257.4 | 23.46 | 8.190 |
 | DeepSeek TP8 hybrid | 2100 | 16 | 427.4 | 85.60 | 78.953 |
 | Qwen Flash Next DP2 DFlash | 2100 | 1 | 4,072.5 | 134.44 | 0.524 |
 | Qwen Flash Next DP2 DFlash | 2100 | 16 | 11,854.3 | 753.20 | 2.877 |
 
-The B16 wave 4 prefill figure is 16 × 2,108 tokens divided by 159.053 seconds. Mean TTFT includes scheduling and contention. Per-request decode at B16 was 2.92 tokens/s. Qwen used different weights, data parallel replicas and DFlash. These totals cannot isolate a kernel or assign a percentage of the gap to IQ, attention, storage or routing.
+The B16 prefill figure of the first build is 16 × 2,108 tokens divided by 159.053 seconds. Mean TTFT includes scheduling and contention. Per-request decode at B16 was 2.92 tokens/s. Qwen used different weights, data parallel replicas and DFlash. These totals cannot isolate a kernel or assign a percentage of the gap to IQ, attention, storage or routing.
 
-The source files on core4 are under `/srv/data/asrock-llm/results/`.
-
-- `task785-wave4/ds41_tp8_dma/ds41_xen_tp8_2k_b*.json` and `task785-wave4/xenithium-opt-asrock-8gpu-final.patch`. The latter is the base commit `faa98f36` over `fa43d453`.
-- `task789-track1/ds41_tp8_hybrid/ds41_tp8h_2k_b*.json` and `task789-track1/xenithium-opt-asrock-8gpu-task789.patch`. The hybrid patch is a separate experiment. Its profile logs cover GLM. No DeepSeek kernel timings or per-run expert placement logs accompanied the JSON.
-- `task785-wave2a/suite2b_flash_next/fn_dp2_df_2k_b*.json`.
+The raw result files are not in this repository. The hybrid patch is a separate experiment. Its profile logs cover GLM. No DeepSeek kernel timings or per-run expert placement logs accompanied its results.
 
 ## Where the work goes
 
 1. **Prompt size.** The server uses the larger of 512 and the group size unless `--prefill-chunk` overrides it. The backend rounds to whole steps. GLM reads `XEN_PROMPT_GROUP`. DeepSeek reads `XEN_DS_PROMPT_GROUP` and `XEN_DS_PROMPT_GROUP_ROWS`. Its default request for 4,096 rows is capped by a 512 MiB group budget and a 3 GiB free VRAM floor. A group still runs attention in steps of up to 32 consecutive positions. A 2,108-token prompt needs 66 such steps. The 160-row CSA ring protects a 128-row window, and route masks hold 32 bits. Raising the step limit alone would break both.
-2. **Routing.** In wave 4, `Model::setup_group` returned early without a CPU pool. This sent an all-resident pack through `StepAdapter::run_prompt`, `Model::step` and `submit_step`, including a vocabulary projection and pick per step. With cold experts, `prefill_group` ran attention and `moe_route_group` per chunk in pass A. It waited for the mailboxes, computed a group of cold requests, then reran the router inside each pass B `moe_decode`. The replicated bf16 router scores 384 experts, ranks by sqrt(softplus) plus bias, then normalizes six unbiased weights. A shared expert also contributes. The CPU fallback still needs the pass B protocol.
+2. **Routing.** In the first build, `Model::setup_group` returned early without a CPU pool. This sent an all-resident pack through `StepAdapter::run_prompt`, `Model::step` and `submit_step`, including a vocabulary projection and pick per step. With cold experts, `prefill_group` ran attention and `moe_route_group` per chunk in pass A. It waited for the mailboxes, computed a group of cold requests, then reran the router inside each pass B `moe_decode`. The replicated bf16 router scores 384 experts, ranks by sqrt(softplus) plus bias, then normalizes six unbiased weights. A shared expert also contributes. The CPU fallback still needs the pass B protocol.
 3. **IQ dispatch.** The old stream check admitted TP2 only. The DPAS checks required a padded five-block down window and a multiple of 128 gate columns. TP8 has 2,304 / 8 = 288 columns, a tail of 32 and two down blocks. Consequently the target used ESIMD integer dot products with prequantized activations. The old padded down kernel processed one routed row per pass. Gate/up already reused weights across rows. Decode still has little reuse when 16 sequences route to many distinct experts.
 4. **Shared MLA.** The implementation uses compressed sparse attention. Each chunk runs `csa_prep`, source-only `csa_index` and `csa_decode` across 40 layers. After the first two window-only layers, compression is 2:1. KV sources are 2, 8, 14 and 20. Additional index sources are 24, 28, 32 and 36. The projection, compressor and index work is replicated across cards. Layer 20 supplies up to 2,048 candidate blocks of eight. When at most 512 compressed rows are visible the original code already avoided scoring, but still built identical prefix selections. Above this threshold the scores depend on each indexer's own queries.
 5. **Engram and synchronization.** Layers 1 and 14 consume 48 IQ4_NL rows per token in total. Host hashing, cache misses, direct reads, dequantization and staging were on the submission path. With groups, `XEN_DS_GROUP_CHECK=2` waits after both passes on TP8. `XEN_DS_PASSB_DRAIN=1` also keeps the pass B wait when the check level is lower. The previous wire diagnostics waited separately for copies from each card. Turning off the drain risks reusing live mailboxes.
-6. **Communication.** A full step has 40 attention and 40 MoE sums before the final pick. Wave 4 OctDma uses three XOR hops, each with a copy, flag, wait, copy and add. With DMA active this is 1,200 queue operations per card for those 80 sums alone. At one row the default `XEN_TP8_DMA_MIN_ROWS=2` already keeps ESIMD. The separate hybrid patch uses four operations per sum and dispatches when DMA is available even at B1. Its B16 gain is evidence of a substantial communication cost. Its B1 latency rose from 32.69 to 42.63 ms/token. The reported 9.5 ms submission estimate is consistent with this delta. The totals alone cannot prove that attribution or predict 50 tokens/s.
+6. **Communication.** A full step has 40 attention and 40 MoE sums before the final pick. The first build's OctDma uses three XOR hops, each with a copy, flag, wait, copy and add. With DMA active this is 1,200 queue operations per card for those 80 sums alone. At one row the default `XEN_TP8_DMA_MIN_ROWS=2` already keeps ESIMD. The separate hybrid patch uses four operations per sum and dispatches when DMA is available even at B1. Its B16 gain is evidence of a substantial communication cost. Its B1 latency rose from 32.69 to 42.63 ms/token. The reported 9.5 ms submission estimate is consistent with this delta. The totals alone cannot prove that attribution or predict 50 tokens/s.
 
 ## What changed
 
@@ -45,7 +41,7 @@ The source files on core4 are under `/srv/data/asrock-llm/results/`.
 
 ## How to compare builds
 
-Use the same pack, prompt tokens, placement, reserve, context, clocks and queue settings. Record the startup group message and hot/cold counts. Run one change at a time when GPU testing is authorized.
+Use the same pack, prompt tokens, placement, reserve, context, clocks and queue settings. Record the startup group message and hot/cold counts. Run one change at a time.
 
 | Case | Settings or observation |
 |---|---|
@@ -77,7 +73,7 @@ The packed IQ test covers every grid index, scale and delta sign in 1,024 blocks
 
 The sidecar test uses a sparse synthetic payload with the 78 original descriptors. It also ran against the full saved header. It rejects missing payloads, passes a signal through Q8_0 injection and attention, exercises an MXFP4 high nibble and predicts 7 → 11 → 13 with the expected confidence. A separate fake target checks full agreement, rejection at draft indices 0, 1 and 4, greedy correction, a new request and a three-token budget through BatchEngine. The synthetic Engram test checks 32 worker-read tokens and the next cached token. The selected host CTest set covers DeepSeek architecture, serving, DSpark, IQ, CPU experts, Engram, CSA and Inkling DSpark. SYCL/ESIMD object builds cover the changed translation units. No GPU command, real-weight generation, final device link or speed test was run.
 
-The combined patch previously passed all eight selected host tests on core4. DeepSeek serving passed 69 checks, the IQ layout and decoder passed 37, and the CPU IQ synthetic test passed 71. External GGUF and CSA golden comparisons were skipped. IntelLLVM 2026.2.1 compiled `moe_iq.cpp`, `moe_iq_rows.cpp`, `model.cpp`, `model_group.cpp`, `head.cpp` and `serve.cpp` to objects. The IQ implementation is in `d9f05bae` and the model and adapter in `b62a25d8`.
+The combined patch previously passed all eight selected host tests. DeepSeek serving passed 69 checks, the IQ layout and decoder passed 37, and the CPU IQ synthetic test passed 71. External GGUF and CSA golden comparisons were skipped. IntelLLVM 2026.2.1 compiled `moe_iq.cpp`, `moe_iq_rows.cpp`, `model.cpp`, `model_group.cpp`, `head.cpp` and `serve.cpp` to objects.
 
 The TP8 extension adds host coverage for fresh positions and reordered slots, independent versus consecutive rows, and parity across unequal pass lengths. A synthetic 65-row IQ1_S projection checks all eight overlapping down windows. The DSpark test compares the three-tap projection and both compact down formats with GGUF, checks the gate and up partitions, and compares five sharded Markov picks with the host draft. The fixture uses zero head logits. These tests cannot establish real-weight GPU parity, wire behavior, memory use or throughput.
 
@@ -86,7 +82,7 @@ Before deployment, compare warmed greedy output and acceptance with the same pro
 To repeat the host checks in an existing configured build, set `BUILD` to its path and run from the repository root.
 
 ```sh
-/srv/data/xen-build-slot.sh ninja -C "$BUILD" -j4 \
+ninja -C "$BUILD" -j4 \
   xenithium-test-deepseek41-{arch,serve,dspark} \
   xenithium-test-{moe-iq-ds,moe-cpu-iq-ds,csa,engram,dspark}-host
 ctest --test-dir "$BUILD" -L host -j3 --output-on-failure \

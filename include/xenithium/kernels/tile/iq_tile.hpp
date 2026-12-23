@@ -45,7 +45,7 @@
 //   l = 0..31, 4-bit codes q: q(32 g + l) = the low (g even) or high (g odd) nibble of qs[32 (g / 2) + l].
 //   Weight w = d * sc * q - dmin * m.
 //
-// Derived from ggml (llama.cpp), MIT License, Copyright (c) 2023-2024 The ggml authors.
+// Derived from ggml (llama.cpp), MIT License, Copyright (c) 2023-2026 The ggml authors.
 // Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
 // documentation files (the "Software"), to deal in the Software without restriction, including without limitation the
 // rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit

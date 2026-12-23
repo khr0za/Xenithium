@@ -14,7 +14,7 @@
 # --prompts default: scripts/data/hot-rank-prompts.jsonl (40 chats: chat, code, maths, writing, agents, 6 languages);
 #           your own: one OpenAI request per line, {"id", "messages", "max_tokens"}
 # --gen     decode tokens per prompt at most (default 192)
-# Needs build/blueshift-probe (scripts/build-host.sh blueshift-probe) and both cards free: no xenithium server or probe
+# Needs build/blueshift-probe (scripts/build-host.sh blueshift-probe) and both cards free: no Blueshift server or probe
 # running, no Docker container. Takes the model's load time plus ~1-3 minutes of decoding.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -25,7 +25,7 @@ while [[ $# -gt 0 ]]; do
     --out) out=$2; shift 2 ;;
     --prompts) prompts=$2; shift 2 ;;
     --gen) gen=$2; shift 2 ;;
-    -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
+    -h|--help) sed -n '3,18p' "$0"; exit 0 ;;
     *) echo "make-hot-rank: unknown option $1 (--help)" >&2; exit 2 ;;
   esac
 done

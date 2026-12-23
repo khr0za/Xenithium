@@ -1341,7 +1341,7 @@ static void check_unpadded_dice_and_nnls() {
             << ", cheap=" << d_chp << "), tree(exp=" << r_exp << ", cheap=" << r_chp << ")\n";
 }
 
-// Verify P5-D Markov prefilter floor hardening: positive XEN_DSPARK_MARKOV_TOPK (16/32)
+// Verify Markov prefilter floor hardening: positive XEN_DSPARK_MARKOV_TOPK (16/32)
 // resolves to the 64-tile budget (>= 16-tile / 256-token floor), direct calls clamp >= 16 tiles,
 // M=4 beam trees recover conditional bigram winners outside top-2 tiles with tau >= 3.0, and
 // non-finite (-inf/NaN) logits never poison LSE softmax or beam sorting.
@@ -1467,7 +1467,7 @@ static void check_markov_prefilter_floor() {
         tree_nf.step_prob[i] < 0.f || tree_nf.cum_prob[i] < 0.f)
       throw std::runtime_error("Non-finite logits poisoned Markov beam LSE probabilities");
 
-  std::cout << "DSpark P5-D MARKOV_TOPK floor (16/32 -> 64 tiles, clamp >= 16 tiles): M=4 beam Tree-16 exact vs full vocab, "
+  std::cout << "DSpark MARKOV_TOPK floor (16/32 -> 64 tiles, clamp >= 16 tiles): M=4 beam Tree-16 exact vs full vocab, "
             << "tau=" << tau_greedy << " (>= 3.0), -inf/NaN LSE hardened\n";
 }
 
@@ -1552,7 +1552,7 @@ static std::vector<int32_t> sharded_chain(const std::string &path, int anchor, i
   return result;
 }
 
-// Verify P7-B: EcoSpec R=1..64 expert-locality tree scoring + valid parent invariants,
+// Verify EcoSpec R=1..64 expert-locality tree scoring + valid parent invariants,
 // GPU confidence early-exit (beam + chain), candidate-space exact stochastic rejection,
 // and Saguaro/PEARL zero-bubble async pre-drafting pipeline.
 static void check_p7b_ecospec_async_early_exit() {
@@ -1796,11 +1796,11 @@ static void check_p7b_ecospec_async_early_exit() {
   if (am.sync_drafts != 1 || asched.async_draft_hits() != 6 || asched.async_draft_misses() != 0)
     throw std::runtime_error("Saguaro/PEARL async pre-drafting did not achieve 100% zero-bubble hit rate");
 
-  std::cout << "DSpark P7-B: EcoSpec R=1..64 trees, GPU early-exit (beam+chain), cands rejection parity, "
+  std::cout << "DSpark: EcoSpec R=1..64 trees, GPU early-exit (beam+chain), cands rejection parity, "
             << "and async pre-draft (hits=" << asched.async_draft_hits() << "/6, sync=" << am.sync_drafts << ")\n";
 }
 
-// Verify P12-A: marginal step_prob beam early-exit (no premature depth-2/3 starvation),
+// Verify marginal step_prob beam early-exit (no premature depth-2/3 starvation),
 // greedy Beam-0 depth-5 reservation + calibrated depth scoring (beam16 strictly dominates lin4/lin5),
 // lossless suffix tree fusion & depth > 5 leaf extension, canonical {6,8,12,16} EcoSpec buckets,
 // and smart async pre-draft skip when a lookup suffix match is already present.
@@ -1844,14 +1844,14 @@ static void check_p12a_beam16_turbo() {
                          0, 16, MarkovSampleParams{0ull, 0ull, 0.f, 0.02f}, mod_tree, &main_ids,
                          nullptr, nullptr, &stopped_mod);
   if (stopped_mod != depth || mod_tree.count != 16 || mod_tree.mask.max_depth != depth)
-    throw std::runtime_error("P12-A: moderate-confidence beam16 stopped early or starved depth 5");
+    throw std::runtime_error("moderate-confidence beam16 stopped early or starved depth 5");
   // Verify Beam-0 main chain (10->20->30->40->50) is completely present on a root-to-leaf path.
   int cur = 0;
   for (int r = 0; r < depth; ++r) {
     int nxt = -1;
     for (int i = 1; i < mod_tree.count; ++i)
       if (mod_tree.parent[i] == cur && mod_tree.ids[i] == main_ids[static_cast<size_t>(r)]) { nxt = i; break; }
-    if (nxt < 0) throw std::runtime_error("P12-A: beam16 missing guaranteed Beam-0 main chain token");
+    if (nxt < 0) throw std::runtime_error("beam16 missing guaranteed Beam-0 main chain token");
     cur = nxt;
   }
 
@@ -1873,7 +1873,7 @@ static void check_p12a_beam16_turbo() {
   const int beam_main = eval_tree(mod_tree, truth_main, 5);
   const int beam_alt = eval_tree(mod_tree, truth_alt, 5);
   if (beam_main != 5 || beam_alt < 4)
-    throw std::runtime_error("P12-A: beam16 failed to dominate lin4/lin5 on main and alt branches");
+    throw std::runtime_error("beam16 failed to dominate lin4/lin5 on main and alt branches");
 
   // 3. Suffix tree fusion & depth > 5 leaf extension through DSparkSchedule (100% lossless greedy parity).
   struct SuffixBeamMock {
@@ -1988,7 +1988,7 @@ static void check_p12a_beam16_turbo() {
   int32_t anchor = 70;
   auto drafts = ssched.first(0, anchor, 5, 1);
   if (ssched.last_tree_mask().max_depth < 9 || ssched.last_tree_mask().rows > 16)
-    throw std::runtime_error("P12-A: suffix tree fusion failed to extend beam16 leaf past depth 5");
+    throw std::runtime_error("suffix tree fusion failed to extend beam16 leaf past depth 5");
   std::vector<int32_t> seg{anchor};
   seg.insert(seg.end(), drafts.begin(), drafts.end());
   const auto &par = ssched.parents(0);
@@ -2009,10 +2009,10 @@ static void check_p12a_beam16_turbo() {
   }
   (void)ssched.accept({{static_cast<int>(path.size()), emitted.data(), 5, path.data()}});
   if (sm.max_seen_depth < 9 || sm.max_accepted < 10)
-    throw std::runtime_error("P12-A: suffix-extended beam16 did not accept >= 10 tokens in one step");
+    throw std::runtime_error("suffix-extended beam16 did not accept >= 10 tokens in one step");
   for (size_t i = 0; i < emitted.size(); ++i) {
     if (emitted[i] != sm.oracle(prompt_toks.size() + 1 + i))
-      throw std::runtime_error("P12-A: suffix-extended beam16 diverged from greedy target");
+      throw std::runtime_error("suffix-extended beam16 diverged from greedy target");
   }
 
   // 4. Canonical {2, 4, 6, 8, 12, 16} EcoSpec trimming and smart async pre-draft skip on lookup hit.
@@ -2024,7 +2024,7 @@ static void check_p12a_beam16_turbo() {
   const auto trimmed = csched.first(0, 70, 5, 1);
   const int rows_out = 1 + static_cast<int>(trimmed.size());
   if (rows_out != 2 && rows_out != 4 && rows_out != 6 && rows_out != 8 && rows_out != 12 && rows_out != 16)
-    throw std::runtime_error("P12-A: calibrated beam_proposals did not snap to canonical {2,4,6,8,12,16} bucket");
+    throw std::runtime_error("calibrated beam_proposals did not snap to canonical {2,4,6,8,12,16} bucket");
 
   struct AsyncLookupMock {
     struct Cfg { int vocab = 512; } cfg;
@@ -2060,16 +2060,16 @@ static void check_p12a_beam16_turbo() {
   alm.picks_out = {11, 12, 13};
   alsched.verify({{0, lseg, 3}});
   if (alm.async_submits != 0)
-    throw std::runtime_error("P12-A: async pre-draft did not skip launch when a 4-gram lookup hit existed");
+    throw std::runtime_error("async pre-draft did not skip launch when a 4-gram lookup hit existed");
   (void)alsched.accept({{3, alm.picks_out.data(), 0}});
 
-  std::cout << "DSpark P12-A: marginal step_prob early-exit, beam16 depth-5 dominance (main=" << beam_main
+  std::cout << "DSpark: marginal step_prob early-exit, beam16 depth-5 dominance (main=" << beam_main
             << ", alt=" << beam_alt << "), suffix leaf extension (depth=" << sm.max_seen_depth
             << ", accepted=" << sm.max_accepted << " in 1 step), canonical bucket=" << rows_out
             << ", lookup async skip=0 submits\n";
 }
 
-// Verify P14-A: online per-depth empirical acceptance calibration p_cal(d, step_prob),
+// Verify online per-depth empirical acceptance calibration p_cal(d, step_prob),
 // greedy Beam-0 depth-5 spine protection in rerank_beam_tree_ecospec, canonical
 // DynaSpec bucket selection across {2, 4, 6, 8, 12, 16}, lossless Beam-0 confidence
 // early-exit (depth 1/2 sharp drop, adaptive depth cap, bit-identical normal path),
@@ -2084,13 +2084,13 @@ static void check_p14a_dynaspec_calibrated() {
     const float pa = d::DepthAcceptCalibrator::prior_accept(j);
     const float pr = d::DepthAcceptCalibrator::prior_raw_prob(j);
     if (!(pa > 0.f && pa < 1.f && pr > 0.f && pr < 1.f))
-      throw std::runtime_error("P14-A: prior_accept/prior_raw_prob out of (0,1)");
+      throw std::runtime_error("prior_accept/prior_raw_prob out of (0,1)");
     if (j > 0 && (pa > d::DepthAcceptCalibrator::prior_accept(j - 1) ||
                   pr > d::DepthAcceptCalibrator::prior_raw_prob(j - 1)))
-      throw std::runtime_error("P14-A: calibration priors are not monotonically non-increasing");
+      throw std::runtime_error("calibration priors are not monotonically non-increasing");
     const float fp = d::DepthAcceptCalibrator::calibrate_step(j, pr, nullptr);
     if (std::abs(fp - pa) > 1e-5f)
-      throw std::runtime_error("P14-A: calibrate_step fixed point violated at prior_raw_prob");
+      throw std::runtime_error("calibrate_step fixed point violated at prior_raw_prob");
   }
   const float pa_hard[15] = {0.35f, 0.25f, 0.18f, 0.12f, 0.08f, 0.08f, 0.08f, 0.08f,
                              0.08f, 0.08f, 0.08f, 0.08f, 0.08f, 0.08f, 0.08f};
@@ -2105,7 +2105,7 @@ static void check_p14a_dynaspec_calibrated() {
   const float p_easy_d0 = d::DepthAcceptCalibrator::calibrate_step(0, 0.45f, pa_easy, obs_warm, pr_easy);
   const float p_sudden_hard = d::DepthAcceptCalibrator::calibrate_step(0, 0.06f, pa_easy, obs_warm, pr_easy);
   if (!(p_easy_d0 > p_hard_d0 + 0.20f) || !(p_sudden_hard < 0.40f))
-    throw std::runtime_error("P14-A: empirical pos_accept/pos_raw_prob calibration shift failed");
+    throw std::runtime_error("empirical pos_accept/pos_raw_prob calibration shift failed");
 
   // 2. Beam-0 depth-5 spine protection inside rerank_beam_tree_ecospec (greedy mode)
   // while preserving Plackett-Luce sibling draw order in stochastic mode.
@@ -2147,26 +2147,26 @@ static void check_p14a_dynaspec_calibrated() {
       d::EcoSpecTree eco{};
       d::rerank_beam_tree_ecospec(raw, cap, cost_iq3, eco, /*preserve_draw_order=*/false);
       if (eco.count != cap || eco.mask.max_depth != 5)
-        throw std::runtime_error("P14-A: rerank_beam_tree_ecospec starved greedy Beam-0 depth-5 spine");
+        throw std::runtime_error("rerank_beam_tree_ecospec starved greedy Beam-0 depth-5 spine");
       for (int i = 1; i <= 5; ++i) {
         if (eco.ids[i] != spine_tok[i - 1] || eco.parent[i] != i - 1)
-          throw std::runtime_error("P14-A: greedy Beam-0 spine displaced from rows 1..5");
+          throw std::runtime_error("greedy Beam-0 spine displaced from rows 1..5");
       }
       const auto chk = d::NativeTreeMask::from_parents(eco.parent, eco.count);
       for (int r = 0; r < eco.count; ++r) {
         if (eco.mask.tree_mask[r] != chk.tree_mask[r])
-          throw std::runtime_error("P14-A: rerank_beam_tree_ecospec NativeTreeMask mismatch");
+          throw std::runtime_error("rerank_beam_tree_ecospec NativeTreeMask mismatch");
       }
     }
     // Stochastic mode keeps valid Plackett-Luce sibling draw order without forcing greedy spine first.
     d::EcoSpecTree eco_st{};
     d::rerank_beam_tree_ecospec(raw, 8, cost_iq3, eco_st, /*preserve_draw_order=*/true);
     if (eco_st.count != 8 || eco_st.ids[0] != 99 || eco_st.parent[0] != -1)
-      throw std::runtime_error("P14-A: stochastic rerank_beam_tree_ecospec failed");
+      throw std::runtime_error("stochastic rerank_beam_tree_ecospec failed");
     const auto chk_st = d::NativeTreeMask::from_parents(eco_st.parent, eco_st.count);
     for (int r = 0; r < eco_st.count; ++r) {
       if (eco_st.mask.tree_mask[r] != chk_st.tree_mask[r])
-        throw std::runtime_error("P14-A: stochastic rerank_beam_tree_ecospec NativeTreeMask mismatch");
+        throw std::runtime_error("stochastic rerank_beam_tree_ecospec NativeTreeMask mismatch");
     }
   }
 
@@ -2193,7 +2193,7 @@ static void check_p14a_dynaspec_calibrated() {
     float csum = 0.f;
     for (int r = 1; r < 16; ++r)
       if (par_rich[r] == u && cal_rich[u] > 0.f) csum += cal_rich[r] / cal_rich[u];
-    if (csum > 1.0001f) throw std::runtime_error("P14-A: sibling calibrated mass exceeded 1.0");
+    if (csum > 1.0001f) throw std::runtime_error("sibling calibrated mass exceeded 1.0");
   }
   const int b2 = cost_iq3.pick_tree_nodes(par_std, sp_r2, 16, nullptr, nullptr, nullptr, 1.5, true);
   const int b4 = cost_iq3.pick_tree_nodes(par_std, sp_r4, 16, nullptr, nullptr, nullptr, 1.5, true);
@@ -2202,14 +2202,14 @@ static void check_p14a_dynaspec_calibrated() {
   const int b12 = cost_iq3.pick_tree_nodes(par_suf, sp_r12, 16, nullptr, nullptr, nullptr, 1.5, true);
   const int b16 = cost_iq3.pick_tree_nodes(par_rich, sp_r16, 16, nullptr, nullptr, nullptr, 1.5, true);
   if (b2 != 2 || b4 != 4 || b6 != 6 || b8 != 8 || b12 != 12 || b16 != 16)
-    throw std::runtime_error("P14-A: DynaSpec bucket selection missed {2,4,6,8,12,16} regimes: got " +
+    throw std::runtime_error("DynaSpec bucket selection missed {2,4,6,8,12,16} regimes: got " +
                              std::to_string(b2) + "," + std::to_string(b4) + "," + std::to_string(b6) + "," +
                              std::to_string(b8) + "," + std::to_string(b12) + "," + std::to_string(b16));
   // Hard empirical slot must shrink rich-tree bucket compared to easy empirical slot.
   const int b16_hard = cost_iq3.pick_tree_nodes(par_rich, sp_r16, 16, pa_hard, obs_warm, pr_hard, 1.5, true);
   const int b16_easy = cost_iq3.pick_tree_nodes(par_rich, sp_r16, 16, pa_easy, obs_warm, pr_easy, 1.5, true);
   if (!(b16_hard < b16_easy))
-    throw std::runtime_error("P14-A: hard empirical pos_accept did not tighten bucket vs easy slot");
+    throw std::runtime_error("hard empirical pos_accept did not tighten bucket vs easy slot");
 
   // 4. Lossless Beam-0 confidence early-exit in markov_beam_expand_ref & build_markov_beam_tree:
   // (a) depth-1 drop, (b) depth-2 sharp cliff, (c) strong-alt rescue, (d) adaptive max_beam_depth,
@@ -2242,7 +2242,7 @@ static void check_p14a_dynaspec_calibrated() {
                          0, 16, MarkovSampleParams{0ull, 0ull, 0.f, 0.02f, 0.10f, 0}, t_d1,
                          nullptr, nullptr, nullptr, &st_d1);
   if (st_d1 != 1 || t_d1.mask.max_depth != 1 || t_d1.count > 5)
-    throw std::runtime_error("P14-A: Beam-0 depth-1 sharp drop did not halt at depth 1");
+    throw std::runtime_error("Beam-0 depth-1 sharp drop did not halt at depth 1");
 
   // (b) Depth-2 sharp relative cliff (strong depth 1 ~ 0.92, cliff at depth 2 ~ 0.115 < 0.92*0.22) halts at depth 2.
   std::vector<float> d2_cliff_logits(static_cast<size_t>(depth) * vocab, 0.f);
@@ -2254,7 +2254,7 @@ static void check_p14a_dynaspec_calibrated() {
                          0, 16, MarkovSampleParams{0ull, 0ull, 0.f, 0.02f, 0.10f, 0}, t_d2,
                          nullptr, nullptr, nullptr, &st_d2);
   if (st_d2 != 2 || t_d2.mask.max_depth != 2)
-    throw std::runtime_error("P14-A: Beam-0 depth-2 sharp cliff did not halt at depth 2");
+    throw std::runtime_error("Beam-0 depth-2 sharp cliff did not halt at depth 2");
 
   // (c) Strong alternate beam at depth 2 (via Markov bigram edge 11->21 while Beam-0 10->20 collapses)
   // rescues expansion past depth 2.
@@ -2280,7 +2280,7 @@ static void check_p14a_dynaspec_calibrated() {
                          0, 16, MarkovSampleParams{0ull, 0ull, 0.f, 0.02f, 0.10f, 0}, t_rescue,
                          nullptr, nullptr, nullptr, &st_rescue);
   if (st_rescue != depth || t_rescue.mask.max_depth < 4)
-    throw std::runtime_error("P14-A: depth-2 early-exit prematurely killed strong alternate beam");
+    throw std::runtime_error("depth-2 early-exit prematurely killed strong alternate beam");
 
   // (d) Normal/high-confidence logits are 100% bit-identical with beam0_drop_cut enabled,
   // while adaptive max_beam_depth = 2 halts cleanly at depth 2.
@@ -2304,12 +2304,12 @@ static void check_p14a_dynaspec_calibrated() {
                          nullptr, nullptr, nullptr, &st_cap2);
   if (st_base != depth || st_drop != depth || t_base.count != t_drop.count || st_cap2 != 2 ||
       t_cap2.mask.max_depth != 2)
-    throw std::runtime_error("P14-A: normal-confidence bit-exact parity or max_beam_depth=2 failed");
+    throw std::runtime_error("normal-confidence bit-exact parity or max_beam_depth=2 failed");
   for (int i = 0; i < t_base.count; ++i) {
     if (t_base.ids[i] != t_drop.ids[i] || t_base.parent[i] != t_drop.parent[i] ||
         t_base.step_prob[i] != t_drop.step_prob[i] || t_base.cum_prob[i] != t_drop.cum_prob[i] ||
         t_base.mask.tree_mask[i] != t_drop.mask.tree_mask[i])
-      throw std::runtime_error("P14-A: beam0_drop_cut altered normal-confidence MarkovBeamTree");
+      throw std::runtime_error("beam0_drop_cut altered normal-confidence MarkovBeamTree");
   }
   // Host build_markov_beam_tree early-exit cap matches depth-2 halt cleanly.
   MarkovBeamCand hcands[12]{};
@@ -2324,7 +2324,7 @@ static void check_p14a_dynaspec_calibrated() {
   build_markov_beam_tree(hcands, 6, 7, 16, ht_drop, false, 0, 0.10f);
   build_markov_beam_tree(hcands, 6, 7, 16, ht_cap2, false, 2, 0.f);
   if (ht_full.mask.max_depth != 4 || ht_drop.mask.max_depth != 2 || ht_cap2.mask.max_depth != 2)
-    throw std::runtime_error("P14-A: host build_markov_beam_tree early-exit or depth cap mismatch");
+    throw std::runtime_error("host build_markov_beam_tree early-exit or depth cap mismatch");
 
   // 5. End-to-end DSparkSchedule DynaSpec run: hard vs easy regimes select R=2..16 dynamically
   // while preserving 100% lossless bit-exact greedy target output and valid NativeTreeMask.
@@ -2447,7 +2447,7 @@ static void check_p14a_dynaspec_calibrated() {
   dm.regime = 0;
   auto drafts = dsched.first(0, cur_tok, 5, 1);
   if (1 + static_cast<int>(drafts.size()) != 2)
-    throw std::runtime_error("P14-A: DSparkSchedule did not drop hard token to R=2");
+    throw std::runtime_error("DSparkSchedule did not drop hard token to R=2");
   std::vector<int32_t> emitted_all;
   for (int step = 0; step < 6; ++step) {
     std::vector<int32_t> seg{cur_tok};
@@ -2480,7 +2480,7 @@ static void check_p14a_dynaspec_calibrated() {
   for (int32_t got : emitted_all) {
     ref_h = dm.mix(ref_h, ref_t);
     if (got != dm.pick(ref_h))
-      throw std::runtime_error("P14-A: DynaSpec adaptive schedule diverged from exact greedy target");
+      throw std::runtime_error("DynaSpec adaptive schedule diverged from exact greedy target");
     ref_t = got;
   }
   bool saw_r2 = false, saw_r6 = false, saw_tree = false;
@@ -2490,7 +2490,7 @@ static void check_p14a_dynaspec_calibrated() {
     saw_tree |= (r >= 8);
   }
   if (!saw_r2 || !saw_r6 || !saw_tree)
-    throw std::runtime_error("P14-A: DSparkSchedule did not transition dynamically across R=2, R=6, and R>=8 tree");
+    throw std::runtime_error("DSparkSchedule did not transition dynamically across R=2, R=6, and R>=8 tree");
 
   // 6. Single-element XEN_DRAFT_DEPTHS=5 (opt.depths = {5}) with beam trees must keep DynaSpec
   // bucket trimming and Beam-0 early exit active, while multi-entry opt.depths = {5, 4} stays fixed.
@@ -2509,7 +2509,7 @@ static void check_p14a_dynaspec_calibrated() {
     const auto d5_conf = dsched_d5.first(0, 17, 5, 1);
     if (1 + static_cast<int>(d5_hard.size()) != 2 || 1 + static_cast<int>(d5_conf.size()) != 6 ||
         !(d5_sp.beam0_drop_cut >= 0.08f))
-      throw std::runtime_error("P14-A: single-element depths={5} disabled beam-tree DynaSpec or Beam-0 early exit");
+      throw std::runtime_error("single-element depths={5} disabled beam-tree DynaSpec or Beam-0 early exit");
 
     DynaSpecMock dm_multi;
     d::DSparkSchedule<DynaSpecMock> dsched_multi(dm_multi, 1, {.tree = 16, .tree_seqs = 1, .lookup = 0, .depths = {5, 4}});
@@ -2522,16 +2522,16 @@ static void check_p14a_dynaspec_calibrated() {
     const auto multi_hard = dsched_multi.first(0, 17, 5, 1);
     const auto multi_sp = d::spark::active_slot_sample_params()[0];
     if (1 + static_cast<int>(multi_hard.size()) != 16 || multi_sp.beam0_drop_cut != 0.f)
-      throw std::runtime_error("P14-A: multi-entry depths={5,4} did not preserve fixed beam-tree depth");
+      throw std::runtime_error("multi-entry depths={5,4} did not preserve fixed beam-tree depth");
   }
 
-  std::cout << "DSpark P14-A: calibrated DynaSpec buckets={" << b2 << "," << b4 << "," << b6 << "," << b8 << ","
+  std::cout << "DSpark: calibrated DynaSpec buckets={" << b2 << "," << b4 << "," << b6 << "," << b8 << ","
             << b12 << "," << b16 << "}, hard/easy=" << b16_hard << "/" << b16_easy
             << ", Beam-0 depth-5 protected, early-exit(d1=" << st_d1 << ", d2=" << st_d2 << ", rescue=" << st_rescue
             << ", cap2=" << st_cap2 << "), bit-exact greedy (" << emitted_all.size() << " tokens)\n";
 }
 
-// Verify P15-A: Screened DSpark LM head (TP8->TP4 lm2 merge bit-exactness, tile/row budgets,
+// Verify Screened DSpark LM head (TP8->TP4 lm2 merge bit-exactness, tile/row budgets,
 // 2-bit screen + rescore beam parity, greedy order round-trip, 4-way beam_merge sub-reduction)
 // and startup StepGraph pre-warm planners.
 static void check_p15a_dspark_screen_and_prewarm() {
@@ -2563,21 +2563,21 @@ static void check_p15a_dspark_screen_and_prewarm() {
   std::vector<float> s_merged;
   sp::merge_lm_i2_shards_host(p0.data(), s0.data(), p1.data(), s1.data(), n0, kk, p_merged, s_merged);
   if (p_merged != p_full || s_merged != s_full)
-    throw std::runtime_error("P15-A: merged TP8->TP4 lm2 codes or scales differ from full TP4 pack");
+    throw std::runtime_error("merged TP8->TP4 lm2 codes or scales differ from full TP4 pack");
 
   // 2. DSpark LM screen tile and row-cap budgets across TP4, PP2, and EP2.
   if (sp::dspark_lm_screen_tiles(32, 8, 0, true) != 32 || sp::dspark_lm_screen_tiles(32, 8, 64, true) != 32 ||
       sp::dspark_lm_screen_tiles(16, 8, 0, true) != 16 || sp::dspark_lm_screen_tiles(4, 8, 0, true) != 8 ||
       sp::dspark_lm_screen_tiles(0, 8, 64, true) != 0)
-    throw std::runtime_error("P15-A: EP2 lm2 screen tile budget mismatch");
+    throw std::runtime_error("EP2 lm2 screen tile budget mismatch");
   if (sp::dspark_lm_screen_tiles(32, 8, 0, false) != 64 || sp::dspark_lm_screen_tiles(32, 4, 0, false) != 64 ||
       sp::dspark_lm_screen_tiles(16, 8, 0, false) != 32 || sp::dspark_lm_screen_tiles(16, 8, 64, false) != 64 ||
       sp::dspark_lm_screen_tiles(0, 8, 64, false) != 0)
-    throw std::runtime_error("P15-A: TP4 lm2 screen tile budget mismatch");
+    throw std::runtime_error("TP4 lm2 screen tile budget mismatch");
   if (sp::dspark_lm_screen_max_rows(false, false, 32) != 16 ||
       sp::dspark_lm_screen_max_rows(true, false, 32) != 32 ||
       sp::dspark_lm_screen_max_rows(false, true, 32) != 32)
-    throw std::runtime_error("P15-A: lm2 screen max_rows budget mismatch");
+    throw std::runtime_error("lm2 screen max_rows budget mismatch");
 
   // 3. 2-bit screen + exact rescore preserves greedy Markov beam tree identically on peaked logits.
   constexpr int vocab = 512, hidden = 128, depth = 4;
@@ -2628,10 +2628,10 @@ static void check_p15a_dspark_screen_and_prewarm() {
   sp::markov_beam_expand_ref(5, depth, vocab, w1.data(), w2_i8.data(), w2_sc.data(), y_screened.data(), screen_t, 8,
                              {}, tree_scr, &ids_scr);
   if (ids_full != ids_scr || tree_full.count != tree_scr.count)
-    throw std::runtime_error("P15-A: screened DSpark LM head diverged from full LM head on peaked greedy beam");
+    throw std::runtime_error("screened DSpark LM head diverged from full LM head on peaked greedy beam");
   for (int i = 0; i < tree_full.count; ++i)
     if (tree_full.ids[i] != tree_scr.ids[i] || tree_full.parent[i] != tree_scr.parent[i])
-      throw std::runtime_error("P15-A: screened beam tree node mismatch");
+      throw std::runtime_error("screened beam tree node mismatch");
 
   // 4. Greedy beam_pack_tile order round-trip and 4-way beam_merge sub-reduction parity.
   const std::array<float, 10> probes = {
@@ -2640,14 +2640,14 @@ static void check_p15a_dspark_screen_and_prewarm() {
   for (float v : probes) {
     const float rt = sp::markov_score_from_order(sp::markov_order_f32(v));
     if (v == 0.f) {
-      if (!(rt == 0.f && !std::signbit(rt))) throw std::runtime_error("P15-A: signed-zero order round-trip failed");
+      if (!(rt == 0.f && !std::signbit(rt))) throw std::runtime_error("signed-zero order round-trip failed");
     } else if (std::bit_cast<uint32_t>(rt) != std::bit_cast<uint32_t>(v)) {
-      throw std::runtime_error("P15-A: greedy order_scores -> markov_score_from_order bit mismatch");
+      throw std::runtime_error("greedy order_scores -> markov_score_from_order bit mismatch");
     }
   }
   const float nan_rt = sp::markov_score_from_order(sp::markov_order_f32(std::numeric_limits<float>::quiet_NaN()));
   if (!std::isinf(nan_rt) || nan_rt > 0.f)
-    throw std::runtime_error("P15-A: NaN order round-trip did not map to -INFINITY");
+    throw std::runtime_error("NaN order round-trip did not map to -INFINITY");
 
   // Compare sequential vs 4-way strided beam_merge over 64 tiles.
   std::vector<float> tile_max(64), tile_sum(64);
@@ -2664,57 +2664,57 @@ static void check_p15a_dspark_screen_and_prewarm() {
     sp::beam_combine_lse_host(par_m, par_s, sm, ss);
   }
   if (seq_m != par_m || std::abs(seq_s - par_s) > 1e-4f * seq_s)
-    throw std::runtime_error("P15-A: 4-way beam_merge LSE reduction diverged from sequential");
+    throw std::runtime_error("4-way beam_merge LSE reduction diverged from sequential");
 
   // 5. Startup StepGraph pre-warm planners (bare, linear, beam8, beam16, single-bound vs multi-bound, cold vs resident).
   const auto bare_lin = sp::prewarm_linear_rows(0, false, 0, 32);
   const auto bare_tree = sp::prewarm_tree_rows(false, 0, 32);
   if (bare_lin != std::vector<int>({1}) || !bare_tree.empty())
-    throw std::runtime_error("P15-A: bare pre-warm row plan mismatch");
+    throw std::runtime_error("bare pre-warm row plan mismatch");
   const auto lin3_rows = sp::prewarm_linear_rows(3, false, 0, 32);
   if (lin3_rows != std::vector<int>({1, 2, 3, 4}))
-    throw std::runtime_error("P15-A: lin3 pre-warm row plan mismatch");
+    throw std::runtime_error("lin3 pre-warm row plan mismatch");
   const auto b8_lin = sp::prewarm_linear_rows(5, true, 8, 32);
   const auto b8_tree = sp::prewarm_tree_rows(true, 8, 32);
   if (b8_lin != std::vector<int>({1, 2, 4, 6, 8}) || b8_tree != std::vector<int>({4, 6, 8}))
-    throw std::runtime_error("P15-A: beam8 pre-warm row plan mismatch");
+    throw std::runtime_error("beam8 pre-warm row plan mismatch");
   const auto b16_tree = sp::prewarm_tree_rows(true, 16, 32);
   if (b16_tree != std::vector<int>({4, 6, 8, 12, 16}))
-    throw std::runtime_error("P15-A: beam16 pre-warm row plan mismatch");
+    throw std::runtime_error("beam16 pre-warm row plan mismatch");
   if (sp::prewarm_csa_bounds(16384, true, true) != std::vector<int64_t>({1024, 4096, 16384}) ||
       sp::prewarm_csa_bounds(16384, false, true) != std::vector<int64_t>({1024, 4096}) ||
       sp::prewarm_csa_bounds(16384, true, false) != std::vector<int64_t>({4096}) ||
       sp::prewarm_csa_bounds(2048, true, false) != std::vector<int64_t>({1024}))
-    throw std::runtime_error("P15-A: CSA bound pre-warm plan mismatch");
+    throw std::runtime_error("CSA bound pre-warm plan mismatch");
 
   for (int64_t bound : {int64_t(1024), int64_t(4096), int64_t(16384)}) {
     const int64_t pos0 = sp::prewarm_prompt_len_for_bound(bound, 16, 16384);
     for (int r : {1, 2, 4, 6, 8, 12, 16}) {
       const auto lk = d::StepGraphKey::make(r, 0, pos0 + r, 16384, 0, 0);
-      if (lk.bound != bound) throw std::runtime_error("P15-A: prewarm_prompt_len_for_bound missed target CSA bound");
+      if (lk.bound != bound) throw std::runtime_error("prewarm_prompt_len_for_bound missed target CSA bound");
     }
   }
   for (int r : b16_tree) {
     const auto mask = sp::prewarm_tree_mask(r);
     if (mask.rows != r || mask.is_chain() || mask.max_depth < 1 || mask.max_depth >= r)
-      throw std::runtime_error("P15-A: invalid prewarm_tree_mask");
+      throw std::runtime_error("invalid prewarm_tree_mask");
     const auto nk = d::StepGraphKey::make_native_tree(r, 2049 + mask.max_depth + 1, 16384, 0, 0);
     const auto lk = d::StepGraphKey::make(r, 0, 2049 + r, 16384, 0, 0);
     if (nk.bound != 4096 || nk.bucket() == lk.bucket())
-      throw std::runtime_error("P15-A: prewarm_tree_mask did not hit distinct native_tree StepGraph bucket");
+      throw std::runtime_error("prewarm_tree_mask did not hit distinct native_tree StepGraph bucket");
   }
   if (sp::resolve_lookup_len(0, 4) != 0 || sp::resolve_lookup_len(-1, 4) != 0 ||
       sp::resolve_lookup_len(0, 0) != 0 || sp::resolve_lookup_len(1, 4) != 4 ||
       sp::resolve_lookup_len(1, 0) != 4 || sp::resolve_lookup_len(1, 6) != 6 ||
       sp::resolve_lookup_len(4, 4) != 4 || sp::resolve_lookup_len(2, 4) != 2 ||
       sp::resolve_lookup_len(99, 4) != 8)
-    throw std::runtime_error("P15-A: resolve_lookup_len mismatch");
+    throw std::runtime_error("resolve_lookup_len mismatch");
 
-  std::cout << "DSpark P15-A: lm2 TP8->TP4 merge bit-exact, screened beam parity exact, "
+  std::cout << "DSpark: lm2 TP8->TP4 merge bit-exact, screened beam parity exact, "
             << "4-way beam_merge parity ok, StepGraph pre-warm plans verified\n";
 }
 
-// Verify P18-B: confidence-gated 2-pass iterative DSpark (depth 5 -> 10, zero L.cache mutation),
+// Verify confidence-gated 2-pass iterative DSpark (depth 5 -> 10, zero L.cache mutation),
 // R=32 Markov/SAM tree cap + deep leaf grafting (depth 5 & 10 leaves), and DynaSpec {2..32} buckets.
 static void check_p18b_twopass_sam32_dynaspec() {
   namespace sp = xenithium::arch::deepseek41::spark;
@@ -2724,10 +2724,10 @@ static void check_p18b_twopass_sam32_dynaspec() {
   // 1. Header-level R=32 caps and pre-warm tree row plans.
   if (sp::markov_tree_max_nodes != 32 || sp::markov_tree_max_nodes > d::NativeTreeMask::kMaxNodes ||
       core::SuffixDrafter::kBeamFusionMaxNodes != 32 || core::VerifyPrefetchResult::kMaxRows != 32)
-    throw std::runtime_error("P18-B: R=32 tree or prefetch cap mismatch");
+    throw std::runtime_error("R=32 tree or prefetch cap mismatch");
   if (sp::prewarm_tree_rows(true, 32, 32) != std::vector<int>({4, 6, 8, 12, 16, 24, 32}) ||
       sp::prewarm_tree_rows(true, 24, 32) != std::vector<int>({4, 6, 8, 12, 16, 24}))
-    throw std::runtime_error("P18-B: prewarm_tree_rows did not include 24 and 32 buckets");
+    throw std::runtime_error("prewarm_tree_rows did not include 24 and 32 buckets");
 
   // 2. Confidence gating for Pass-2 launch (cum_prob >= 0.30 or step_prob >= 0.70, greedy, full depth 5).
   const sp::MarkovBeamLeaf leaf_cum{5, 5, 42, 0.62f, 0.31f};
@@ -2742,7 +2742,7 @@ static void check_p18b_twopass_sam32_dynaspec() {
       sp::markov_pass2_should_launch(leaf_mask, 5, 5, false) ||
       sp::markov_pass2_should_launch(leaf_cum, 5, 5, true) ||
       sp::markov_pass2_should_launch(leaf_cum, 5, 0, false))
-    throw std::runtime_error("P18-B: markov_pass2_should_launch confidence/safety gate mismatch");
+    throw std::runtime_error("markov_pass2_should_launch confidence/safety gate mismatch");
 
   // 3. DepthAcceptCalibrator::evaluate_pass2 auto-gating across hard, degraded, cold, and high-acc streams.
   d::DraftCostNNLS cost_iq3(0.95, 11.0, 0.40, 0.19);
@@ -2766,7 +2766,7 @@ static void check_p18b_twopass_sam32_dynaspec() {
   const auto dec_pp2 = cost_iq3.evaluate_pass2(pa_easy, obs_p2, nullptr, 32, 0.0);
   if (!dec_cold.enable || dec_hard.enable || dec_fail.enable || !dec_easy.enable || !(dec_easy.net_tps_delta > 0.0) ||
       !dec_pp2.enable || !(dec_pp2.net_tps_delta > dec_easy.net_tps_delta))
-    throw std::runtime_error("P18-B: DepthAcceptCalibrator::evaluate_pass2 gating failed");
+    throw std::runtime_error("DepthAcceptCalibrator::evaluate_pass2 gating failed");
 
   // 4. 2-pass candidate merge (depths 1..10, <= 32 nodes), strict topological parent order,
   // exact cum_prob chain rule, and zero uncommitted L.cache addressing invariant.
@@ -2787,7 +2787,7 @@ static void check_p18b_twopass_sam32_dynaspec() {
   const sp::MarkovBeamLeaf found_leaf = sp::find_markov_beam0_leaf(st1.cands, st1.cand_count, 5);
   if (found_leaf.idx != 13 || found_leaf.depth != 5 || found_leaf.token != 105 ||
       !sp::markov_pass2_should_launch(found_leaf, 5, 5, false))
-    throw std::runtime_error("P18-B: find_markov_beam0_leaf missed Pass-1 depth-5 leaf");
+    throw std::runtime_error("find_markov_beam0_leaf missed Pass-1 depth-5 leaf");
 
   sp::MarkovBeamState st2{};
   st2.cands[0] = {found_leaf.token, -1, 0, 0, 1.f, 1.f, 0.f};
@@ -2807,32 +2807,32 @@ static void check_p18b_twopass_sam32_dynaspec() {
   std::array<sp::MarkovBeamCand, sp::markov_beam_max_cand_2pass> merged{};
   const int merged_n = sp::merge_markov_two_pass_cands(st1, found_leaf, st2, merged.data(), static_cast<int>(merged.size()));
   if (merged_n != st1.cand_count + st2.cand_count - 1)
-    throw std::runtime_error("P18-B: merge_markov_two_pass_cands count mismatch");
+    throw std::runtime_error("merge_markov_two_pass_cands count mismatch");
   for (int i = 1; i < merged_n; ++i) {
     if (merged[static_cast<size_t>(i)].parent < 0 || merged[static_cast<size_t>(i)].parent >= i)
-      throw std::runtime_error("P18-B: merged 2-pass candidates broke causal parent order");
+      throw std::runtime_error("merged 2-pass candidates broke causal parent order");
   }
   const auto &d10_cand = merged[static_cast<size_t>(st1.cand_count + 12)];
   if (d10_cand.depth != 10 || d10_cand.token != 110 || std::abs(d10_cand.cum_prob - found_leaf.cum_prob * cp2) > 1e-5f)
-    throw std::runtime_error("P18-B: merged depth-10 token or chain-rule cum_prob mismatch");
+    throw std::runtime_error("merged depth-10 token or chain-rule cum_prob mismatch");
 
   sp::MarkovBeamTree tree32{};
   sp::build_markov_beam_tree(merged.data(), merged_n, 7, 32, tree32, false);
   if (tree32.count != 31 || tree32.mask.max_depth != 10 || tree32.parent[0] != -1)
-    throw std::runtime_error("P18-B: 2-pass build_markov_beam_tree did not reach depth 10 inside R<=32");
+    throw std::runtime_error("2-pass build_markov_beam_tree did not reach depth 10 inside R<=32");
   for (int d_i = 1; d_i <= 10; ++d_i) {
     if (tree32.ids[d_i] != 100 + d_i || tree32.parent[d_i] != d_i - 1)
-      throw std::runtime_error("P18-B: 2-pass Beam-0 depth-10 spine displaced");
+      throw std::runtime_error("2-pass Beam-0 depth-10 spine displaced");
   }
   const auto chk32 = d::NativeTreeMask::from_parents(tree32.parent, tree32.count);
   for (int r = 0; r < tree32.count; ++r) {
     if (tree32.mask.tree_mask[r] != chk32.tree_mask[r])
-      throw std::runtime_error("P18-B: 2-pass NativeTreeMask bitmask mismatch");
+      throw std::runtime_error("2-pass NativeTreeMask bitmask mismatch");
   }
   // Verify Position{slot, p0} attention read boundary stays strictly inside committed [0..p0-1] even for p0 < 128.
   const sp::Position p_small{0, 7};
   if (p_small.history() != 7 || p_small.past(6) != 6)
-    throw std::runtime_error("P18-B: committed L.cache Position boundary check failed");
+    throw std::runtime_error("committed L.cache Position boundary check failed");
 
   // 5. DynaSpec {2, 4, 6, 8, 12, 16, 24, 32} bucket selection including R=24 and R=32 regimes.
   int8_t par_24[32]{};
@@ -2864,7 +2864,7 @@ static void check_p18b_twopass_sam32_dynaspec() {
   const int b24 = cost_iq3.pick_tree_nodes(par_24, sp_24, 32, pa_high_deep, obs_deep, nullptr, 1.2, true);
   const int b32 = cost_iq3.pick_tree_nodes(par_32, sp_32, 32, pa_high_deep, obs_deep, nullptr, 1.2, true);
   if (b24 != 24 || b32 != 32)
-    throw std::runtime_error("P18-B: DynaSpec failed to select R=24/R=32 buckets: got " +
+    throw std::runtime_error("DynaSpec failed to select R=24/R=32 buckets: got " +
                              std::to_string(b24) + "," + std::to_string(b32));
 
   // 6. End-to-end DSparkSchedule (opt.tree = 32, lookup = 4): 2-pass depth-10 tree + SAM leaf grafting
@@ -2942,7 +2942,7 @@ static void check_p18b_twopass_sam32_dynaspec() {
           sim.push_back(nxt);
         }
         if (cache_committed_end != end_before_p2)
-          throw std::runtime_error("P18-B: Pass 2 mutated committed L.cache watermark");
+          throw std::runtime_error("Pass 2 mutated committed L.cache watermark");
       }
       // Add Beam-1 side branch at root so tree is non-chain and Beam-1 protection is exercised.
       if (t.count < budget && t.count < sp::markov_tree_max_nodes) {
@@ -2995,7 +2995,7 @@ static void check_p18b_twopass_sam32_dynaspec() {
   d::DSparkSchedule<TwoPassSam32Mock> sched(mock, 1, {.tree = 32, .tree_seqs = 1, .lookup = 4});
   sched.begin(0);
   sched.prompt(0, mock.seq.data(), static_cast<int>(mock.seq.size()));
-  if (sched.max_tree_nodes() != 32) throw std::runtime_error("P18-B: DSparkSchedule max_tree_nodes != 32");
+  if (sched.max_tree_nodes() != 32) throw std::runtime_error("DSparkSchedule max_tree_nodes != 32");
 
   // Step 0 (pre-calibration): full 2-pass (depth 10) + 20-token suffix graft fills R=32 with Beam-1 intact!
   int32_t cur_tok = 53;
@@ -3003,11 +3003,11 @@ static void check_p18b_twopass_sam32_dynaspec() {
   auto drafts = sched.first(0, cur_tok, 5, 1);
   const auto &par1_v = sched.parents(0);
   if (mock.pass2_launches != 1 || static_cast<int>(par1_v.size()) != 32)
-    throw std::runtime_error("P18-B: 2-pass + suffix R=32 first draft did not trigger full 32-node tree");
+    throw std::runtime_error("2-pass + suffix R=32 first draft did not trigger full 32-node tree");
   // Verify Beam-1 side branch (second child of root) survived grafting inside R=32.
   int root_children = 0;
   for (size_t r = 1; r < par1_v.size(); ++r) root_children += (par1_v[r] == 0);
-  if (root_children < 2) throw std::runtime_error("P18-B: Beam-1 side branch lost during R=32 suffix graft");
+  if (root_children < 2) throw std::runtime_error("Beam-1 side branch lost during R=32 suffix graft");
 
   // Calibrate NNLS cost model after Step 0 first draft so Steps 1..2 exercise DynaSpec R=2..32 switching.
   sched.cost_model().observe(1, 12.5);
@@ -3048,7 +3048,7 @@ static void check_p18b_twopass_sam32_dynaspec() {
   for (int32_t got : emitted) {
     ref_seq.push_back(ref_tok);
     if (got != mock.target_next(ref_seq))
-      throw std::runtime_error("P18-B: 2-pass + SAM32 schedule diverged from exact greedy target");
+      throw std::runtime_error("2-pass + SAM32 schedule diverged from exact greedy target");
     ref_tok = got;
   }
   bool saw_r32 = false, saw_compact = false, saw_rescaled = false;
@@ -3058,9 +3058,9 @@ static void check_p18b_twopass_sam32_dynaspec() {
     if (i == 2) saw_rescaled = (mock.seen_rows[i] >= 12);
   }
   if (!saw_r32 || !saw_compact || !saw_rescaled || mock.pass2_launches != 2 || emitted.size() < 28)
-    throw std::runtime_error("P18-B: end-to-end 2-pass/DynaSpec R=32 + compact transition mismatch");
+    throw std::runtime_error("end-to-end 2-pass/DynaSpec R=32 + compact transition mismatch");
 
-  std::cout << "DSpark P18-B: 2-pass DSpark (depth 5->10, zero L.cache mutation), R=32 SAM leaf graft, "
+  std::cout << "DSpark: 2-pass DSpark (depth 5->10, zero L.cache mutation), R=32 SAM leaf graft, "
             << "DynaSpec {2..32} (b24=" << b24 << ", b32=" << b32 << "), bit-exact greedy ("
             << emitted.size() << " tokens)\n";
 }

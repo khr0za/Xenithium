@@ -8,7 +8,7 @@
 //   fp32): x = attn_norm-L, 32 tokens from a zero state, out vs kda_out-L. Plain (fp64, no activation rounding): relative L2
 //   error <= 2e-2. ggml-emulated (the activations rounded as llama.cpp's x86 CPU backend does before each mul_mat): <= 1e-3.
 //   The conv outputs and the scan output o are printed against kda_{q,k,v}_conv-L and kda_scan_out-L when present.
-// Derived from ggml (llama.cpp), MIT License, Copyright (c) 2023-2024 The ggml authors.
+// Derived from ggml (llama.cpp), MIT License, Copyright (c) 2023-2026 The ggml authors.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>

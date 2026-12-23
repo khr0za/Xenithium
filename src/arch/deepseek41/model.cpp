@@ -2268,7 +2268,7 @@ static auto attention_input(auto &card, int layer, bool native_tree) {
   return saved ? saved : card.x;
 }
 
-// Layer l's attention on x -> y, all cards. Device: csa_prep, csa_index (sources only), optional P7-F cold KV promote, csa_decode.
+// Layer l's attention on x -> y, all cards. Device: csa_prep, csa_index (sources only), optional cold KV promote, csa_decode.
 void Model::submit_attention(int l, int rows, int64_t bound, int seg_rows, bool defer_reduce) {
   if (hattn_) {
     host_attention(l);

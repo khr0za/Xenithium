@@ -1,3 +1,4 @@
+// Parts derived from Basalt (https://github.com/jesdga95/basalt), MIT License, Copyright (c) 2026 Jesús Gulfo.
 #include "xenithium/kernels/moe/inkling2_ref.hpp"
 
 #include <algorithm>

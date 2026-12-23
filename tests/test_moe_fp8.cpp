@@ -1168,7 +1168,7 @@ BitDiff bit_diff(const std::vector<uint16_t> &a, const std::vector<uint16_t> &b,
 }
 // 300 rows, each a scaled copy of one of x's rows (a scale keeps the route), so that some experts get several full
 // blocks and others a few rows; the first 5, 45, 70 and all of them. Each kernel pair runs twice, with the same bits.
-// The two pairs round alike but for a few values in a million: 1 step in at most 10 of 4.9 million on core5.
+// The two pairs round alike but for a few values in a million: 1 step in at most 10 of 4.9 million on a B70.
 void test_rows_blocks(xenithium::Fabric &f, Bank &b, const std::vector<float> &x) {
   constexpr int kRows = 300;
   const int H = b.H, base = static_cast<int>(x.size()) / H;

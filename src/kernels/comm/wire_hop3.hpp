@@ -62,7 +62,7 @@ inline constexpr size_t kWideArriveOff = 60;
 inline constexpr size_t kWideDepartOff = 61;
 inline constexpr size_t kCopyDoneOff = 62;
 inline constexpr int kWideRsMaxTokens = 64;  // kDecodeRows in moe.cpp follows it. The kernels here hold 64 rows.
-// INT8 hop 3 above this many rows uses the launches from before 85106e70. With the two kernels of that commit,
+// INT8 hop 3 above this many rows uses the separate launches. With the two fused INT8 kernels,
 // xenithium-test-wire lost all eight cards at 9 INT8 rows. The faulting instruction is not known.
 inline constexpr int kI8FusedMaxTokens = 8;
 
@@ -496,7 +496,7 @@ struct CeQuadInfo {
   bool dec_ok() const { return ok() && dec_recv[0] != nullptr; }
 };
 
-// Multi-stage Copy-Engine RS+AG handle exposed for P17-B/P17-D dual-stream M0/M1 parity-slot overlap
+// Multi-stage Copy-Engine RS+AG handle exposed for dual-stream M0/M1 parity-slot overlap
 // and fused MoE reduce(1) + next-layer mhc_post_pre on TP8 and TP4 prefill.
 struct CeReduceHandle {
   Plan plan{};
@@ -1599,7 +1599,7 @@ sycl::event oct_intra_quad(sycl::queue &q, int rows, int n, const PairWire &wire
   return ev;
 }
 
-// Deferred striped RS-only entry point for P17-D MoE decode (TP8 R=2..16):
+// Deferred striped RS-only entry point for MoE decode (TP8 R=2..16):
 // executes OctReduceScatterI8WideK (or OctReduceScatterI8K / OctReduceScatterK + quant) directly from
 // the fused expert combine functor into dma.buf send Slot 2 + sent[0], leaving Hop-3 DMA + AG + mhc_post_pre
 // to pair_reduce_mhc_post_pre(..., /*part=*/nullptr, ...) at layer l+1 (zero intermediate FP32 hold round-trip).

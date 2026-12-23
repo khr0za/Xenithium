@@ -122,7 +122,7 @@ struct VerifyPrefetchGuard {
 };
 
 // Capability handshake without altering StepModel's vtable in batch_engine.hpp:
-// models supporting zero-pad arbitrary per-slot heterogeneous BatchWindow segments (#49)
+// models supporting zero-pad arbitrary per-slot heterogeneous BatchWindow segments
 // return a single zeroed RowClasses sentinel for conf_layouts(0).
 bool het_window_supported(const StepModel &m) {
   if (!m.unequal_segments()) return false;
@@ -205,7 +205,7 @@ bool trim_draftless_proposal(SuffixProposal &p, int row_cap, bool allow_tree) {
   return !p.tokens.empty();
 }
 
-// Grammar-aware draft pruning (#31): inspect an allowed-token bitset in O(1) when
+// Grammar-aware draft pruning: inspect an allowed-token bitset in O(1) when
 // legal, prune dead drafts before verification, and substitute/chain uniquely forced
 // syntax tokens when popcount(allowed) == 1.
 struct MaskCheck {
@@ -904,7 +904,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
       std::fill(rr.begin(), rr.end(), sr);
     }
   } else if (het_win) {
-    // Zero-pad heterogeneous per-slot BatchWindow (#49): each slot packs its exact held
+    // Zero-pad heterogeneous per-slot BatchWindow: each slot packs its exact held
     // valid drafts (1 + d[k]) with zero inter-slot padding instead of demoting shorter
     // segments to 1 row. When total rows exceed R = step_rows_at(N) (<= 64), trim one
     // draft at a time from the lowest marginal expected-token gain (exact concave dual).
@@ -1499,7 +1499,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
   if (lk_only) {
     if (uneq) req_depth.assign(static_cast<size_t>(going), 0);
   } else if (het_fill) {
-    // Global multi-slot draft budget allocation (#50): marginal-gain water-filling across concurrent slots up to
+    // Global multi-slot draft budget allocation: marginal-gain water-filling across concurrent slots up to
     // step_rows_at(going) (<= 64), by the measured step times (het_step_ms). No drafts at all is one of its layouts:
     // a plain step is timed midway between two exploring steps (with poor drafts, every 4th step until it has a time).
     const int R = std::min(m_.step_rows_at(going), kHetRows);
@@ -1965,7 +1965,7 @@ void BatchEngine::sam_extend_or_branch(Req &r, const SuffixProposal &direct, int
     return;
   }
 
-  // 2. Non-empty beam-tree fusion (P14-B / P18-B): when DSpark emitted a beam8/beam16/beam32
+  // 2. Non-empty beam-tree fusion: when DSpark emitted a beam8/beam16/beam32
   //    or 2-pass depth-10 tree, fuse GlobalRamCorpus (3/5/8-gram RAM-REST + Token Recycling) and
   //    local SAM continuations into r.tree inside R <= 32 (extending depth-5/10 leaves by 4..20
   //    tokens while preserving Beam-0 spine and Beam-1 side-branch protection). Leaves r.drafts/r.tree

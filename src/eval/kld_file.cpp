@@ -1,4 +1,6 @@
 // The KL-divergence base reader and the Basalt row score (xenithium/eval/kld_file.hpp).
+// Parts derived from Basalt (https://github.com/jesdga95/basalt), MIT License, Copyright (c) 2026 Jesús Gulfo.
+// The row score follows llama-perplexity (llama.cpp), MIT License, Copyright (c) 2023-2026 The ggml authors.
 #include "xenithium/eval/kld_file.hpp"
 
 #include <fcntl.h>

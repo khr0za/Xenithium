@@ -53,7 +53,7 @@ editor, then `scripts/console.sh restart`.
 | `XEN_CONSOLE_TOKEN` | The console sign-in token: what a person types in the browser (16 to 256 printable characters, no spaces, 6+ different ones) | a random one |
 | `XEN_CONSOLE_AUTH` | `off` = no sign-in at all (a network you fully trust only) | empty |
 | `XEN_CONSOLE_HOSTS` | Host names you open it by, comma separated (`gpu-box,gpu-box.lan`) | empty |
-| `XEN_ADMIN_TOKEN` | Leave empty: the console makes the model server's admin token itself ([below](#how-the-console-reaches-the-server)). Set one only for a server some other program starts, or a script on another machine | empty |
+| `XEN_ADMIN_TOKEN` | Leave empty: the console makes the model server's admin token itself ([below](#how-the-console-reaches-the-server-its-admin-token)). Set one only for a server some other program starts, or a script on another machine | empty |
 
 A setting exported in the shell wins over the file (`XEN_CONSOLE_ADDR=127.0.0.1:9000 scripts/console.sh start`). The
 Keys screen changes the file's sign-in lines itself (a new token is written there, so `scripts/console.sh token`

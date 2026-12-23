@@ -1,6 +1,6 @@
 // Host-only gate for the Inkling 2 DSpark drafter's CPU reference (xenithium/kernels/drafter/dspark.hpp,
 // src/arch/inkling2/dspark.hpp): the 4-tap fuse and NeoX RoPE, the 8-row block mask, the Markov recurrence and its prev
-// update over 7 drafts (Basalt ee91017), exhaustive vs 2-bit screen head parity, and prefix acceptance.
+// update over 7 drafts, exhaustive vs 2-bit screen head parity, and prefix acceptance.
 // Standalone: g++ -std=c++20 -O2 -Iinclude -Isrc tests/test_dspark_host.cpp src/kernels/drafter/dspark.cpp
 //             src/arch/inkling2/dspark.cpp
 #include <algorithm>
@@ -179,8 +179,8 @@ struct Synth {
   }
 };
 
-// Each draft's recurrence reads the w1 row of the previous draft's pick (Basalt ee91017: on sm_86 the other lanes read a
-// stale *prev). The expected chain is rebuilt from the kernels; the stale chain must differ, or the test cannot see the bug.
+// Each draft's recurrence reads the w1 row of the previous draft's pick (a kernel whose other lanes read *prev gets a
+// stale one). The expected chain is rebuilt from the kernels; the stale chain must differ, or the test cannot see the bug.
 void test_prev_chain(Synth &s) {
   ik::DsparkConfig cfg;
   cfg.context = 64;

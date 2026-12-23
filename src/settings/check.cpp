@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · judging a configuration: one value against its setting (the value stage), the arch's tighter forms and the
 // paths (the model stage), the rules between settings, what is unused, which settings a front end lists.
 #include "xenithium/settings/check.hpp"

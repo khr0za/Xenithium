@@ -26,7 +26,7 @@ void matvec(const float *W, const float *x, int n, int k, double *y) {
 }
 
 // llama.cpp CPU (lc_cpu): f16 storage and the activation quantization of its quantized matmuls (x86 code paths).
-// Derived from ggml (llama.cpp), MIT License, Copyright (c) 2023-2024 The ggml authors.
+// Derived from ggml (llama.cpp), MIT License, Copyright (c) 2023-2026 The ggml authors.
 float h16(double v) { return static_cast<float>(static_cast<_Float16>(static_cast<float>(v))); }
 enum class Act { none, q8_0, q8_k };
 // quantize_row_q8_0 (AVX): d = amax / 127 stored as f16, codes = round-half-even(x * 127 / amax); value = f16(d) code
