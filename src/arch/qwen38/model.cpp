@@ -180,11 +180,11 @@ bool gdn_w4_takes(const std::string &name, int gdn_w4) {
          ((gdn_w4 & kGdnW4Out) && name.find(".linear_attn.out_proj.weight") != std::string::npos);
 }
 
-// The int8 matrices whose name holds one of `patterns` switched to bf16; returns how many.
+// The int8 matrices (a scale per row or per 32 k) whose name holds one of `patterns` switched to bf16; returns how many.
 int to_bf16(std::vector<model::DenseSpec> &plan, const std::vector<std::string> &patterns) {
   int n = 0;
   for (auto &sp : plan)
-    if (sp.store == model::DenseSpec::Store::i8 && name_matches(sp.name, patterns)) {
+    if ((sp.store == model::DenseSpec::Store::i8 || sp.store == model::DenseSpec::Store::i8g32) && name_matches(sp.name, patterns)) {
       sp.store = model::DenseSpec::Store::bf16;
       ++n;
     }
@@ -193,10 +193,10 @@ int to_bf16(std::vector<model::DenseSpec> &plan, const std::vector<std::string> 
 
 }  // namespace
 
-// The arch's plan stores in_proj_qkv as int8 (DeployParams' default dense bytes); dense_plan_of's overrides, in its
-// order, are the only way it leaves int8.
+// The arch's plan stores in_proj_qkv as int8 rows (DeployParams' default dense bytes and scales); dense_plan_of's
+// overrides, in its order, are the only way it leaves them.
 bool gdn_qkvz_int8(const Config &cfg, const ModelOptions &opt) {
-  if (opt.dense_bytes != 1) return false;
+  if (opt.dense_bytes != 1 || opt.dense_group32) return false;
   for (int l = 0; l < cfg.layers; ++l) {
     if (cfg.full_attention[static_cast<size_t>(l)]) continue;
     const std::string name = std::string(kPrefix) + "layers." + std::to_string(l) + ".linear_attn.in_proj_qkv.weight";
@@ -214,9 +214,12 @@ DensePlan dense_plan_of(const model::Checkpoint &ck, const model::Arch &arch, co
   p.kv_bytes = opt.kv == k::QsaKv::bf16 ? 2 : 1;
   p.kv_v4 = k::qsa_kv_v4(opt.kv);
   p.dense_bytes = opt.dense_bytes;
+  p.dense_group32 = opt.dense_group32;
   DensePlan out{.specs = arch.dense_plan(ck, p)};
   auto &plan = out.specs;
   out.bf16_overrides = to_bf16(plan, opt.bf16_tensors);
+  if (opt.dense_group32 && (opt.dense_bytes != 1 || opt.gdn_w4 || !opt.w4_tensors.empty()))
+    throw std::invalid_argument("qwen38 model: dense_group32 goes with dense_bytes 1 and no int4 GDN projections");
   if (opt.gdn_w4 & (kGdnW4Qkvz | kGdnW4Out))  // GDN projections from the directory's int4 GPTQ tensors (blueshift-bake gdn4-calib)
     for (auto &sp : plan) {
       if ((sp.store != model::DenseSpec::Store::i8 && sp.store != model::DenseSpec::Store::bf16) || !gdn_w4_takes(sp.name, opt.gdn_w4)) continue;
@@ -562,7 +565,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         K.pf.a8.q = static_cast<int8_t *>(dev(pz.a8_q));
         K.pf.a8.s = static_cast<float *>(dev(pz.a8_s));
         K.pf.a8.row = opt.prefill_dense_a8_row;
-        if (!opt.prefill_dense_a8_row) K.pf.hc.a8 = K.pf.a8;  // per row leaves the HC mixer on W8A16
+        if (!opt.prefill_dense_a8_row && !opt.dense_group32) K.pf.hc.a8 = K.pf.a8;  // per row leaves the HC mixer on W8A16 (bf16 weights too)
         K.pf.gdn.a8 = K.pf.a8;
         K.pf.qsa.a8 = K.pf.a8;
         K.pf.ple.a8 = K.pf.a8;

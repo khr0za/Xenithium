@@ -52,7 +52,7 @@ GdnSet GdnSet::from(const load::DenseStore &dense, const Config &cfg, int cards)
       w.dt_bias = raw("dt_bias");
       w.norm = raw("norm.weight");
       if (dense.at(c, L + "in_proj_qkv.weight").rows != s.qkvz_n() || w.qkvz.n != gdn_qkvz_n(cfg, cards) || dense.at(c, L + "in_proj_a.weight").rows != s.vh() ||
-          dense.at(c, L + "in_proj_b.weight").rows != s.vh() || (w.qkvz.kind != kernels::DenseKind::i8 && w.qkvz.kind != kernels::DenseKind::bf16) ||
+          dense.at(c, L + "in_proj_b.weight").rows != s.vh() ||
           w.out.n != s.hidden || w.out.k != s.val_w() || dense.at(c, L + "conv1d.weight").rows != s.conv_ch())
         throw std::runtime_error("qwen38 gdn: unexpected shapes for layer " + std::to_string(l) + " (qkv needs z appended; a, b raw)");
       g.w[c][l] = w;

@@ -517,7 +517,10 @@ class Qwen38 final : public model::Arch {
   std::vector<model::DenseSpec> dense_plan(const model::Checkpoint &ck, const model::DeployParams &p) const override {
     using S = model::DenseSpec;
     std::vector<S> out;
-    const S::Store mat = p.dense_bytes == 1 ? S::Store::i8 : S::Store::bf16;
+    const bool g32 = p.dense_bytes == 1 && p.dense_group32;
+    const S::Store mat = p.dense_bytes != 1 ? S::Store::bf16 : g32 ? S::Store::i8g32 : S::Store::i8;
+    const S::Store hc = g32 ? S::Store::bf16 : mat;  // the mixers' own loops read int8 rows or bf16
+    const S::Store shared = g32 && c_.w8_experts() ? S::Store::bf16 : S::Store::i8;
     auto add = [&](std::string name, S::Split split, S::Store store, Component comp, int layer, std::vector<int64_t> sections = {}) {
       if (!ck.find(name)) throw std::runtime_error("qwen38 dense plan: missing " + name);
       S sp;
@@ -533,16 +536,16 @@ class Qwen38 final : public model::Arch {
     add("lm_head.weight", S::Split::rows, mat, Component::lm_head, -1);
     for (const char *t : {"hc_norm.weight", "input_mix_weight_down.weight", "input_mix_weight_up.weight"})
       add(T(std::string("hyper_connection_mixer.") + t), S::Split::replicate,
-          std::string(t) == "hc_norm.weight" ? S::Store::raw : mat, Component::hyper_connection, -1);
+          std::string(t) == "hc_norm.weight" ? S::Store::raw : hc, Component::hyper_connection, -1);
     const int64_t kq = static_cast<int64_t>(c_.lin_k_heads) * c_.lin_k_dim, vq = static_cast<int64_t>(c_.lin_v_heads) * c_.lin_v_dim;
     for (int l = 0; l < c_.layers; ++l) {
       for (const char *mix : {"attn_hyper_connection.", "mlp_hyper_connection."}) {
         const std::string m = mix;
         add(L(l, m + "hc_norm.weight"), S::Split::replicate, S::Store::raw, Component::hyper_connection, l);
-        add(L(l, m + "input_mix_weight_down.weight"), S::Split::replicate, mat, Component::hyper_connection, l);
+        add(L(l, m + "input_mix_weight_down.weight"), S::Split::replicate, hc, Component::hyper_connection, l);
         if (!ck.find(L(l, m + "block_inject_weight.weight"))) throw std::runtime_error("qwen38 dense plan: missing block_inject_weight");
         out.back().append = {L(l, m + "block_inject_weight.weight")};
-        add(L(l, m + "input_mix_weight_up.weight"), S::Split::replicate, mat, Component::hyper_connection, l);
+        add(L(l, m + "input_mix_weight_up.weight"), S::Split::replicate, hc, Component::hyper_connection, l);
       }
       if (c_.full_attention[l]) {
         const auto A = Component::attention;
@@ -580,10 +583,11 @@ class Qwen38 final : public model::Arch {
       // match on every card); shared gate | up as one matrix.
       add(L(l, "mlp.gate.weight"), S::Split::replicate, S::Store::bf16, Component::router, l);
       out.back().append = {L(l, "mlp.shared_expert_gate.weight")};
-      // The shared expert stays int8 at dense_bytes 2 too: moe_decode's fused launches read its codes.
-      add(L(l, "mlp.shared_expert.gate_proj.weight"), S::Split::replicate, S::Store::i8, Component::shared_expert, l);
+      // The shared expert stays int8 at dense_bytes 2 too: the int4 experts' launches read its codes. The 8-bit experts'
+      // launches also read bf16 (ModelOptions::bf16_tensors, or dense_group32).
+      add(L(l, "mlp.shared_expert.gate_proj.weight"), S::Split::replicate, shared, Component::shared_expert, l);
       out.back().append = {L(l, "mlp.shared_expert.up_proj.weight")};
-      add(L(l, "mlp.shared_expert.down_proj.weight"), S::Split::replicate, S::Store::i8, Component::shared_expert, l);
+      add(L(l, "mlp.shared_expert.down_proj.weight"), S::Split::replicate, shared, Component::shared_expert, l);
     }
     const int pl = c_.ple_layer;
     // key_proj with value_proj appended (one GEMM, [S*H + H][E];).
