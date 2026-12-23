@@ -24,6 +24,7 @@ ap.add_argument("--models", default="qwen4-35b,muse-1.5")
 ap.add_argument("--other", help="idle: a second computer that also asks for an answer, through `coordinator run`")
 ap.add_argument("--wait", type=int, default=0, help="seconds to wait for gpu.lock. The 10 minutes start when the step gets it")
 ap.add_argument("--hold", type=int, default=600, help="seconds that the step may hold gpu.lock")
+ap.add_argument("--reserve", help="context: this memory reserve in GiB in place of the model's --reserve")
 A = ap.parse_args()
 if A.step == "context" and len(A.rest) != 2:
     ap.error("context needs MODEL and N")
@@ -165,6 +166,7 @@ def start(**change):
     ssh(f"mkdir -p {A.serve}/run-manager {A.serve}/logs && python3 -I -c " + shlex.quote(
         "import json,sys\nc=json.load(open(sys.argv[1])); o=json.loads(sys.argv[2])\n"
         "for m,v in o.pop('context',{}).items(): c['models'][m]['context']=v\n"
+        "for m,v in o.pop('reserve',{}).items(): a=c['models'][m]['args']; a[a.index('--reserve')+1]=v\n"
         "c.update(o); json.dump(c,open(sys.argv[3],'w'))") +
         f" {A.serve}/models.json {shlex.quote(over)} {A.serve}/run-manager/live_models.json")
     PID = ssh(f"cd {A.serve}; : >logs/manager.log; PORT={A.port} setsid nohup "
@@ -311,7 +313,7 @@ def step_four():
 
 def step_context():
     model, want = A.rest[0], int(A.rest[1])
-    start(context={model: want + 8192}, idle_minutes=1)
+    start(context={model: want + 8192}, reserve={model: A.reserve} if A.reserve else {}, idle_minutes=1)
     watts("before the load")
     if call("GET", "/manager/status")[1]["models"] and model.startswith("deepseek"):
         print("load", call("POST", "/manager/load", {"model": model})[0], flush=True)
