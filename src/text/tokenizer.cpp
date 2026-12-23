@@ -231,6 +231,8 @@ size_t match_punct_space(const char32_t *c, size_t hi, size_t i) {
     if (is_nl(c[q - 1])) return q;
   if (k == hi || k - 1 == i) return k;
   return k - 1;
+}
+
 // ---- Mistral Tekken v15 pre-tokenizer & base64 decoder -----------------------------------------------
 // The pattern match_tekken implements; a file with another one is refused.
 constexpr std::string_view kTekkenPattern =
@@ -825,6 +827,8 @@ bool Tokenizer::Impl::load_gpt2(const json::Value &root, const std::string &dir,
   }
   synth.set("added_tokens", std::move(added_list));
   return load_added(synth, path, err, entries);
+}
+
 bool Tokenizer::Impl::load_tekken(const json::Value &root, const std::string &path, std::string &err) {
   auto fail = [&](const std::string &m) {
     err = path + ": " + m;

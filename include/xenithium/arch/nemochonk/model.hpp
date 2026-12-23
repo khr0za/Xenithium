@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · Mistral 5 NemoChonk-Nano-95B-A7B-Preview multi-card model (TP=2 or 4 on Arc Pro B70).
 #pragma once
 
@@ -55,6 +56,7 @@ class Model {
   Model(const Model &) = delete;
   Model &operator=(const Model &) = delete;
   ~Model();
+  void drain();  // waits until every queue on every card is idle
 
   const Config &config() const { return cfg_; }
   const LoadStats &load_stats() const { return stats_; }
