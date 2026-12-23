@@ -253,11 +253,12 @@ struct Server {  // one server process: a model and its engine
   Server(const std::string &dir, const Setup &s)
       : model(s.slots, s.cap, s.pool, s.full ? s.full : s.pool, s.share), engine(model, config(dir, s)) { engine.start(&sink); }
   ~Server() { engine.stop(); }
-  uint64_t send(const std::string &session, const std::vector<int32_t> &prompt, int max_tokens) {
+  uint64_t send(const std::string &session, const std::vector<int32_t> &prompt, int max_tokens, bool agent = false) {
     core::SamplingParams p;
     p.temperature = 0;
     p.max_tokens = max_tokens;
     p.session_id = session;
+    p.agent = agent;
     p.prefix_mark = static_cast<int32_t>(prompt.size()) - 3;  // a chat's generation prompt
     engine.submit(++next_id, prompt, p);
     return next_id;
@@ -342,6 +343,25 @@ void restart_continues(bool share) {
   const auto rc = c.ask("", changed, 8);
   CHECK(rc.tokens == expected(changed, 8));
   CHECK(rc.source == core::CacheSource::disk && rc.cached >= 1024 && rc.cached <= 4600);
+}
+
+// The class of a request is the class of its chat: on the cards, and in the store after a restart.
+void agent_class() {
+  Dir d;
+  Setup s;
+  const auto classes = [](const Server &x) {
+    std::string v;
+    for (const auto &i : x.engine.sessions()) v += i.id + (i.agent ? ":agent " : ":chat ");
+    return v;
+  };
+  {
+    Server a(d.path, s);
+    a.ask("me", text(11, 3000), 6);
+    a.sink.wait(a.send("bot", text(12, 3000), 6, true));
+    CHECK(classes(a) == "bot:agent me:chat ");
+  }
+  Server b(d.path, s);
+  CHECK(classes(b) == "bot:agent me:chat ");
 }
 
 // The state file is there and the chat's record is not (a crash between the two). The prompt is read again in other
@@ -541,6 +561,7 @@ void stress(bool share, uint32_t seed) {
 int main() {
   restart_continues(false);
   restart_continues(true);
+  agent_class();
   another_cut_of_the_prompt();
   shared_blocks_deleted_meanwhile();
   idle_chat_leaves_to_ram();

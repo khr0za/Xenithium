@@ -89,6 +89,10 @@ wrong checksum is deleted and read as absent. The chat record holds no text and 
   It does not read its prompt again.
 - **Limits:** 14 days after the last use, then the disk limit (the chat used least recently goes first, and is counted),
   then 50 GiB of free disk. One chat keeps at most 4 states, one `session_id` at most 4 branches.
+- **Agents:** a request with `"session_class": "agent"` makes a chat of the class agent. It stays 2 days. At the disk limit
+  and at the RAM limit, the agents' chats go first, each time the one used least recently. The other chats go only when no
+  agent's chat is left. An agent's new files wait until there is room for them below the disk limit. A chat that was not an
+  agent's stays so, whatever its later requests say. A record without a class (all records before this rule) is a chat.
 
 ## Admission
 
@@ -105,15 +109,17 @@ with nothing beside it always starts. `XEN_KV_ADMIT=pool` gives the old rule: th
 | `XEN_KV_STORE_DISK_GIB` | 800 | disk limit for the whole folder, all models |
 | `XEN_KV_STORE_RAM_GIB` | 64 | RAM limit of this server |
 | `XEN_KV_STORE_DAYS` | 14 | days after the last message, for this model's chats |
+| `XEN_KV_STORE_AGENT_DAYS` | 2 | the same for agents' chats, at most `XEN_KV_STORE_DAYS` |
 | `XEN_KV_ADMIT` | `full-speed` | `full-speed` or `pool` |
 
 ## API
 
-- Request: `"session_id"` at the top level of a chat, completion or responses body.
+- Request: `"session_id"` and `"session_class"` (`"chat"`, the default, or `"agent"`) at the top level of a chat, completion
+  or responses body.
 - Usage: `prompt_tokens_details.cached_tokens` counts the tokens of every level. `prompt_tokens_details.cache_source` is
   `cards`, `ram`, `disk` or `none` (the slowest level that was used). `timings.cache_n` counts them too.
 - `GET /xenithium/v1/sessions` (admin): `{"schema", "sessions": [{"id", "tokens", "bytes", "level", "branches",
-  "last_used_at_ms", "expires_at_ms"}], "unnamed": {"chats", "bytes"}, "store": {...}}`. It lists every session of this
+  "class", "last_used_at_ms", "expires_at_ms"}], "unnamed": {"chats", "bytes"}, "store": {...}}`. It lists every session of this
   layout in the folder, also those that another server wrote.
 - `DELETE /xenithium/v1/sessions/<id>` (admin): 200 `{"deleted": true}` or 404. Blocks that another chat uses stay.
 - `GET /xenithium/v1/status`: `kv.full_speed_tokens`.

@@ -6610,6 +6610,19 @@ void test_sessions(const std::string &tokdir) {
                o.head.find("Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS") != std::string::npos,
            "sessions: HEAD answers the head only, other methods get 405, the CORS preflight allows DELETE");
   }
+  {
+    const std::string agent = ",\"session_class\":\"agent\"";
+    bool ok = call(chat_path, chat_body + agent, "\"a-1\"").status == 200 && call(completion_path, completion_body + agent, "\"a-2\"").status == 200 &&
+              call(responses_path, responses_body + agent, "\"a-3\"").status == 200 && call(chat_path, chat_body + ",\"session_class\":\"chat\"", "\"a-3\"").status == 200 &&
+              call(chat_path, chat_body + ",\"session_class\":null", "\"c-1\"").status == 200;
+    std::string classes;
+    const json::Value v = json_of(raw_call(port, "GET", sessions));
+    for (const json::Value &s : v.get_array("sessions")->arr) classes += str_at(s, {"class"}) + " ";
+    const RawReply bad = call(chat_path, chat_body + ",\"session_class\":\"bot\"", ""), number = call(completion_path, completion_body + ",\"session_class\":1", "");
+    ok &= bad.status == 400 && str_at(json_of(bad), {"error", "param"}) == "session_class" && number.status == 400;
+    for (const char *id : {"a-1", "a-2", "a-3"}) ok &= raw_call(port, "DELETE", sessions + "/" + id).status == 200;
+    expect(ok && classes == "chat chat agent agent chat chat ", "sessions: session_class reaches the engine on the three endpoints, another value gets 400 (" + classes + ")");
+  }
   if (outside) {
     const RawReply g = raw_call(port, "GET", sessions, {}, {}, outside), d = raw_call(port, "DELETE", sessions + "/c-1", {}, {}, outside);
     expect(g.status == 401 && d.status == 401, "sessions: a client that is not an admin gets 401 (" + std::to_string(g.status) + ", " + std::to_string(d.status) + ")");

@@ -274,7 +274,7 @@ json::Value sessions_body(const std::vector<core::SessionInfo> &sessions, const 
     e.set("bytes", count(s.bytes));
     e.set("level", Value::string(core::cache_source_name(s.level)));
     e.set("branches", Value::integer(s.branches));
-    e.set("priority", Value::string(s.agent ? "agent" : "chat"));
+    e.set("class", Value::string(s.agent ? "agent" : "chat"));
     e.set("last_used_at_ms", Value::integer(s.last_used_at_ms));
     e.set("expires_at_ms", s.expires_at_ms > 0 ? Value::integer(s.expires_at_ms) : Value());  // not in the store (yet)
     list.push(std::move(e));
