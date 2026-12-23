@@ -330,7 +330,7 @@
         "unit": "nats per token",
         "note": "Above the limit of 0.02."
       },
-      "unavailable": "its model pack is not made",
+      "unavailable": "its model pack is not made, and its engine build 6500f3eb can break the text of an answer. A corrected build must pass its test first",
       "server": "/home/agents/asrock-llm/build/xenithium-unified/xenithium-server.w8-6500f3eb",
       "slots": 4,
       "context": 8192,
