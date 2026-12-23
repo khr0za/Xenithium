@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <stdexcept>
 
 namespace xenithium::arch {
 
@@ -16,6 +17,13 @@ SideCopy::~SideCopy() {
       l.q.wait();
       if (l.staging) fab_.release(l.staging);
     }
+}
+
+void SideCopy::close() {
+  std::unique_lock<std::mutex> lk(mu_);
+  closed_ = true;
+  cv_.notify_all();
+  cv_.wait(lk, [&] { return std::ranges::none_of(lanes_, [](const auto &card) { return std::ranges::any_of(card, &Lane::busy); }); });
 }
 
 std::function<void()> SideCopy::fence() {
@@ -35,7 +43,8 @@ void SideCopy::copy(int card, const std::vector<model::KvRun> &runs, char *host,
         if (!l.busy) return &l;
       return static_cast<Lane *>(nullptr);
     };
-    cv_.wait(lk, [&] { return (lane = free()) != nullptr; });
+    cv_.wait(lk, [&] { return closed_ || (lane = free()) != nullptr; });
+    if (closed_) throw std::runtime_error("the server ends: no more copies");
     lane->busy = true;
     if (!lane->staging) lane->staging = static_cast<char *>(fab_.alloc_host(static_cast<size_t>(card), kStaging));
   }
@@ -47,7 +56,7 @@ void SideCopy::copy(int card, const std::vector<model::KvRun> &runs, char *host,
         std::lock_guard<std::mutex> lk(s.mu_);
         l->busy = false;
       }
-      s.cv_.notify_one();
+      s.cv_.notify_all();
     }
   } release{*this, lane};
   size_t run = 0, at = 0;  // the next byte: runs[run], offset at

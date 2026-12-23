@@ -387,6 +387,7 @@ void stop_cleanly(std::unique_ptr<core::Engine> &engine, std::unique_ptr<serve::
       std::_Exit(1);
   }
   const double idle_ms = ms_since(t0);
+  serve::set_error_drain({});
   engine.reset();
   backend.reset();
   std::fprintf(stderr, "server: stopped cleanly: engine stopped in %.0f ms, cards idle in %.0f ms, memory freed in %.0f ms\n", engine_ms, idle_ms - engine_ms,
@@ -480,6 +481,9 @@ int server_main(int argc, char **argv) {
     return 0;
   }
   std::unique_ptr<serve::Backend> backend;  // owns the model the engine steps (declared first: destroyed last)
+  struct NoDrain {
+    ~NoDrain() { serve::set_error_drain({}); }  // before the backend goes
+  } no_drain;
   std::unique_ptr<core::Engine> engine;
   std::optional<memory::Plan> plan;  // what --plan prints for this start (none behind --stub: no weights to place)
   int64_t vocab = 0;
@@ -503,6 +507,7 @@ int server_main(int argc, char **argv) {
       std::fprintf(stderr, "%s\n", e.what());
       return 2;
     }
+    serve::set_error_drain([b = backend.get()] { b->drain(); });
     vocab = backend->vocab();
     for (const int32_t id : backend->stop_ids())
       if (std::find(eos.begin(), eos.end(), id) == eos.end()) eos.push_back(id);
@@ -590,25 +595,13 @@ int server_main(int argc, char **argv) {
 }
 
 // An exception that escapes (a bad option found while the model loads, e.g. a --prefill-a8-keep item or --lm-head int4
-// on a directory without lm_head.qweight) ends the server with its message and exit 1, without an abort's core dump. No
-// unwinding: catching it in main hung in the destructors of the half-built devices and threads.
+// on a directory without lm_head.qweight, or an engine error in a step) ends the server: serve::install_error_exit.
 int main(int argc, char **argv) {
   for (char **e = environ; e && *e; ++e)  // the settings bridge's guard is no setting of the launch
     if (const std::string_view kv = *e; kv.starts_with("XEN_") && !kv.starts_with(std::string(xenithium::server_cli::kSettingsApplied) + "="))
       g_start_env.emplace_back(*e);
   install_crash_handlers();
   install_stop_handlers();
-  std::set_terminate([] {
-    if (const std::exception_ptr e = std::current_exception()) {
-      try {
-        std::rethrow_exception(e);
-      } catch (const std::exception &x) {
-        std::fprintf(stderr, "server: %s\n", x.what());
-      } catch (...) {
-        std::fprintf(stderr, "server: unknown exception\n");
-      }
-    }
-    std::_Exit(1);
-  });
+  serve::install_error_exit();
   return server_main(argc, argv);
 }

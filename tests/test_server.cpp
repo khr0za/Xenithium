@@ -51,6 +51,7 @@
 #include <poll.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 namespace {
@@ -6960,6 +6961,53 @@ void test_queue_auto(const std::string &tokdir) {
          "queue: auto on 8 slots is 64 waiting requests (" + std::to_string(num_at(v, {"queue", "limit"})) + ")");
 }
 
+// The error exit: an exception that a thread does not catch ends the process with status 1, after the cards' work and not
+// before it, and at the limit when a card hangs.
+void test_error_exit() {
+  namespace sv = xenithium::serve;
+  using ms = std::chrono::milliseconds;
+  // a child process; what it wrote to the pipe, its wait status, and how long it lived
+  const auto run = [](const std::function<void(int)> &body) {
+    int fd[2];
+    if (::pipe(fd) != 0) return std::tuple<std::string, int, double>{"no pipe", -1, 0};
+    const auto t0 = std::chrono::steady_clock::now();
+    const pid_t p = ::fork();
+    if (p == 0) {
+      ::close(fd[0]);
+      sv::install_error_exit();
+      body(fd[1]);
+      std::thread([] { throw std::runtime_error("test: an engine error (expected in this test)"); }).join();
+      std::_Exit(7);
+    }
+    ::close(fd[1]);
+    std::string got;
+    char c;
+    while (::read(fd[0], &c, 1) == 1) got += c;
+    ::close(fd[0]);
+    int status = 0;
+    ::waitpid(p, &status, 0);
+    return std::tuple{got, status, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count()};
+  };
+  const auto ended = [](int status) { return WIFEXITED(status) && WEXITSTATUS(status) == 1; };
+  {
+    const auto [got, status, took] = run([](int out) {
+      sv::set_error_drain([out] {
+        std::this_thread::sleep_for(ms(300));  // the copy in flight
+        (void)!::write(out, "done", 4);
+      }, ms(20000));
+    });
+    expect(got == "done" && ended(status), "error exit: the process ends after the cards' work (" + got + ", status " + std::to_string(status) + ")");
+  }
+  {
+    const auto [got, status, took] = run([](int) { sv::set_error_drain([] { std::this_thread::sleep_for(std::chrono::seconds(60)); }, ms(300)); });
+    expect(ended(status) && took >= 300 && took < 20000, "error exit: a card that hangs does not hold it (" + std::to_string(took) + " ms)");
+  }
+  {
+    const auto [got, status, took] = run([](int) {});
+    expect(ended(status), "error exit: no model, no wait");
+  }
+}
+
 // The drain endpoint: 202 with the deadline, new generation requests 503 + Retry-After, the running one finishes, a
 // second call keeps the deadline, the events stream says draining and then idle; bad bodies 400.
 void test_drain(const std::string &tokdir) {
@@ -7562,6 +7610,7 @@ int main() {
   test_queue_auto(dir);
   test_media_client_left(dir);
   test_media_deadline(dir);
+  test_error_exit();
   test_api_keys(dir);
   test_trace(dir);
   test_sse_keepalive(dir);

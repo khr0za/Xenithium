@@ -543,7 +543,10 @@ class Backend final : public serve::Backend {
   }
   int64_t vocab() const override { return model_->config().vocab; }
   double prefill_part_ms() const override { return 25; }
-  void drain() override { model_->drain(); }
+  void drain() override {
+    model_->store_close();
+    model_->drain();
+  }
 
   void start(core::BatchEngine &be, const text::Tokenizer &tok, bool warmup) override {
     if (warmup) {

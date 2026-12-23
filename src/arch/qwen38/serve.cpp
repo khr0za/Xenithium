@@ -632,7 +632,10 @@ class Backend final : public serve::Backend {
   // four cards: parts of 90 ms with whole-chunk prompt calls (step_model.hpp prefill_long_parts); one / two cards keep
   // 12 ms with the stall budget's calls
   double prefill_part_ms() const override { return model_->cards() == 4 ? 90 : 12; }
-  void drain() override { model_->drain(); }
+  void drain() override {
+    model_->store_close();
+    model_->drain();
+  }
 
   void start(core::BatchEngine &be, const text::Tokenizer &tok, bool warmup) override {
     Model &m = *model_;
