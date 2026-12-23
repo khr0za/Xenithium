@@ -49,7 +49,7 @@ One entry for each variant. The site can group them by `root`.
 ```
 
 - `state`: `unloaded`, `loading`, `ready` (loaded), `stopping`. With two copies, the best state wins.
-- `progress` is `null` except in `loading`. `stage`: `waiting` (running requests must end first), `unloading` (another model leaves the cards), `loading`.
+- `progress` is `null` except in `loading`. `stage`: `waiting_for_cards` (a load with `wait_for_cards` waits for another program; `detail` has the cause), `waiting` (running requests must end first), `unloading` (another model leaves the cards), `loading`.
   `percent` and `left_s` come from the time that the last load of this variant took, so they are estimates. `percent` stays at 99 or less until the model is ready. In `waiting` and `unloading`, `left_s` is `null` and `detail` says what the load waits for.
 - `context` and `drafter` are the values of the loaded copy, else the defaults. `context_note` is `null`, or a warning to show beside the context option.
 - `long_chats`: how many chats of `tokens_each` tokens one copy runs at the same time at full speed. The owner chooses the KV format by this number. `tokens_each` differs between models, so show it too. More chats wait in the queue.
@@ -68,7 +68,7 @@ One entry for each variant. The site can group them by `root`.
    "tokens_per_s": {"answer": 310.5, "prompt": 0.0},
    "kv": {"used_tokens": 61000, "pool_tokens": 819200, "limit_tokens": 819200, "planned_tokens": 77000}}],
  "cards": [{"card": 0, "slot": 0, "model": "qwen4-35b:fp8-bf16", "vram_used_gib": 27.9, "vram_total_gib": 32, "watts": 118.0, "watts_note": null}],
- "queue": [{"model": "qwen4-35b:fp8-bf16", "session_id": "chat-81", "place": 1, "of": 2, "waited_s": 4}],
+ "queue": [{"kind": "chat", "model": "qwen4-35b:fp8-bf16", "session_id": "chat-81", "place": 1, "of": 2, "waited_s": 4}],
  "models": ["(the entries of GET /v1/models)"],
  "idle_minutes": 15,
  "kv_store": {"used_gib": 41.3, "limit_gib": 200, "keep_days": 14, "chats": 37, "oldest_used_at": 1798026000000}}
@@ -86,7 +86,7 @@ One entry for each variant. The site can group them by `root`.
 
 ```json
 {"model": "qwen4-35b", "kv_format": "int8", "context": 131072, "drafter": true,
- "slot": "auto", "slots": 1, "confirm": false, "dry_run": false, "wait": false}
+ "slot": "auto", "slots": 1, "confirm": false, "dry_run": false, "wait": false, "wait_for_cards": false}
 ```
 
 Only `model` is necessary.
@@ -100,6 +100,7 @@ Only `model` is necessary.
 | `confirm` | `true`: unload the models in `must_unload` |
 | `dry_run` | `true`: only say what the load would do |
 | `wait` | `true` (default): answer when the model is ready. `false`: answer 202 at once, and show the progress in the state |
+| `wait_for_cards` | `false` (default): error at once if another program has the cards. `true`: then answer 202 with `"result": "waiting"` at once, also with `wait: true`, and load when cards are free |
 
 Answers:
 
@@ -114,6 +115,19 @@ Answers:
   Show the list, and send the same call again with `confirm: true`. The load then waits until the running requests of these models end. It never stops a request.
   A loaded copy with another `context` or `drafter` must also reload, so it is in the list too.
 - **503 `slots_busy`**: no slot can become free, because another program, a reservation or another load holds the cards. The message says which.
+
+**A load that waits for cards** (`wait_for_cards: true`):
+
+- The answer is 202 `{"result": "waiting", "id", "slots": [], "must_unload": []}`. If cards are free, the call works as without the field.
+- The model then has `state` `loading` and `progress` `{"stage": "waiting_for_cards", "percent": 0, "elapsed_s": 35, "left_s": null, "detail": "<the cause>"}`. If another copy of the model is loaded, `state` stays `ready` and `progress` still shows the wait.
+- `queue` in `/manager/state` has an entry with `"kind": "load"`. A chat has `"kind": "chat"`.
+- When cards are free, `stage` changes to `loading`, and later `state` to `ready`.
+- A second call for the same variant joins the load that waits. Its options replace the first ones.
+- After 20 minutes the load ends: `state` `unloaded`, and the cause in `last_error`.
+- 409 `confirm_needed` still comes at once if the load can start after an unload.
+- A restart of the service ends a load that waits.
+
+**POST /manager/cancel** `{"model": "<id or name>"}` cancels it: 200 `{"result": "cancelled", "ids": ["<id>"]}`. `result` is `not_waiting` if no load of this model waits, for example because it started a moment before. Then use `/manager/unload`. An unload of the model without `slot` cancels the wait too.
 
 Two loads cannot claim the same slot. A chat request for a model that is not loaded can also load it: that takes a free slot, or the slot of a model with no request, the longest idle first.
 

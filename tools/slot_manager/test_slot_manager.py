@@ -399,6 +399,34 @@ class SlotManagerTest(unittest.TestCase):
         self.assertFalse({"XEN_DRAFTER_MODEL", "XEN_DRAFTER_FEATURE"} & set(env))
         self.assertIn("muse-1.5", [o for o in m.catalog.option_list() if o["key"] == "top_k"][0]["defaults"])
 
+    def test_a_load_waits_for_cards(self):
+        def load(m, **more):
+            return self.call("POST", "/manager/load", {"model": m, "wait_for_cards": True, "wait": False, **more})
+        with open(self.m.gpu_lock_path, "w") as other:
+            fcntl.flock(other, fcntl.LOCK_EX)
+            self.assertEqual(self.call("POST", "/manager/load", {"model": "a"})[1]["error"]["type"], "gpus_locked")  # as before
+            self.assertEqual([load(m)[1]["result"] for m in "aab"], ["waiting"] * 3)
+            self.assertEqual(load("soon")[1]["error"]["type"], "model_not_available")
+            entry = self.model("a")
+            self.assertEqual((entry["state"], entry["progress"]["stage"]), ("loading", "waiting_for_cards"))
+            self.assertIn("a benchmark or a test holds", entry["progress"]["detail"])
+            self.assertEqual([(q["kind"], q["model"]) for q in self.call("GET", "/manager/state")[1]["queue"]], [("load", "a"), ("load", "b")])
+            self.assertEqual(self.call("POST", "/manager/cancel", {"model": "b"}), (200, {"result": "cancelled", "ids": ["b"]}))
+            self.assertEqual(self.model("b")["state"], "unloaded")
+            fcntl.flock(other, fcntl.LOCK_UN)
+            self.until(lambda: self.model("a")["state"] == "ready")
+            time.sleep(1.2)
+            self.assertEqual(self.slots(), ["a", "free", "free", "free"])  # One copy after two presses, and nothing of b.
+            self.assertEqual(self.call("POST", "/manager/cancel", {"model": "a"})[1]["result"], "not_waiting")
+            self.assertEqual(load("a")[1]["result"], "loading")  # It is there already.
+        self.m.load_timeout = 0.5
+        self.call("POST", "/manager/unload", {"model": "a"})
+        with open(self.m.gpu_lock_path, "w") as other:
+            fcntl.flock(other, fcntl.LOCK_EX)
+            self.assertEqual(load("a")[1]["result"], "waiting")
+            self.until(lambda: self.model("a")["state"] == "unloaded")
+            self.assertIn("a benchmark or a test holds", self.model("a")["last_error"]["message"])
+
     def test_store_use(self):
         self.assertIsNone(self.call("GET", "/manager/state")[1]["kv_store"])
         store = os.path.join(self.tmp, "kv")

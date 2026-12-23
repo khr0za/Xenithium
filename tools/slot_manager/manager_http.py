@@ -87,7 +87,7 @@ class ManagedHandler(Handler):
             return
         path = urlsplit(self.path).path
         action = path.removeprefix("/manager/")
-        if path not in CHATS and (action == path or action not in ("load", "unload", "reserve", "release")):
+        if path not in CHATS and (action == path or action not in ("load", "unload", "cancel", "reserve", "release")):
             return self.not_found()
         body = self.read_body()
         if body is None:
@@ -128,14 +128,14 @@ class ManagedHandler(Handler):
         return None if s == "auto" else s
 
     def load(self, req):
-        flags = self.flags(req, confirm=False, dry_run=False, wait=True)
+        flags = self.flags(req, confirm=False, dry_run=False, wait=True, wait_for_cards=False)
         catalog, ids = self.manager.catalog, self.ids(req.get("model"))
         model = catalog.choose(ids, req.get("weight_quant"), req.get("kv_format"))
         if model is None:
             raise Refused(400, "invalid_request_error", f"{catalog.specs[ids[0]]['root']} has no variant with these formats. See GET /v1/models")
         options = {k: req[k] for k in ("context", "drafter") if req.get(k) is not None}
         out = self.manager.load(model, options, self.slot(req), req.get("slots"), **flags)
-        self.reply(202 if out["result"] == "loading" else 200, out)
+        self.reply(202 if out["result"] in ("loading", "waiting") else 200, out)
 
     def unload(self, req):
         flags, slot = self.flags(req, confirm=False, wait=True), self.slot(req)
@@ -143,6 +143,9 @@ class ManagedHandler(Handler):
             raise Refused(400, "invalid_request_error", "give a model, a slot, or both")
         out = self.manager.unload(self.ids(req["model"]) if req.get("model") is not None else None, slot, **flags)
         self.reply(202 if out["result"] == "unloading" else 200, out)
+
+    def cancel(self, req):
+        self.reply(200, self.manager.cancel(self.ids(req.get("model"))))
 
     def reserve(self, req):
         self.manager.reserve(req.get("slots"), req.get("note", ""))

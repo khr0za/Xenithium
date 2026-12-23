@@ -70,6 +70,13 @@ class Ticket:
         self.blocked = None  # Why no slot can take it now, if another program has the cards.
 
 
+class WaitingLoad:
+    """A load that waits until another program gives the cards back."""
+
+    def __init__(self):
+        self.args, self.joined, self.detail = None, time.monotonic(), None
+
+
 def render_nodes():
     """The render nodes of the Intel cards in PCI order, which is Level Zero's order, with their NUMA nodes."""
     out = []
@@ -112,6 +119,7 @@ class Manager:
         self.max_waiting = config.get("max_waiting", 64)
         self.failures = {}
         self.claims = {}  # {slot: the model whose load waits for it}
+        self.wanted = {}  # {model: its WaitingLoad}
         self.kept = {}  # The locks of claimed slots, from the stop of the old model to the start of the new one.
         self.load_times_file = os.path.join(run_dir, "load_times.json")
         self.load_times = {}
@@ -187,9 +195,7 @@ class Manager:
                         self.place(t.model)
                         t.blocked = None
                     except Refused as e:
-                        # Another program gives the cards back at some time, so the request waits. Other causes are errors at once.
-                        outside = e.kind == "gpus_locked" or (e.kind == "slots_busy" and any(s in self.foreign() or self.tested(s) for s in ALL))
-                        if not outside or time.monotonic() - t.joined > self.load_timeout:
+                        if not self.outside(e) or time.monotonic() - t.joined > self.load_timeout:
                             raise
                         t.blocked = str(e)
             first = self.waiting(t.model)[0] is t
@@ -208,6 +214,10 @@ class Manager:
                 raise Refused(504, "timeout", f"{t.model} did not load in time")
             self.lock.wait(wait)
             return False
+
+    def outside(self, e):
+        """Another program has the cards. It gives them back at some time, so a chat can wait. Other causes are errors at once."""
+        return e.kind == "gpus_locked" or (e.kind == "slots_busy" and any(s in self.foreign() or self.tested(s) for s in ALL))
 
     def takes(self, r, t):
         """A draining replica still serves the requests that came before the drain."""
@@ -515,7 +525,7 @@ class Manager:
             raise Refused(503, "slots_busy", f"no cards can become free for {model}. {self.describe()}")
         return min(choices, key=lambda c: c[:-1])[-2:]
 
-    def load(self, model, options=(), slot=None, n=None, confirm=False, dry_run=False, wait=True):
+    def load(self, model, options=(), slot=None, n=None, confirm=False, dry_run=False, wait=True, wait_for_cards=False):
         spec, options = self.specs[model], {**self.default_options(model), **dict(options)}
         n = spec["slots"] if n is None else n
         if type(n) is not int or n not in GROUPS or n < spec["slots"]:
@@ -527,13 +537,41 @@ class Manager:
             raise Refused(400, "invalid_request_error", f"drafter must be true or false, and {model} must have that choice")
         self.check_available(model)
         with self.lock:
+            args = model, options, slot, n, confirm
+            if wait_for_cards and not dry_run:
+                if w := self.wanted.get(model):  # The second press joins the first. Its options are the newest.
+                    w.args = args
+                    return {"result": "waiting", "id": model, "slots": [], "must_unload": []}
+                try:
+                    answer, *work = self.begin_load(*args)
+                except Refused as e:
+                    if not self.outside(e):
+                        raise
+                    w = self.wanted[model] = WaitingLoad()
+                    w.args, w.detail = args, str(e)
+                    self.log(f"load of {model} waits for cards")
+                    threading.Thread(target=self.load_when_free, args=(model, w), daemon=True).start()
+                    return {"result": "waiting", "id": model, "slots": [], "must_unload": []}
+            else:
+                answer, *work = self.begin_load(*args, dry_run)
+        if dry_run:
+            return {"result": "dry_run", **answer}
+        if wait:
+            self.finish_load(model, options, *work)
+            return {"result": "ready", **answer}
+        threading.Thread(target=self.load_quietly, args=(model, options, *work), daemon=True).start()
+        return {"result": "loading", **answer}
+
+    def begin_load(self, model, options, slot, n, confirm, dry_run=False):
+        """Choose the slots and claim them. Return the answer for the caller, and the slots, victims and start time for finish_load()."""
+        with self.lock:
             if model in self.claims.values():
                 raise Refused(503, "slots_busy", f"{model} already waits for its cards. {self.describe()}")
             group, victims = self.plan(model, options, slot, n)
             must = self.must_unload([r for r in victims if r.state != "stopping"])
             answer = {"id": model, "slots": list(group), "must_unload": must}
             if dry_run:
-                return {"result": "dry_run", **answer}
+                return answer, group, victims, None
             if must and not confirm:
                 raise Refused(409, "confirm_needed", f"{model} needs cards that are in use. Send confirm: true to unload "
                               f"{', '.join(m['id'] for m in must)} after their running requests.", slots=list(group), must_unload=must)
@@ -544,11 +582,37 @@ class Manager:
                 self.claims.update(dict.fromkeys(group, model))
                 if not victims:  # Nothing to wait for, so an error comes back at once.
                     self.take_cards(model, options, group, victims, began)
-        if wait:
-            self.finish_load(model, options, group, victims, began)
-            return {"result": "ready", **answer}
-        threading.Thread(target=self.load_quietly, args=(model, options, group, victims, began), daemon=True).start()
-        return {"result": "loading", **answer}
+            return answer, group, victims, began
+
+    def load_when_free(self, model, w):
+        """Try the load about each second, until it starts, somebody cancels it, or it waited too long."""
+        with self.lock:
+            while self.wanted.get(model) is w and not self.closing:
+                options = w.args[1]
+                try:
+                    _, *work = self.begin_load(*w.args)
+                    del self.wanted[model]
+                    break
+                except Refused as e:
+                    # A model that a chat loaded there in the meantime also ends at some time. So this is no error for a load that waits.
+                    waits = e.kind == "confirm_needed" or self.outside(e)
+                    if not waits or time.monotonic() - w.joined > self.load_timeout:
+                        del self.wanted[model]
+                        self.log(f"load of {model}: {e}")
+                        self.failed(model, str(e))
+                        return
+                    w.detail = str(e)
+                    self.lock.wait(1)
+            else:
+                return
+        self.load_quietly(model, options, *work)
+
+    def cancel(self, models):
+        """Cancel the loads of these models that still wait for cards. A load that started goes on."""
+        with self.lock:
+            gone = [m for m in models if self.wanted.pop(m, None)]
+            self.lock.notify_all()
+        return {"result": "cancelled" if gone else "not_waiting", "ids": gone}
 
     def must_unload(self, replicas):
         return [{"id": m, "slots": sorted(s for r in replicas if r.model == m for s in r.slots),
@@ -616,6 +680,8 @@ class Manager:
     def unload(self, models, slot=None, confirm=False, wait=True):
         """Unload these models, or what is on this slot, or these models on this slot."""
         with self.lock:
+            if models and slot is None:
+                self.cancel(models)
             there = [r for r in self.replicas if (models is None or r.model in models) and (slot is None or slot in r.slots)]
             slots = sorted(s for r in there for s in r.slots)
             if not there:
@@ -1065,6 +1131,8 @@ class Manager:
             return {"stage": "waiting" if busy else "unloading", "percent": 0, "elapsed_s": 0, "left_s": None,
                     "detail": f"{busy} running request{'s' if busy != 1 else ''} of {names}" if busy else names or None}
         if not loading:
+            if w := self.wanted.get(model):
+                return {"stage": "waiting_for_cards", "percent": 0, "elapsed_s": round(now - w.joined), "left_s": None, "detail": w.detail}
             return None
         took = now - max(r.started for r in loading)
         expected = (self.load_times.get(model) or self.specs[model].get("load_s", LOAD_GUESS_S)) * TOGETHER[max(r.together for r in loading)]
@@ -1101,8 +1169,9 @@ class Manager:
         store = self.store_use()  # Not below the lock: it reads many files.
         with self.lock:
             now, slots = time.monotonic(), self.slot_status()
-            line = [{"model": m, "session_id": t.session, "place": i + 1, "of": len(w), "waited_s": round(now - t.joined)}
+            line = [{"kind": "chat", "model": m, "session_id": t.session, "place": i + 1, "of": len(w), "waited_s": round(now - t.joined)}
                     for m in self.specs for w in [self.waiting(m)] for i, t in enumerate(w)]
+            line += [{"kind": "load", "model": m, "session_id": None, "place": 1, "of": 1, "waited_s": round(now - w.joined)} for m, w in self.wanted.items()]
             return {"slots": slots, "cards": self.cards(slots), "queue": line, "models": self.models()["data"], "idle_minutes": self.idle_s / 60, "kv_store": store}
 
     def models(self):
@@ -1112,11 +1181,11 @@ class Manager:
                 mine = [r for r in self.replicas if r.model == m]
                 states, options = {r.state for r in mine}, mine[0].options if mine else self.default_options(m)
                 state = next((s for s in ("ready", "loading", "stopping") if s in states), "unloaded")
-                if state != "ready" and m in self.claims.values():
+                if state != "ready" and (m in self.claims.values() or m in self.wanted):
                     state = "loading"
                 failure = self.failures.get(m)
                 data.append({**self.catalog.entry(m), **options, "max_model_len": options["context"], "state": state,
-                             "progress": self.progress(m) if state == "loading" else None, "slots": sorted(s for r in mine for s in r.slots),
+                             "progress": self.progress(m) if state == "loading" or m in self.wanted else None, "slots": sorted(s for r in mine for s in r.slots),
                              "running": sum(r.inflight for r in mine), "waiting": len(self.waiting(m)),
                              "last_error": {"at_ms": failure[2], "message": failure[1]} if failure else None})
             return {"object": "list", "data": data}
