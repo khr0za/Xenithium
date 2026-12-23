@@ -52,6 +52,8 @@ class Replica:
         self.draining = None  # Since when it takes no new requests.
         self.started = self.last_used = time.monotonic()
         self.inflight = self.tokens = 0  # The running requests, and the KV tokens that they can need.
+        self.agents = self.agent_tokens = 0  # The part of them that agents have.
+        self.last_chat = None  # When a person used it last: a chat, or a load call.
         self.healthy, self.locks = True, {}  # locks: {lock file: descriptor}
         self.together = 1  # How many servers loaded at the same time as this one.
         self.keeps_sessions = False  # The engine has a KV store with session keys.
@@ -65,8 +67,9 @@ class Replica:
 class Ticket:
     """One request, from its arrival to its end."""
 
-    def __init__(self, model, session, user, tokens):
-        self.model, self.session, self.user, self.tokens = model, session, user, tokens
+    def __init__(self, model, session, user, tokens, agent=False):
+        self.model, self.session, self.user, self.tokens, self.agent = model, session, user, tokens, agent
+        self.sock, self.cut = None, False  # The connection to the engine. cut: this agent request must end now.
         self.joined = time.monotonic()
         self.replica, self.tried, self.turn = None, set(), None
         self.blocked = None  # Why no slot can take it now, if another program has the cards.
@@ -114,7 +117,8 @@ class Manager:
         self.lock = threading.Condition()
         self.replicas = []
         self.tickets = []
-        self.turns = {}  # {model: the turn of the request that got a slot last}, for the fair queue
+        self.agent_rules = {"streams": 12, "kv_share": 0.75, "chat_minutes": 15, "end_s": 60, "wait_minutes": 10, **config.get("agents", {})}
+        self.turns = {}  # {(model, agent): the turn of the request that got a slot last}, for the fair queue
         self.last_turns = {}  # {(model, user): the turn after the user's last request}
         self.homes = OrderedDict()  # {(model, hash of the first messages): slot}, for requests without a session
         self.sessions = Sessions(os.path.join(run_dir, "sessions.json"), config.get("session_days", 14))
@@ -162,19 +166,19 @@ class Manager:
             live = [i for i in ids if self.live(i) or i in self.claims.values()]
             return next((i for i in live if self.sessions.home(session, i) is not None), (live or ids)[0])
 
-    def join(self, model, session, user, tokens):
+    def join(self, model, session, user, tokens, agent=False):
         self.check_available(model)
-        t = Ticket(model, session, user, min(tokens, self.specs[model]["context_max"]))
+        t = Ticket(model, session, user, min(tokens, self.specs[model]["context_max"]), agent)
         with self.lock:
             if len(self.waiting(model)) >= self.max_waiting:
                 raise Refused(429, "queue_full", f"{self.max_waiting} requests already wait for {model}")
             # Start-time fair queueing: each request of a user gets a later turn, so one busy session cannot hold back the others.
-            now = self.turns.get(model, 0)
-            start = max(now, self.last_turns.get((model, user), 0))
-            self.last_turns[model, user] = start + 1
-            for k in [k for k, v in self.last_turns.items() if v <= self.turns.get(k[0], 0)]:
+            now = self.turns.get((model, agent), 0)
+            start = max(now, self.last_turns.get((model, agent, user), 0))
+            self.last_turns[model, agent, user] = start + 1
+            for k in [k for k, v in self.last_turns.items() if v <= self.turns.get(k[:2], 0)]:
                 del self.last_turns[k]
-            t.turn = (start, t.joined)
+            t.turn = (agent, start, t.joined)  # Chats go first.
             self.tickets.append(t)
         return t
 
@@ -183,6 +187,8 @@ class Manager:
         with self.lock:
             if self.closing:
                 raise Refused(503, "stopping", "the server is about to stop")
+            if t.agent and time.monotonic() - t.joined > 60 * self.agent_rules["wait_minutes"]:
+                raise self.try_again(f"{t.model} had no room for an agent in {self.agent_rules['wait_minutes']:g} minutes. {t.blocked or ''}")
             spec = self.specs[t.model]
             mine = [r for r in self.replicas if r.model == t.model and r.state in ("loading", "ready") and self.takes(r, t)]
             ready = [r for r in mine if r.state == "ready" and r.key not in t.tried]
@@ -195,22 +201,28 @@ class Manager:
                         raise Refused(409, "model_not_loaded", f"{t.model} uses all cards and loads only on request: "
                                                                f'POST /manager/load {{"model": "{t.model}"}}')
                     try:
-                        self.place(t.model)
+                        self.place(t.model, t.agent)
                         t.blocked = None
                     except Refused as e:
-                        if not self.outside(e) or time.monotonic() - t.joined > self.load_timeout:
+                        waits = e.kind in ("gpus_locked", "slots_busy") if t.agent else self.outside(e) and time.monotonic() - t.joined <= self.load_timeout
+                        if not waits:
                             raise
                         t.blocked = str(e)
             first = self.waiting(t.model)[0] is t
             pick = self.pick(t, ready) if ready and first else None
             no_room = ready and first and not pick and all(r.state == "ready" for r in mine)
-            if mine and not self.whole(t.model) and (no_room or self.demand(t.model) > spec.get("streams", 4) * len(mine)):
+            if mine and not t.agent and not self.whole(t.model) and (no_room or self.chats(t.model) > spec.get("streams", 4) * len(mine)):
                 self.start_spare(t.model, mine[0].options)
             if pick:
                 t.replica = pick
                 pick.inflight += 1
                 pick.tokens += t.tokens
-                self.turns[t.model] = max(self.turns.get(t.model, 0), t.turn[0])
+                if t.agent:
+                    pick.agents += 1
+                    pick.agent_tokens += t.tokens
+                else:
+                    pick.last_chat = time.monotonic()
+                self.turns[t.model, t.agent] = max(self.turns.get((t.model, t.agent), 0), t.turn[1])
                 self.lock.notify_all()  # The next one is first in the queue now.
                 return True
             if not ready and t.model not in self.claims.values() and time.monotonic() - t.joined > self.load_timeout:
@@ -222,14 +234,18 @@ class Manager:
         """Another program has the cards. It gives them back at some time, so a chat can wait. Other causes are errors at once."""
         return e.kind == "gpus_locked" or (e.kind == "slots_busy" and any(s in self.foreign() or self.tested(s) for s in ALL))
 
+    @staticmethod
+    def try_again(why, after=60):
+        return Refused(503, "try_again", f"{why.strip()} Please try again.", retry_after=after)
+
     def takes(self, r, t):
-        """A draining replica still serves the requests that came before the drain."""
-        return r.draining is None or t.joined <= r.draining
+        """A draining replica still serves the chats that came before the drain, but no new agent request."""
+        return r.draining is None or (not t.agent and t.joined <= r.draining)
 
     def pick(self, t, ready):
         ready = [r for r in ready if r.healthy] or ready
         ready = [r for r in ready if r.draining is None] or ready
-        fits = [r for r in ready if self.fits(r, t.tokens)]
+        fits = [r for r in ready if self.fits(r, t.tokens, t.agent)]
         if not fits:
             return None
         if t.session:
@@ -254,7 +270,10 @@ class Manager:
         limit = r.kv.get("full_speed_tokens") or self.specs[r.model].get("kv_limit_tokens")
         return min((n for n in (limit, r.kv.get("pool_tokens")) if n), default=float("inf"))
 
-    def fits(self, r, tokens):
+    def fits(self, r, tokens, agent=False):
+        """Agents leave some streams and a part of the KV memory for chats."""
+        if agent and r.agents and (r.agents >= self.agent_rules["streams"] or r.agent_tokens + tokens > self.agent_rules["kv_share"] * self.kv_limit(r)):
+            return False
         return not r.inflight or (r.inflight < r.engine_slots and r.tokens + tokens <= self.kv_limit(r))
 
     def start_spare(self, model, options):
@@ -271,6 +290,11 @@ class Manager:
             r.inflight -= 1
             r.tokens -= t.tokens
             r.last_used = time.monotonic()
+            if t.agent:
+                r.agents -= 1
+                r.agent_tokens -= t.tokens
+            else:
+                r.last_chat = r.last_used
             self.lock.notify_all()
 
     def leave(self, t):
@@ -282,6 +306,9 @@ class Manager:
 
     def demand(self, model):
         return sum(t.model == model for t in self.tickets)
+
+    def chats(self, model):
+        return sum(t.model == model and not t.agent for t in self.tickets)
 
     def waiting(self, model):
         return sorted((t for t in self.tickets if t.model == model and t.replica is None), key=lambda t: t.turn)
@@ -497,8 +524,17 @@ class Manager:
             return 1, r.last_used
         return 0, max(o.last_used for o in self.replicas if o.model == r.model)
 
-    def place(self, model):
-        """Start a small model for a request on a free slot, or in place of an idle model. The caller waits and calls again."""
+    def agents_only(self, r):
+        """True if a chat can have the cards of this replica: no person runs or waits for something on it."""
+        return r.state == "ready" and r.draining is None and not self.whole(r.model) and r.inflight == r.agents and not any(
+            t.model == r.model and not t.agent and t.replica is None for t in self.tickets)
+
+    def used_by_chat(self, r):
+        return r.last_chat is not None and time.monotonic() - r.last_chat < 60 * self.agent_rules["chat_minutes"]
+
+    def place(self, model, agent=False):
+        """Start a small model for a request on a free slot, or in place of an idle model. The caller waits and calls again.
+        A chat can also take the slot of a model that only agents use. An agent never takes the slot of a model that a person used a short time ago."""
         group = self.pick_free(model, 1)
         if group:
             return self.start(model, group, self.default_options(model))
@@ -510,7 +546,10 @@ class Manager:
             if r.state == "stopping":  # The slot becomes free soon.
                 choices.append(((-1, 0), s, r))
             elif self.can_evict([r]):
-                choices.append((self.idle_since(r), s, r))
+                if not (agent and self.used_by_chat(r)):
+                    choices.append((self.idle_since(r), s, r))
+            elif not agent and self.agents_only(r):
+                choices.append(((2, r.inflight), s, r))
         big = next((r.model for r in self.replicas if self.whole(r.model)), None)
         if big and not self.claims:
             raise Refused(503, "slots_busy", f"{big} uses all slots, so {model} cannot load. {big} unloads after "
@@ -520,8 +559,11 @@ class Manager:
         *_, slot, old = min(choices, key=lambda c: c[:2])
         self.take_gpu_lock()
         self.claims[slot] = model  # So the lock of the slot stays here between the two models, and api_waits.sh sees that no more cards are necessary.
-        self.stop(old, self.exchange(model))
-        work = model, self.default_options(model), (slot,), [old], time.monotonic()
+        if old.inflight:
+            old.draining = time.monotonic()  # vacate() gives the agents some time, and then it ends their requests.
+        else:
+            self.stop(old, self.exchange(model))
+        work = model, self.default_options(model), (slot,), [old], time.monotonic(), False
         threading.Thread(target=self.load_quietly, args=work, daemon=True).start()
 
     def exchange(self, model):
@@ -668,7 +710,7 @@ class Manager:
             self.drop_gpu_lock()
             self.lock.notify_all()
 
-    def finish_load(self, model, options, group, victims, began):
+    def finish_load(self, model, options, group, victims, began, person=True):
         with self.lock:
             if model in self.claims.values():
                 self.take_cards(model, options, group, victims, began)
@@ -683,10 +725,12 @@ class Manager:
                 self.wait(loading, self.load_timeout, f"{model} did not load in time")
             for r in there:
                 r.last_used = time.monotonic()
+                if person:
+                    r.last_chat = r.last_used
 
-    def load_quietly(self, model, options, group, victims, began):
+    def load_quietly(self, model, options, group, victims, began, person=True):
         try:
-            self.finish_load(model, options, group, victims, began)
+            self.finish_load(model, options, group, victims, began, person)
         except Refused as e:
             self.log(f"load of {model}: {e}")
             with self.lock:
@@ -696,12 +740,14 @@ class Manager:
         self.failures[model] = (time.monotonic(), message, int(time.time() * 1000))
 
     def vacate(self, replicas, began, why="unload call"):
-        """Take no new requests on these replicas, let the present ones end, and stop them. The caller holds the lock."""
+        """Take no new requests on these replicas, let the present ones end, and stop them. Agents get only end_s seconds. The caller holds the lock."""
         for r in replicas:
             r.draining = time.monotonic()
         try:
             while left := [r for r in replicas if r in self.replicas]:
                 for r in left:
+                    if r.agents and time.monotonic() - r.draining > self.agent_rules["end_s"]:
+                        self.cut_agents(r)
                     if r.state != "stopping" and not r.inflight and not self.awaited(r):
                         self.stop(r, why)
                 self.wait(began, DRAIN_TIMEOUT, "the running requests did not end in time")
@@ -710,9 +756,16 @@ class Manager:
                 if r.state != "stopping":
                     r.draining = None
 
+    def cut_agents(self, r):
+        for t in self.tickets:
+            if t.replica is r and t.agent and not t.cut:
+                t.cut = True
+                with contextlib.suppress(OSError, AttributeError):  # Its thread then sees the end of the answer, and tells the client.
+                    t.sock.shutdown(socket.SHUT_RDWR)
+
     def awaited(self, r):
         """A request from before the drain waits, and only this replica or another one that drains can serve it."""
-        return not any(o.state == "ready" for o in self.live(r.model)) and any(t.joined <= r.draining for t in self.waiting(r.model))
+        return not any(o.state == "ready" for o in self.live(r.model)) and any(self.takes(r, t) for t in self.waiting(r.model))
 
     def unload(self, models, slot=None, confirm=False, wait=True):
         """Unload these models, or what is on this slot, or these models on this slot."""
@@ -1227,9 +1280,9 @@ class Manager:
         store = self.store_use()  # Not below the lock: it reads many files.
         with self.lock:
             now, slots = time.monotonic(), self.slot_status()
-            line = [{"kind": "chat", "model": m, "session_id": t.session, "place": i + 1, "of": len(w), "waited_s": round(now - t.joined)}
+            line = [{"kind": "chat", "model": m, "session_id": t.session, "priority": "agent" if t.agent else "chat", "place": i + 1, "of": len(w), "waited_s": round(now - t.joined)}
                     for m in self.specs for w in [self.waiting(m)] for i, t in enumerate(w)]
-            line += [{"kind": "load", "model": m, "session_id": None, "place": 1, "of": 1, "waited_s": round(now - w.joined)} for m, w in self.wanted.items()]
+            line += [{"kind": "load", "model": m, "session_id": None, "priority": "chat", "place": 1, "of": 1, "waited_s": round(now - w.joined)} for m, w in self.wanted.items()]
             return {"slots": slots, "cards": self.cards(slots), "queue": line, "models": self.models()["data"], "idle_minutes": self.idle_s / 60, "kv_store": store}
 
     def models(self):
