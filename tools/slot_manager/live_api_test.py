@@ -418,6 +418,7 @@ def main():
         say("PID files left:", [f for f in os.listdir(RUN) if f.endswith(".pid")] or "none")
         bad = [r for r in RESULTS if not r[1]]
         say(f"{len(RESULTS) - len(bad)} checks passed, {len(bad)} failed:", [f"{s}: {w}" for s, _, w in bad])
+    sys.exit(bool(bad))
 
 
 main()

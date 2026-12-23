@@ -287,7 +287,7 @@ class SlotManagerTest(unittest.TestCase):
     def test_failed_load_in_the_background_shows_its_error(self):
         self.assertEqual(self.call("POST", "/manager/load", {"model": "bad", "wait": False})[0], 202)
         self.until(lambda: self.model("bad")["last_error"])
-        self.assertIn("exited", self.model("bad")["last_error"]["message"])
+        self.assertIn("exited while it loaded. It said: this mock cannot start", self.model("bad")["last_error"]["message"])
 
     def stream(self, body):
         """Send a streamed request and return the connection, before its answer."""
@@ -399,7 +399,7 @@ class SlotManagerTest(unittest.TestCase):
             cmd, _ = m.command(slot_manager.Replica(i, (0,), 1, m.default_options(i)))
             self.assertEqual(cmd.count("--kv"), int(spec["variant"] is not None), i)
         _, env = m.command(slot_manager.Replica("qwen4-35b:fp8-bf16", (0,), 1, {"context": 8192, "drafter": False}))
-        self.assertEqual(env["XEN_DRAFTER_MODEL"], "")
+        self.assertFalse({"XEN_DRAFTER_MODEL", "XEN_DRAFTER_FEATURE"} & set(env))
         self.assertIn("muse-1.5", [o for o in m.catalog.option_list() if o["key"] == "top_k"][0]["defaults"])
 
     def test_not_available_yet(self):

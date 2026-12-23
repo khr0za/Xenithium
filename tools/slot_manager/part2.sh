@@ -3,7 +3,7 @@
 # It holds slot0.lock alone and shares gpu.lock with finish20.sh, which uses cards 2, 3, 6 and 7.
 cd "$(dirname "$(readlink -f "$0")")"
 ROOT=${ROOT:-/home/agents/asrock-llm}
-DONE=$PWD/PART2_DONE
+DONE=$PWD/${DONE:-PART2_DONE}
 now() { TZ=America/New_York date '+%I:%M:%S %p %Z'; }
 rm -f "$DONE"
 trap 'c=$?; echo "$(now) part 2 ended, code $c" | tee "$DONE"' EXIT
@@ -35,4 +35,4 @@ while [ $CLEAR -lt "${CLEAR_S:-60}" ]; do
   sleep 5
 done
 echo "$(now) cards 0 and 1 are empty"
-NO_LOCK=1 ./live_api_test.sh +20 --only 0 --steps session,queue,confirm,drafter,models,unload $EXTRA
+NO_LOCK=1 ./live_api_test.sh +20 --only 0 --steps ${STEPS:-session,queue,confirm,drafter,models,unload} $EXTRA

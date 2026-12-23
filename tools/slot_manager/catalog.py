@@ -88,7 +88,7 @@ class Catalog:
         s = self.specs[i]
         return {"id": i, "object": "model", "created": 0, "owned_by": "local", "root": s["root"], "name": s.get("name", s["root"]),
                 "variant": s["variant"], "default": s["default"], "aliases": s.get("aliases", []),
-                "weight_quant": s.get("weight_quant"), "kv_format": s.get("kv_format"), "context_max": s["context_max"],
+                "weight_quant": s.get("weight_quant"), "kv_format": s.get("kv_format"), "context_max": s["context_max"], "context_note": s.get("context_note"),
                 "cards_needed": 2 * s["slots"], "slots_needed": s["slots"], "images": s.get("images", False),
                 "kld": s.get("kld"), "speed": s.get("speed"), "kv_limit_tokens": s.get("kv_limit_tokens"), "long_chats": s.get("long_chats"),
                 "available": "unavailable" not in s, "unavailable_reason": s.get("unavailable"), "loads_on_request": s["slots"] != 4}

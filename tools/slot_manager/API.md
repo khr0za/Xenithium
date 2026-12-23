@@ -36,7 +36,7 @@ One entry for each variant. The site can group them by `root`.
   "id": "qwen4-35b:fp8-bf16", "object": "model", "created": 0, "owned_by": "local",
   "root": "qwen4-35b", "name": "Qwen4-35B-A3B", "variant": "fp8-bf16", "default": true, "aliases": ["qwen4"],
   "weight_quant": "FP8", "kv_format": "bf16",
-  "context": 479232, "context_max": 479232, "max_model_len": 479232, "drafter": true,
+  "context": 479232, "context_max": 479232, "context_note": null, "max_model_len": 479232, "drafter": true,
   "cards_needed": 2, "slots_needed": 1, "images": false,
   "kld": {"value": 0.0185, "unit": "nats per token", "note": "code 0.004, prose 0.039"},
   "speed": {"unit": "tokens/s", "streams": {"1": 261, "4": 529, "8": 608, "16": 690}, "prompt": 8850, "note": null},
@@ -51,7 +51,7 @@ One entry for each variant. The site can group them by `root`.
 - `state`: `unloaded`, `loading`, `ready` (loaded), `stopping`. With two copies, the best state wins.
 - `progress` is `null` except in `loading`. `stage`: `waiting` (running requests must end first), `unloading` (another model leaves the cards), `loading`.
   `percent` and `left_s` come from the time that the last load of this variant took, so they are estimates. `percent` stays at 99 or less until the model is ready. In `waiting` and `unloading`, `left_s` is `null` and `detail` says what the load waits for.
-- `context` and `drafter` are the values of the loaded copy, else the defaults.
+- `context` and `drafter` are the values of the loaded copy, else the defaults. `context_note` is `null`, or a warning to show beside the context option.
 - `long_chats`: how many chats of `tokens_each` tokens one copy runs at the same time at full speed. The owner chooses the KV format by this number. `tokens_each` differs between models, so show it too. More chats wait in the queue.
 - `kv_limit_tokens`: the cache memory of one copy at full speed.
 - `kld`, `speed`, `long_chats` and `kv_limit_tokens` are `null` if nobody measured this variant.

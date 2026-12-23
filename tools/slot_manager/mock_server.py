@@ -10,6 +10,7 @@ from urllib.parse import unquote
 
 arg = dict(zip(sys.argv[1:], sys.argv[2:]))
 if os.environ.get("MOCK_FAIL"):
+    print("this mock cannot start", flush=True)
     sys.exit(3)
 time.sleep(float(os.environ.get("MOCK_LOAD_S", "0.3")))
 

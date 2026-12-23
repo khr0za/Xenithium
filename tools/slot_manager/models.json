@@ -75,7 +75,8 @@
       "thinking_switch": true,
       "drafter_off": {
         "env": {
-          "XEN_DRAFTER_MODEL": ""
+          "XEN_DRAFTER_MODEL": null,
+          "XEN_DRAFTER_FEATURE": null
         }
       },
       "variants": {
@@ -304,7 +305,8 @@
             "count": 2,
             "note": "The number is calculated."
           },
-          "context_max": 400000
+          "context_max": 400000,
+          "context_note": "Above 262,144 tokens the model works outside its training. Then the answers to short chats change too."
         },
         "w8-int8-v4": {
           "kv_format": "int8-v4",
@@ -317,7 +319,8 @@
             "count": 2,
             "note": "The number is calculated. It is at least that of int8."
           },
-          "context_max": 400000
+          "context_max": 400000,
+          "context_note": "Above 262,144 tokens the model works outside its training. Then the answers to short chats change too."
         }
       }
     },

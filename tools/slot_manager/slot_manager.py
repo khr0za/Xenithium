@@ -700,7 +700,7 @@ class Manager:
         libs = ":".join(filter(None, [os.path.dirname(cmd_server), os.environ.get("LD_LIBRARY_PATH")]))
         env = {**os.environ, "LD_LIBRARY_PATH": libs, **spec["env"], **off.get("env", {}), **self.store_env, "XEN_SERVED_NAME": r.model,
                "ZE_AFFINITY_MASK": ",".join(map(str, cards))}
-        return cmd, env
+        return cmd, {k: v for k, v in env.items() if v is not None}  # null in models.json: this setting must not be there.
 
     def start(self, model, group, options):
         """Start one replica on each free slot of the group. A 4-slot model is one replica on all slots."""
@@ -765,7 +765,10 @@ class Manager:
             if r.proc.poll() is not None or time.monotonic() - began > self.load_timeout:
                 with self.lock:
                     why = "exited" if r.proc.poll() is not None else "did not become ready"
-                    self.failed(r.model, f"{r.model} {why} while it loaded. Log: {self.logs}/replica_{r.key}.log")
+                    log = pathlib.Path(self.logs, f"replica_{r.key}.log")
+                    said = [line for line in log.read_text(errors="replace").splitlines() if line.strip()][-1:]
+                    log = log.replace(log.with_name(f"replica_{r.key}.failed.log"))  # The next load on this slot writes a new log.
+                    self.failed(r.model, f"{r.model} {why} while it loaded. It said: {''.join(said)[:300] or 'nothing'}. Log: {log}")
                     self.stop(r)
                 return
             time.sleep(0.2 if not self.pin else 1)
