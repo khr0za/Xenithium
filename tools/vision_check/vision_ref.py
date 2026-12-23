@@ -126,6 +126,44 @@ def text_in_fp32(model):
             m.float()
 
 
+def fp8_experts(model, folder):
+    """Qwen4's experts and n-gram table from its FP8 checkpoint, widened to fp32 at each use: what the FP8 weights alone change."""
+    import torch
+    import torch.nn.functional as F
+    from safetensors import safe_open
+
+    where = {}
+    for f in sorted(pathlib.Path(folder).glob("*.safetensors")):
+        h = safe_open(f, "pt")
+        where.update((k, h) for k in h.keys())
+    get = lambda k: where[k].get_tensor(k)
+
+    def block(name):  # one scale for each 128 x 128 weights
+        return get(name + ".weight").to(torch.float32) * get(name + ".weight_scale_inv").repeat_interleave(128, 0).repeat_interleave(128, 1)
+
+    def forward(m, at, x, index, weights):
+        out = torch.zeros_like(x)
+        for e in index.unique().tolist():
+            if e >= m.num_experts:
+                continue
+            token, place = torch.where(index == e)
+            h = x[token].float()
+            h = m.act_fn(F.linear(h, block(f"{at}{e}.gate_proj"))) * F.linear(h, block(f"{at}{e}.up_proj"))
+            out.index_add_(0, token, (F.linear(h, block(f"{at}{e}.down_proj")) * weights[token, place, None]).to(out.dtype))
+        return out
+
+    layers = model.model.language_model.layers
+    for i, layer in enumerate(layers):
+        m, at = layer.mlp.experts, f"model.language_model.layers.{i}.mlp.experts."
+        m.forward = lambda x, index, weights, m=m, at=at: forward(m, at, x, index, weights)
+        if layer.ple is not None:
+            t = f"model.language_model.layers.{i}.ple.ple_embedding.ngram_embedding."
+            shards, scale = [get(f"{t}shard_{j}.weight") for j in range(128)], get(t + "weight_scale").float()
+            n = shards[0].shape[0]
+            layer.ple.ple_embedding.ngram_embedding.forward = lambda ids: (
+                torch.stack([shards[j // n][j % n].to(torch.float32) for j in ids.reshape(-1).tolist()]) * scale).reshape(*ids.shape, -1)
+
+
 class Reference:
     def __init__(self, a):
         import copy
