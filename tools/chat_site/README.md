@@ -13,9 +13,11 @@ browser --https--> server.py --http--> the inference API (tools/slot_manager/API
 |---|---|
 | `server.py` | the gate, HTTPS, the page's own calls |
 | `api.py` | the only file that knows the inference API and its key |
+| `machine.py` | the picture of the computer: blocks and cards, from the state of the API, with or without holds |
 | `runs.py` | an answer in progress. It goes on when the page closes, and a page can connect to it again |
 | `store.py` | the chats in SQLite, and the daily copy |
-| `static/` | the page |
+| `rename_model.py` | gives saved chats a new model name, after a copy. It shows the changes first |
+| `static/` | the page. `machine.js` draws the picture, `sans.woff2` is Instrument Sans (SIL Open Font License 1.1, copyright The Instrument Sans Project Authors) |
 
 ## Settings
 
@@ -23,6 +25,7 @@ browser --https--> server.py --http--> the inference API (tools/slot_manager/API
 names and addresses. `deploy/config.example.json` shows its form with invented values.
 
 - `allowed`: the networks that get an answer. The check uses the socket's address. All other connections are closed before TLS starts.
+- `computer`: the name of the computer with the cards, for the picture.
 - `hosts`: the names of the site. The first one is the target of the redirect from `http_port`. A request for another name gets 403.
 - `data`: the folder of the chats, mode 700, files 600. `backups/` gets one copy each day, and the newest 14 stay.
 - `api_urls`: the addresses of the inference API. The site uses the first one that answers.
@@ -57,3 +60,8 @@ echo '{"listen": "127.0.0.1", "port": 8099, "hosts": ["127.0.0.1:8099"], "allowe
        "api_urls": ["http://127.0.0.1:8100"], "api_key_file": "/some/folder/key"}' > /some/folder/config.json
 python3 server.py /some/folder/config.json
 ```
+
+## The picture
+
+Each colour has one meaning. Orange: a card works. Blue-green: a model is ready. Grey: asleep or free. Violet with lines: somebody else has the cards.
+The page shows a value with its time if the card is not measured now, and no value if the API gives none. It asks for the state every 2 to 5 seconds, and the server asks the API every 2 seconds at most.

@@ -11,8 +11,8 @@ def from_slot(card, slot):
     note, state = slot.get("note") or "", slot["state"]
     does = "working" if slot.get("running") else "asleep" if card.get("asleep") else "quiet" if state in ("ready", "draining", "stopping") else None
     if state == "external":
-        program = re.search(r"PID \d+ \((.+?)(?:,|\)$)", note)
-        return {"state": "in_use_without_hold", "activity": does, "used_by": {"kind": "program", "name": program[1] if program else "Another program"}}
+        program = re.search(r"PID (\d+) \((.+?)(?:,|\)$)", note)
+        return {"state": "in_use_without_hold", "activity": does, "used_by": {"kind": "program", "name": program[2] if program else "Another program", "pids": [program[1]] if program else []}}
     if state == "reserved":
         return {"state": "reserved", "activity": does, "used_by": {"kind": "reserved", "name": note}}
     return {"state": "loading" if state == "loading" else "free" if state == "free" else does, "activity": does,
@@ -43,7 +43,7 @@ def machine(state, models):
             block = {"kind": "free", "key": f"free {slot['slot']}", "title": "Free", "slot": slot["slot"]}
         else:
             name = re.split(r" \(|, ", re.sub(r"^cards (?:of|for) ", "", by.get("name") or ""))[0]
-            block = {"kind": by["kind"], "key": f"{c['state']} {by.get('hold_id') or by.get('name')}", "title": name or "Held", "who": by.get("who"), "note": slot.get("note"),
+            block = {"kind": by["kind"], "key": f"{c['state']} {by.get('hold_id') or by.get('name')} {'' if by['kind'] == 'reserved' else by.get('pids')}", "title": name or "Held", "who": by.get("who"), "note": slot.get("note"),
                      "hold": by.get("hold_id"), "ends": seconds(c.get("ends_at_ms")), "handoff": seconds((hold.get("handoff") or {}).get("release_by_ms")),
                      "renewals": hold.get("renewals")}
         block["state"] = c["state"]
@@ -58,6 +58,6 @@ def machine(state, models):
     def request(r, wait):
         return {"kind": r["kind"], "session": r.get("session_id"), "agent": r.get("priority") == "agent", "title": title.get(r["model"], r["model"]), "seconds": r.get(wait)}
     return {"cards": cards, "blocks": blocks, "active": [request(r, "running_s") for r in state.get("active", [])], "queue": [request(r, "waited_s") for r in state.get("queue", [])],
-            "running": sum(s.get("running") or 0 for s in state["slots"]), "agents": sum(s.get("agents") or 0 for s in state["slots"]),
+            "running": sum(b.get("running") or 0 for b in blocks), "agents": sum(b.get("agents") or 0 for b in blocks),
             "waiting_holds": [{"title": h["purpose"], "who": h["who"], "cards": h["cards"], "count": h["count"], "ready": seconds(h.get("ready_at_ms")), "place": h["place"]}
                               for h in holds.values() if h["state"] == "queued"]}

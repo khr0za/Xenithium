@@ -11,7 +11,9 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import server
-from api import Api, plain, api_error
+from api import plain, api_error
+from machine import machine
+from rename_model import rename
 from store import Store
 
 HOST = "chat.test"
@@ -207,15 +209,38 @@ class WordsTest(unittest.TestCase):
         self.assertTrue(text("external (x)").startswith("No cards are free for this model.\nCards 0 and 1"))
 
 
-class PowerTest(unittest.TestCase):
-    def test_old_watts_are_not_shown_as_the_present_ones(self):
-        def shown(running, **card):
-            return tuple(Api.power({"watts": 40, **card}, {"state": "ready", "running": running}).values())
-        self.assertEqual(shown(1, asleep=False), (40, None))
-        self.assertEqual(shown(0, asleep=True), (None, "Asleep"))
-        self.assertEqual(shown(0, asleep=None), (None, "Quiet"))
-        self.assertEqual(shown(0, asleep=False), (None, None))
-        self.assertEqual(shown(0), (40, None))  # The API before this field.
+class MachineTest(unittest.TestCase):
+    MODELS = {m: {"id": m, "title": m.upper(), "quant": "W8", "kv": "bf16", "cards_needed": 8 if m == "big" else 2} for m in ("q", "big")}
+
+    @staticmethod
+    def state(slots, cards=(), **more):
+        """An API without holds: four slots, and the given changes of the cards."""
+        slots = [{"slot": i, "cards": [2 * i, 2 * i + 1], "socket": i // 2, "state": "free", "model": None, "note": None, "running": 0, **s} for i, s in enumerate(slots)]
+        return {"slots": slots, "cards": [{"card": n, "slot": n // 2, "model": slots[n // 2]["model"], "vram_used_gib": 1, "vram_total_gib": 32, "watts": 40, "watts_at_ms": 5000,
+                                           "asleep": None, **(cards[n] if n < len(cards) else {})} for n in range(8)], **more}
+
+    def test_the_present_api(self):
+        note = "cards of art gen (cards 4 to 7), by decision of X"
+        got = machine(self.state([{"state": "ready", "model": "q", "running": 1}, {"state": "external", "note": "cards held by PID 7 (render, /x)"}, {"state": "reserved", "note": note}, {"state": "reserved", "note": note}],
+                                 [{}, {}, {"asleep": True}]), self.MODELS)
+        self.assertEqual([(b["kind"], b["title"], b["cards"]) for b in got["blocks"]], [("model", "Q", [0, 1]), ("program", "render", [2, 3]), ("reserved", "art gen", [4, 5, 6, 7])])
+        self.assertEqual([c["does"] for c in got["cards"]], ["working"] * 2 + ["asleep"] + [None] * 5)
+        self.assertEqual([c["watts_at"] for c in got["cards"][:3]], [None, None, 5])  # An old value has its time.
+        self.assertEqual([c["temp"] for c in got["cards"]], [None] * 8)
+
+    def test_one_model_on_all_cards_is_one_block(self):
+        got = machine(self.state([{"state": "ready", "model": "big", "running": 1}] * 4), self.MODELS)
+        self.assertEqual([b["cards"] for b in got["blocks"]], [list(range(8))])
+        self.assertEqual(got["running"], 1)
+
+    def test_holds(self):
+        def held(state, hold, does="working"):
+            return {"state": state, "activity": does, "used_by": {"kind": "hold", "name": "render", "who": "a", "hold_id": hold}, "ends_at_ms": 9000}
+        free = {"state": "free", "activity": "asleep", "used_by": None}
+        holds = [{"id": "h1", "state": "active", "handoff": {"release_by_ms": 8000}}, {"id": "h3", "state": "queued", "purpose": "test", "who": "b", "cards": [0], "count": 1, "ready_at_ms": 9000, "place": 1}]
+        got = machine(self.state([{}] * 4, [held("held", "h1"), held("held", "h1"), held("still_in_use", "h2", "quiet")] + [free] * 5, holds=holds), self.MODELS)
+        self.assertEqual([(b["kind"], b["state"], b["cards"]) for b in got["blocks"]][:3], [("hold", "held", [0, 1]), ("hold", "still_in_use", [2]), ("free", "free", [3])])
+        self.assertEqual((got["blocks"][0]["ends"], got["blocks"][0]["handoff"], got["waiting_holds"][0]["ready"]), (9, 8, 9))
 
 
 class StoreTest(unittest.TestCase):
@@ -236,6 +261,18 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(self.texts(), ["two"])
         self.store.show_version(self.chat, first)
         self.assertEqual(self.texts(), ["one", "answer one"])
+
+    def test_a_new_model_name_changes_all_its_chats_after_a_copy(self):
+        for model in ("muse:w8", "muse-2:w8"):
+            self.store.add(self.store.create(model), None, "assistant", "x", model=model)
+        with self.assertRaises(SystemExit):
+            rename(self.store, "muse", "muse-u", {"muse:w8"}, True)
+        offered = {"muse-u:w8"}
+        self.assertEqual(rename(self.store, "muse", "muse-u", offered), [("muse:w8", "muse-u:w8", 1, 1)])
+        self.assertIn("muse:w8", [c["model"] for c in self.store.chats("")])  # Only shown until now.
+        rename(self.store, "muse", "muse-u", offered, True)
+        self.assertEqual(sorted(c["model"] for c in self.store.chats("")), ["m", "muse-2:w8", "muse-u:w8"])
+        self.assertEqual(len([n for n in os.listdir(self.store.folder + "/backups") if n.startswith("before-rename")]), 1)
 
     def test_a_restart_ends_an_open_answer(self):
         self.store.add(self.chat, None, "assistant", "")

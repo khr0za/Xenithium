@@ -80,7 +80,7 @@ header { display: flex; gap: 10px; align-items: center; padding: 12px 20px; }
 @keyframes flow { from { stroke-dashoffset: 50; } to { stroke-dashoffset: 0; } }
 .cards { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; width: 100%; }
 
-.block { --tone: var(--ready); --text: var(--ready-text); display: block; min-height: 0; padding: 5px; border: 1.5px solid color-mix(in srgb, var(--tone) 55%, transparent); border-radius: 16px;
+.block { --tone: var(--ready); --text: var(--ready-text); display: flex; flex-direction: column; align-items: stretch; justify-content: flex-start; min-height: 0; padding: 5px; border: 1.5px solid color-mix(in srgb, var(--tone) 55%, transparent); border-radius: 16px;
   background: color-mix(in srgb, var(--tone) 9%, var(--face)); text-align: left; font-weight: 400; white-space: normal; line-height: 1.3; }
 .block:hover { border-color: var(--tone); }
 .work, .load { --tone: var(--work); --text: var(--work-text); }
@@ -90,24 +90,27 @@ header { display: flex; gap: 10px; align-items: center; padding: 12px 20px; }
 .free { --tone: var(--sleep); --text: var(--sleep-text); }
 .block.free { border-style: dashed; background: none; }
 .block.program, .block.script { border-style: dashed; }
-.head { display: block; padding: 7px 8px 9px; min-height: 66px; }
-.head b { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; font-size: 17px; font-weight: 650; font-stretch: 88%; line-height: 1.2; overflow-wrap: anywhere; }
+.head { display: block; padding: 7px 8px 9px; flex: 1; }
+.head b { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; font-size: 17px; font-weight: 650; font-stretch: 82%; line-height: 1.2; overflow-wrap: anywhere; }
 .head span { display: block; margin-top: 3px; font-size: 15px; font-stretch: 88%; color: var(--text); }
 .set { display: grid; grid-template-columns: repeat(var(--n), minmax(0, 1fr)); gap: 5px; }
-.card { position: relative; display: flex; flex-direction: column; min-height: 148px; padding: 12px 9px 8px; border-radius: 11px; overflow: hidden; isolation: isolate; background: var(--face);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tone, var(--line)) 30%, transparent); font-stretch: 85%; font-variant-numeric: tabular-nums; }
-.card .fill { position: absolute; inset: auto 0 0; z-index: -1; background: color-mix(in srgb, var(--tone) 24%, transparent); border-top: 1.5px solid color-mix(in srgb, var(--tone) 70%, transparent); transition: height .8s ease; }
-.card .fill[style*=" 0%"] { border: 0; }
-.other .card .fill, .card.other .fill { background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--tone) 30%, transparent) 0 3px, color-mix(in srgb, var(--tone) 13%, transparent) 3px 9px); }
-.card.active .fill { animation: breathe 2.4s ease-in-out infinite; }
-@keyframes breathe { 50% { background-color: color-mix(in srgb, var(--tone) 42%, transparent); } }
+.card { position: relative; display: flex; flex-direction: column; min-height: 176px; padding: 12px 0 0; border-radius: 11px; overflow: hidden; background: var(--face);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tone, var(--line)) 32%, transparent); font-stretch: 85%; font-variant-numeric: tabular-nums; }
+.card > .n, .card > .does { padding: 0 9px; }
+.tank { position: relative; flex: 1; display: flex; flex-direction: column; justify-content: flex-end; margin-top: 7px; padding: 0 9px 8px; isolation: isolate; }
+.fill { position: absolute; inset: auto 0 0; z-index: -1; background: color-mix(in srgb, var(--tone) 26%, transparent); transition: height .8s ease; }
+.card .fill::after { content: ""; position: absolute; top: 0; right: 0; width: 15px; height: 3px; background: var(--tone); }  /* The level. It does not cross the numbers. */
+.fill.empty::after { display: none; }
+.other .fill { background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--tone) 32%, transparent) 0 3px, color-mix(in srgb, var(--tone) 14%, transparent) 3px 9px); }
+.card.active:not(.other) .fill { animation: breathe 2.4s ease-in-out infinite; }
+@keyframes breathe { 50% { background-color: color-mix(in srgb, var(--tone) 46%, transparent); } }
 .pins { position: absolute; inset: 0 22% auto; height: 5px; border-radius: 0 0 2px 2px; background: repeating-linear-gradient(90deg, color-mix(in srgb, var(--soft) 60%, transparent) 0 2px, transparent 2px 5px); }
 .n { font-size: 24px; font-weight: 650; line-height: 1.1; }
 .does { font-size: 15px; font-weight: 600; color: var(--text); }
-.gb { margin-top: auto; font-size: 19px; font-weight: 600; line-height: 1.25; }
+.gb { font-size: 19px; font-weight: 600; line-height: 1.25; }
 .gb i { font-size: 14px; font-weight: 500; font-style: normal; color: var(--soft); }
 .power { display: flex; flex-wrap: wrap; gap: 0 8px; font-size: 15px; }
-.at { font-size: 14px; color: var(--soft); }
+.at { font-size: 14px; font-stretch: 78%; color: var(--soft); white-space: nowrap; }
 .board.off .card { --tone: var(--line); background: none; box-shadow: none; border: 1.5px dashed var(--line); color: var(--soft); }
 .board.off .chip { background: none; box-shadow: inset 0 0 0 1.5px var(--line); color: var(--soft); }
 .board.off .does { color: var(--soft); font-weight: 500; }
@@ -130,6 +133,7 @@ header { display: flex; gap: 10px; align-items: center; padding: 12px 20px; }
 .home { margin-top: auto !important; }
 .home h1 { margin: 0 0 6px; font-size: 38px; font-weight: 650; font-stretch: 92%; letter-spacing: -.02em; }
 .home p { margin: 0; color: var(--soft); }
+@media (min-width: 801px) and (min-height: 700px) { .start::after { content: ""; flex: .72; } }  /* A new chat begins in the middle. */
 .user .text { background: var(--tint); border-radius: 18px 18px 5px 18px; padding: 12px 17px; white-space: pre-wrap; overflow-wrap: anywhere; width: fit-content; max-width: 92%; margin-left: auto; }
 .user .row { justify-content: flex-end; }
 .user textarea { width: 100%; padding: 12px 16px; border: 1px solid var(--line); border-radius: 14px; background: var(--face); resize: none; margin-bottom: 8px; }
@@ -164,10 +168,11 @@ details.thinking div { border-left: 3px solid var(--line); padding-left: 16px; w
 .box textarea { display: block; width: 100%; padding: 10px 12px; border: 0; outline: 0; background: none; resize: none; max-height: 40dvh; }
 .box select, .box #attach { border-color: transparent; background: none; color: var(--soft); padding-left: 12px; }
 .box select:hover, .box #attach:hover { background: var(--tint); }
-#model { flex: 0 1 auto; min-width: 0; max-width: 440px; text-overflow: ellipsis; }
+#model { flex: 0 1 auto; field-sizing: content; min-width: 0; max-width: 440px; text-overflow: ellipsis; }
 #pictures { display: flex; gap: 8px; flex-wrap: wrap; }
 #pictures figure { margin: 0 0 8px; }
 #pictures img { height: 80px; }
+#send, #stop { margin-left: auto; }
 #blind { margin: 0 0 8px; }
 #composer.drop .box { outline: 3px dashed var(--ready); }
 
@@ -218,7 +223,7 @@ dialog :is(input, select) { width: 100%; }
 dialog h2:focus { outline: none; }
 dialog summary { cursor: pointer; padding: 10px 0; font-weight: 600; }
 .facts { display: grid; grid-template-columns: auto 1fr; gap: 8px 20px; margin: 0 0 16px; }
-.facts dt { color: var(--soft); } .facts dd { margin: 0; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.facts dt { color: var(--soft); } .facts dd { margin: 0; white-space: pre-line; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 
 @media (min-width: 1251px) and (max-width: 1600px) { body { grid-template-columns: 260px minmax(0, 1fr) 420px; } #panel, #options { padding-left: 16px; padding-right: 16px; } }
 @media (max-width: 1250px) {
@@ -232,16 +237,22 @@ dialog summary { cursor: pointer; padding: 10px 0; font-weight: 600; }
   .mini .who { display: flex; align-items: baseline; gap: 10px; margin: 0 0 8px; line-height: 1.3; font-size: 16px; flex-wrap: nowrap; }
   .mini .who b { font-weight: 650; font-size: 17px; }
   .mini .sum { flex: 1; min-width: 0; text-align: right; color: var(--soft); overflow: hidden; text-overflow: ellipsis; }
-  .bars { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); grid-template-rows: 30px auto; gap: 3px 4px; }
+  .bars { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)) 5px repeat(4, minmax(0, 1fr)); grid-template-rows: 30px auto; gap: 4px; }
   .bar { position: relative; grid-row: 1; border-radius: 5px; overflow: hidden; background: var(--face); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tone, var(--line)) 45%, transparent); }
-  .bar .fill { position: absolute; inset: auto 0 0; background: color-mix(in srgb, var(--tone) 75%, transparent); }
+  .bar .fill { z-index: 0; background: color-mix(in srgb, var(--tone) 80%, transparent); }
+  .bar.sleep .fill { background: color-mix(in srgb, var(--tone) 50%, transparent); }
   .bar.other .fill { background: repeating-linear-gradient(135deg, var(--tone) 0 2px, color-mix(in srgb, var(--tone) 40%, transparent) 2px 6px); }
-  .bar.active .fill { animation: glow 2.4s ease-in-out infinite; }
-  @keyframes glow { 50% { opacity: .55; } }
-  .label { grid-row: 2; font-size: 15px; font-weight: 600; font-stretch: 85%; line-height: 1.25; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .label.free { font-weight: 450; }
+  .bar.active .fill { background-color: var(--tone); animation: glow 2.4s ease-in-out infinite; }
+  @keyframes glow { 50% { opacity: .7; } }
+  .label { grid-row: 2; font-stretch: 85%; line-height: 1.25; color: var(--text); overflow: hidden; }
+  .label > * { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .label b { font-size: 16px; font-weight: 650; }
+  .label span { display: none; font-size: 15px; }
+  .start .bars { grid-template-rows: 74px auto; }
+  .start .label span { display: block; }
+  .start #strip { padding: 14px; }
   .bars.off .bar { background: none; box-shadow: none; border: 1.5px dashed var(--line); }
-  .bars.off { grid-template-rows: 30px; }
+  .bars.off { grid-template-rows: 30px !important; }
 }
 @media (max-width: 800px) {
   body { grid-template-columns: minmax(0, 1fr); }

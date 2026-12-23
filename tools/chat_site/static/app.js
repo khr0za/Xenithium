@@ -33,7 +33,7 @@ function say(text, bad = false) {
 /** Runs an action of a button, and shows its error. */
 async function act(work) {
   try {
-    say('');
+    say(state.ok ? '' : state.message);
     await work();
   } catch (e) {
     say(e.message, true);
@@ -285,11 +285,17 @@ async function mayLoad(model) {
   }
 }
 
+/** A chat keeps its model. If the server does not have it now, the page asks before it takes another one. */
+async function sameModel(model) {
+  if (!chat?.model || modelOf(chat.model) || !state.ok) return true;
+  return await ask(`Go on with ${menuName(model)}?`, el('p', {}, `This chat used ${chat.model}, and the model server does not offer it now.`), 'Go on');
+}
+
 async function send(text, images, parent) {
   if (!text.trim() && !images.length) return false;
   const model = chosen();
   if (!model) throw new Error(state.message || 'No model is available now. See Models.');
-  if (!await mayLoad(model)) return false;
+  if (!await sameModel(model) || !await mayLoad(model)) return false;
   let id = chat?.id;
   if (!id) id = (await call('chats', { model: model.id, options: draft.options })).id;
   else if (chat.model !== model.id) await call('chats/' + id, { model: model.id });
@@ -301,7 +307,7 @@ async function send(text, images, parent) {
 async function again(m, how = {}) {
   const model = chosen();
   if (!model) throw new Error('No model is available now. See Models.');
-  if (!await mayLoad(model)) return;
+  if (!await sameModel(model) || !await mayLoad(model)) return;
   if (chat.model !== model.id) await call('chats/' + chat.id, { model: model.id });
   update(await call(`chats/${chat.id}/again`, { message: m.id, ...how }));
 }
@@ -395,7 +401,7 @@ function showReady() {
   if (!$('ready')) return;
   const block = state.machine?.blocks.find(b => b.model === m?.id);
   $('ready').textContent = !state.ok ? '' : !m ? 'No model is available now.' : m.state === 'ready' && block ? `${m.title} is ready on ${cardsText(block.cards)}.`
-    : m.state === 'loading' ? `${m.title} loads now.` : `${m.title} is not loaded. It loads when you send the first message.`;
+    : m.state === 'loading' ? `${m.title} loads now.` : `${m.title} is not loaded. ` + (state.machine?.blocks.some(b => b.kind === 'model' || b.kind === 'free' && b.cards.length > 1) ? 'It loads when you send the first message.' : 'All cards are in other use now, so your first message waits for them.');
 }
 
 const row = (name, ...content) => el('li', {}, el('span', { class: 'what' }, name), ...content);
@@ -410,14 +416,16 @@ function activity(c) {
       c.active.length > 5 && row(`${c.active.length - 5} more`))) : null,
     c.queue.length ? el('section', {}, el('h3', {}, 'Queue'), el('ul', {}, some.map(r => row(who(r), el('span', {}, r.title), el('span', { class: 'num' }, `waits ${span(r.seconds || 0)}`))), more > 0 && row(`${more} more`))) : null,
     others.length ? el('section', {}, el('h3', {}, 'Cards in other use'), el('ul', {}, others.map(([b, i]) => el('li', { class: 'other' }, el('span', { class: 'what' }, b.title),
-      el('span', {}, [cardsText(b.cards), blockText(b).toLowerCase(), b.who].filter(Boolean).join(', ')),
+      el('span', {}, [cardsText(b.cards), blockText(b).replace(/^./, c => c.toLowerCase()), b.who].filter(Boolean).join(', ')),
       el('button', { type: 'button', class: 'plain', 'data-block': String(i), ariaLabel: `${b.hold ? 'Take back' : 'Details of'} ${b.title}` }, b.hold && b.state === 'held' ? 'Take back' : 'Details'))))) : null,
     c.waiting_holds.length ? el('section', {}, el('h3', {}, 'Waits for cards'), el('ul', {}, c.waiting_holds.map(h => row(h.title, el('span', {}, h.cards.length ? cardsText(h.cards) : `${h.count} cards`), el('span', { class: 'num' }, h.ready ? `from ${clock(h.ready)}` : ''))))) : null,
   ];
 }
 
-function summary() {
+function summary(brief = false) {
   const c = state.machine;
+  if (brief && !state.ok) return state.answered ? `Last answer ${clock(state.answered)}` : 'No answer yet';
+  if (brief && c?.queue.length) return `${c.running} now, ${c.queue.length} wait`;
   if (!state.ok) return state.answered ? `No answer since ${day(state.answered)}, ${clock(state.answered)}` : 'No answer yet';
   if (!c) return '';
   const parts = [c.running ? `${c.running} ${c.running === 1 ? 'answer' : 'answers'} now` : 'No answers now'];
@@ -433,10 +441,15 @@ const computer = () => el('div', { class: 'computer' },
 function showComputer() {
   const page = !$('models').hidden;
   patch($('panel').firstElementChild, computer());
-  patch($('strip').firstElementChild, el('span', { class: 'mini' }, el('span', { class: 'who' }, el('b', {}, state.computer), online(), el('span', { class: 'sum' }, summary())), strip(state.machine, state.ok)));
+  patch($('strip').firstElementChild, el('span', { class: 'mini' }, el('span', { class: 'who' }, el('b', {}, state.computer), online(), el('span', { class: 'sum' }, summary(true))), strip(state.machine, state.ok)));
   $('strip').ariaLabel = `${state.computer}: ${state.ok ? 'online' : 'offline'}. ${summary()}. Open the picture.`;
   $('strip').hidden = page;
   $('panel-models').textContent = page ? 'Back to the chat' : 'Load a model';
+  $('title').textContent = page ? 'Models' : chat ? chat.title : 'New chat';
+  $('options-open').hidden = page;
+  $('back').hidden = !page;
+  $('panel-models').hidden = !state.ok && !page;
+  document.querySelector('main').classList.toggle('start', !page && !chat);
 }
 
 const stat = (name, value, unit) => el('div', { class: 'stat' + (value === null || value === undefined ? ' none' : '') }, el('dt', {}, name), el('dd', {}, value ?? '–', unit && value !== null && value !== undefined ? el('small', {}, ' ' + unit) : null));
@@ -463,7 +476,6 @@ function showModels() {
   for (const m of state.ok ? state.models : []) families.set(m.root, [...families.get(m.root) || [], m]);
   const list = [...families.values()].sort((a, b) => b.some(m => m.state !== 'unloaded') - a.some(m => m.state !== 'unloaded'));
   const page = el('div', {}, el('div', { class: 'only-narrow' }, computer()),
-    el('div', { class: 'row title' }, el('h1', {}, 'Models'), el('span', { class: 'gap' }), el('button', { type: 'button', 'data-act': 'back' }, 'Back to the chat')),
     !state.ok ? el('p', {}, 'The list of models comes from the model server, and it does not answer now.') : null,
     ...list.map(family => el('section', { class: 'family' },
       el('h2', {}, family[0].title, family[0].uncensored && el('span', { class: 'mark' }, 'Uncensored')),
@@ -480,7 +492,7 @@ const fact = (name, value) => value === null || value === undefined || value ===
 /** A press on a block of the picture: what it is, and what can be done with it. */
 async function openBlock(b) {
   const cards = b.cards.map(n => state.machine.cards.find(c => c.n === n)), on = cardsText(b.cards);
-  const each = (value, at, unit) => cards.some(c => c[value] !== null) ? cards.filter(c => c[value] !== null).map(c => `${number(c[value], 1)} ${unit}${c[at] ? ` at ${clock(c[at])}` : ''}`).join(', ') : null;
+  const each = (value, at, unit) => cards.filter(c => c[value] !== null).map(c => `${cards.length > 1 ? `Card ${c.n}: ` : ''}${number(c[value], 1)} ${unit}${c[at] ? ` at ${clock(c[at])}` : ''}`).join('\n');
   const measured = [fact('Memory', each('used', 'used_at', 'GB')), fact('Power', each('watts', 'watts_at', 'W')), fact('Temperature', each('temp', 'temp_at', '°C')), fact('Warning', [...new Set(cards.map(c => c.warning).filter(Boolean))].join(' '))];
   const facts = (...list) => el('dl', { class: 'facts' }, [...list, ...measured].flat());
   if (b.kind === 'free') return loadOn(b);
@@ -491,7 +503,7 @@ async function openBlock(b) {
     if (await ask(b.title, el('div', {}, facts(fact('Format', b.text), fact('Runs on', on), fact('Does', blockText(b) + (b.agents ? `, ${b.agents} for agents` : '')), fact('Speed now', b.speed && `${number(b.speed)} tokens/s`),
       fact('Unloads', b.unload_in_s && `in ${Math.max(1, Math.round(b.unload_in_s / 60))} min without a request`)), go), 'Unload')) return unload(m);
     if (chatWith) {
-      if (chat) await openNew();
+      await openNew();
       draft.model = m.id;
       showSettings();
       $('text').focus();
@@ -513,6 +525,7 @@ async function openNew() {
 
 /** Free cards: choose a model for them. */
 async function loadOn(b) {
+  if (b.cards.length < 2) return ask(`Card ${b.cards[0]} is free`, el('p', {}, 'A model needs both cards of a pair, and the other card is in use.'));
   const models = state.models.filter(m => m.available && m.cards_needed === 2);
   if (!models.length) throw new Error('No model is available for these cards.');
   const select = el('select', { ariaLabel: 'Model' }, models.map(m => el('option', { value: m.id }, menuName(m) + (m.state === 'ready' ? ' (one more copy)' : ''))));
@@ -651,6 +664,7 @@ function showSettings() {
   $('model').replaceChildren(...state.models.filter(m => m.available || m.id === settings().model).map(m =>
     el('option', { value: m.id }, menuName(m) + (m.state === 'ready' ? '' : ` (${m.state === 'unloaded' ? 'loads first' : stateText(m).toLowerCase()})`))));
   $('model').value = model?.id ?? '';
+  $('model').hidden = !$('model').options.length;
   $('attach').hidden = !model?.images;
   if (model && !model.images && pictures.length) {
     pictures = [];
@@ -727,13 +741,14 @@ $('search').oninput = () => act(showChats);
 $('side-open').onclick = () => $('side').classList.add('open');
 $('side-close').onclick = () => $('side').classList.remove('open');
 const toChat = () => { location.hash = chat ? '#chat/' + chat.id : ''; };
+$('back').onclick = toChat;
 $('strip').onclick = () => { location.hash = '#models'; };
 $('panel-models').onclick = () => { if ($('models').hidden) location.hash = '#models'; else toChat(); };
 document.addEventListener('click', e => {  // The picture and the list change under the finger, so their buttons have no functions of their own.
   const button = e.target.closest('[data-block], [data-act]');
   if (!button || button.disabled) return;
   if (button.dataset.block) return act(() => openBlock(state.machine.blocks[button.dataset.block]));
-  act(() => ({ load, unload, cancel: cancelLoad, back: toChat })[button.dataset.act](modelOf(button.dataset.model)));
+  act(() => ({ load, unload, cancel: cancelLoad })[button.dataset.act](modelOf(button.dataset.model)));
 });
 $('options-open').onclick = () => { $('options').hidden = !$('options').hidden; if (!$('options').hidden) act(showOptions); };
 $('ask').onclick = e => { if (e.target === $('ask')) $('ask').close(); };

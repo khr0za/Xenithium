@@ -29,7 +29,8 @@ NEW_TITLE = "New chat"
 
 
 class Store:
-    def __init__(self, folder):
+    def __init__(self, folder, serves=True):
+        """`serves`: this is the site's server. A tool beside it must not end the answers that the server writes."""
         self.folder = folder
         os.makedirs(folder, mode=0o700, exist_ok=True)
         os.chmod(folder, 0o700)
@@ -41,8 +42,9 @@ class Store:
         self.db.row_factory = sqlite3.Row
         self.db.executescript("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;" + SCHEMA)
 
-        self.run("UPDATE messages SET error = 'The site restarted before the answer was complete.'"
-                 " WHERE role = 'assistant' AND error IS NULL AND stats = '{}'")  # `finish` always gives a stat or an error.
+        if serves:
+            self.run("UPDATE messages SET error = 'The site restarted before the answer was complete.'"
+                     " WHERE role = 'assistant' AND error IS NULL AND stats = '{}'")  # `finish` always gives a stat or an error.
 
     def rows(self, sql, *args):
         with self.lock:
@@ -157,18 +159,23 @@ class Store:
 
     # ---- the daily copy
 
+    def copy_to(self, target):
+        os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
+        part = target + ".part"
+        if os.path.exists(part):
+            os.remove(part)
+        self.run("VACUUM INTO ?", part)
+        os.chmod(part, 0o600)
+        os.rename(part, target)
+        return target
+
     def backup(self, keep=14):
         """Write today's copy if it is missing. Keep the newest `keep` copies."""
         folder = os.path.join(self.folder, "backups")
         os.makedirs(folder, mode=0o700, exist_ok=True)
         target = os.path.join(folder, f"chats-{datetime.date.today()}.db")
         if not os.path.exists(target):
-            part = target + ".part"
-            if os.path.exists(part):
-                os.remove(part)
-            self.run("VACUUM INTO ?", part)
-            os.chmod(part, 0o600)
-            os.rename(part, target)
+            self.copy_to(target)
         copies = sorted(n for n in os.listdir(folder) if re.fullmatch(r"chats-\d{4}-\d\d-\d\d\.db", n))
         for name in copies[:-keep]:
             os.remove(os.path.join(folder, name))
