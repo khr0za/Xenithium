@@ -14,6 +14,7 @@
 #include "xenithium/settings/profile.hpp"
 #include "xenithium/settings/rule.hpp"
 #include "xenithium/util/env.hpp"
+#include "xenithium/util/model_dir.hpp"
 #include "xenithium/util/secrets.hpp"
 #include "xenithium/util/video.hpp"
 
@@ -181,7 +182,7 @@ std::optional<PathVerdict> path_problem(const Setting &s, std::string_view v, co
   }
   const std::string path = absolute(root, v);
   if (!is_dir(path)) return PathVerdict{.message = "directory not found"};
-  if (s.path == PathRole::checkpoint && !is_file(path + "/config.json")) return PathVerdict{.message = "no config.json in this directory"};
+  if (s.path == PathRole::checkpoint && !is_file(util::model_config_file(path))) return PathVerdict{.message = "no config.json in this directory"};
   if (s.path == PathRole::directory || !p.check_path) return std::nullopt;
   return p.check_path(s.path, path);
 }

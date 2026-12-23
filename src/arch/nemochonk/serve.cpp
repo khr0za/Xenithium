@@ -1,324 +1,119 @@
+// Changed by khr0za.
+// Xenithium · NemoChonk-Nano's serving backend (arch nemochonk): 1, 2 or 4 cards, --slots sequences at once (1..8), each
+// with the whole --context. It drafts with the pack's MTP layer (mtp/), or with a DFlash 2 checkpoint (--drafter-model).
 #include "xenithium/arch/nemochonk/serve.hpp"
-#include "serve_options.hpp"
-#include "xenithium/arch/nemochonk/model.hpp"
-#include "xenithium/util/cards.hpp"
-#include "xenithium/util/host_mem.hpp"
-#include <sycl/sycl.hpp>
-#include "placement.hpp"
-#include "experts.hpp"
-#include "prefill.hpp"
-#include "staging.hpp"
-#include "xenithium/arch/common/dflash.hpp"
-#include "xenithium/arch/nemochonk/arch.hpp"
-#include "xenithium/arch/nemochonk/vision.hpp"
+
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
-#include "gdp.hpp"
-#include "mtp_experts.hpp"
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "xenithium/arch/common/dflash.hpp"
+#include "xenithium/arch/nemochonk/arch.hpp"
+#include "xenithium/arch/nemochonk/model.hpp"
+#include "xenithium/rt/fabric.hpp"
+#include "xenithium/rt/l0.hpp"
+
 namespace xenithium::arch::nemochonk {
+
 namespace {
-constexpr double snapshot_gib(bool mtp) {
-  return ::xenithium::nemochonk::snapshot_floats(mtp) * sizeof(float) / 1073741824.;
-}
-KvMode parse_kv(const std::string &kv) {
-  if (kv == "int4")
-    return KvMode::int4;
-  if (kv == "int8-v4")
-    return KvMode::int8_v4;
-  return KvMode::fp16;
-}
-int snapshots(const serve::Options &o) {
-  if (!o.prefix_cache)
-    return 0;
-  const double size = snapshot_gib(!resolve_mtp_dir(o, true).empty());
-  if (!(o.prefix_cache_gib >= size))
-    throw serve::OptionError("NemoChonk needs at least 31 MiB for a snapshot");
-  return int(std::min(128., o.prefix_cache_gib / size));
+
+// The rule each refusal of this arch's serve code names (serve::OptionError).
+const settings::Rule &option_rule() {
+  static const settings::Rule r{.id = "nemochonk.options", .kind = settings::RuleKind::refuses, .why = "an option arch nemochonk does not take",
+                                .stage = settings::Stage::settings, .backend_checked = true};
+  return r;
 }
 
-void check(const serve::Options &o) {
-  validate_serve_options(o, true);
+// One prefix-cache entry's recurrent state over all cards; its KV comes on top (kv_block_bytes per token and block).
+constexpr double kSnapshotBytes = kGdpBlocks * 4.0 * (3 * 16896 + 24 * 64 * 128);
+
+// The folder of the MTP layer this load drafts with, empty = none.
+std::string mtp_dir(const serve::Options &o) {
+  if (o.drafter == 0 || !o.drafter_model.empty()) return {};
+  const std::filesystem::path d = o.mtp.empty() || o.mtp == "self" ? std::filesystem::path(o.model_dir) / "mtp" : std::filesystem::path(o.mtp);
+  if (std::filesystem::exists(d / "mtp-dense.safetensors")) return d.string();
+  if (!o.mtp.empty()) throw serve::OptionError(option_rule(), "--mtp " + o.mtp + ": no mtp-dense.safetensors in " + d.string());
+  return {};
+}
+
+ModelOptions model_options(const serve::Options &o) {
+  if (o.slots < 1 || o.slots > kMaxSlots) throw serve::OptionError(option_rule(), "--slots " + std::to_string(o.slots) + ": arch nemochonk holds 1.." + std::to_string(kMaxSlots) + " sequences");
+  ModelOptions mo;
+  mo.dir = o.model_dir;
+  mo.context = static_cast<int>(o.context);
+  mo.slots = o.slots;
+  mo.graphs = o.graphs;
+  mo.kv = kv_mode_of(o.kv);
+  mo.chunk = o.prefill_chunk;
+  mo.vram_reserve_gib = std::max(0.5, o.reserve_gib);
+  if (o.prefix_cache && o.prefix_cache_gib > 0) mo.snapshots = static_cast<int>(std::min(128.0, o.prefix_cache_gib * 1073741824.0 / kSnapshotBytes));
+  mo.mtp = mtp_dir(o);
+  mo.mtp_depth = std::clamp(o.mtp_depth, 1, 3);
   if (o.drafter != 0 && !o.drafter_model.empty()) {
-    if (!DFlashConfig::is_dflash(o.drafter_model))
-      throw serve::OptionError("NemoChonk --drafter-model " + o.drafter_model + " is not a DFlash-2 / DBlaze-2 checkpoint");
-    try {
-      const auto dc = DFlashConfig::load(o.drafter_model, 16);
-      if (dc.hidden != 3072 || dc.vocab != 262144)
-        throw serve::OptionError("NemoChonk --drafter-model mismatch: expected hidden=3072 vocab=262144");
-    } catch (const serve::OptionError &) {
-      throw;
-    } catch (const std::exception &e) {
-      throw serve::OptionError("NemoChonk --drafter-model " + o.drafter_model + ": " + e.what());
-    }
-    if (o.lookup)
-      throw serve::OptionError("NemoChonk DBlaze-2 drafter requires --lookup 0");
+    if (!DFlashConfig::is_dflash(o.drafter_model)) throw serve::OptionError(option_rule(), "--drafter-model " + o.drafter_model + ": not a DFlash 2 checkpoint");
+    const DFlashConfig dc = DFlashConfig::load(o.drafter_model, kGpuSampleMaxRows);
+    if (!dc.fits_target(3072, 40) || dc.vocab != 262144)
+      throw serve::OptionError(option_rule(), "--drafter-model " + o.drafter_model + ": hidden size " + std::to_string(dc.hidden) + ", vocabulary " + std::to_string(dc.vocab) + ", " +
+                                                  dc.target_layers_text() + "; NemoChonk-Nano has 3072, 262144 and 40 blocks");
+    // Measured by B-Line: a verify's experts cost more with each row, so the trees stay small.
+    const serve::Options def;
+    mo.dflash_dir = o.drafter_model;
+    mo.dflash_dense_bytes = o.drafter_int4 ? 4 : 1;
+    mo.dflash_defer = o.drafter_defer;
+    mo.dflash_tree = std::clamp(o.drafter_tree, 0, kGpuSampleMaxRows - 1);
+    mo.dflash_tree_wide = o.drafter_tree_wide != def.drafter_tree_wide ? o.drafter_tree_wide : o.tp == 4 ? 7 : 5;
+    mo.dflash_cut = o.drafter_cut != def.drafter_cut ? o.drafter_cut : o.tp == 4 ? 0.25 : 0.08;
+    mo.dflash_tree_noise = o.drafter_tree_noise;
   }
+  return mo;
 }
-int64_t vision_pixels(const serve::Options &o) {
-  return o.vision_max_pixels > 0 ? o.vision_max_pixels : int64_t(1540) * 1540;
-}
-// The vision tower's VRAM on card 0: weights, and the scratch of its largest image.
-double vision_gib(const serve::Options &o) {
-  if (o.vision == 0 || o.vision_cpu != 0)
-    return 0.0;
-  return 1.75 + double(PixtralConfig{}.scratch_bytes(vision_pixels(o))) / 1073741824.;
-}
-class Backend final : public serve::Backend {
-  ::xenithium::nemochonk::Model model_;
-  std::unique_ptr<PixtralVisionStore> vision_store_;
-  std::unique_ptr<PixtralMediaHook> media_hook_;
 
-public:
-  static ::xenithium::nemochonk::DFlashParams make_dflash_params(const serve::Options &o) {
-    ::xenithium::nemochonk::DFlashParams dp;
-    if (o.drafter != 0 && !o.drafter_model.empty()) {
-      dp.dir = o.drafter_model;
-      dp.depth = resolve_dflash_depth(o);
-      dp.dense_bytes = resolve_dflash_dense_bytes(o);
-      dp.cut = resolve_dflash_cut(o);
-      dp.cut_explicit = o.drafter_cut_explicit;
-      dp.defer = o.drafter_defer;
-      dp.tree = resolve_dflash_tree(o);
-      dp.tree_wide = resolve_dflash_tree_wide(o);
-      dp.tree_noise = o.drafter_tree_noise;
-    }
-    return dp;
+class Backend final : public serve::Backend {
+ public:
+  explicit Backend(const serve::Options &o) {
+    const ModelOptions mo = model_options(o);
+    const auto t0 = std::chrono::steady_clock::now();
+    loader_ = std::make_unique<l0::Loader>(l0::Loader::open());
+    fab_ = std::make_unique<Fabric>(*loader_, serve::cards_for(*loader_, o.tp, o.card, "nemochonk", true, true), false);
+    model_ = Model::open(*loader_, *fab_, mo);
+    std::fprintf(stderr, "server: model loaded in %.1f s (TP%zu); %d slots x %d tokens, KV %s%s; %.2f GiB of VRAM free on the tighter card\n",
+                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), fab_->size(), mo.slots, mo.context,
+                 mo.kv == KvMode::int4 ? "int4" : mo.kv == KvMode::int8_v4 ? "int8-v4" : "fp16", o.kv == "int8" ? " (--kv int8 is INT8 K and INT4 V here)" : "",
+                 serve::vram_free_gib(*loader_, *fab_));
+    std::fprintf(stderr, "server: drafter %s\n", drafter().c_str());
+    serve::log_prefix_cache(model_->snap_capacity(), kSnapshotBytes / static_cast<double>(fab_->size()), kSnapshotBytes / static_cast<double>(fab_->size()), o, true,
+                            static_cast<int>(std::max<size_t>(fab_->size(), 2)) - 2);
   }
-  explicit Backend(const serve::Options &o)
-      : model_(o.model_dir, int(o.context), snapshots(o), o.graphs,
-               resolve_mtp_dir(o, true),
-               resolve_mtp_dir(o, true).empty() ? 0 : o.mtp_depth,
-               parse_kv(o.kv), o.prefill_chunk, o.slots, o.copy_lookup != 0, o.tp, make_dflash_params(o),
-               std::max(0.5, o.reserve_gib), vision_gib(o)) {
-    if (!o.kv_spill_dir.empty()) {
-      const uint64_t cap = o.kv_spill_gib > 0 ? static_cast<uint64_t>(o.kv_spill_gib * 1073741824.) : 0;
-      std::string err;
-      if (!model_.spill_init(o.kv_spill_dir, cap, &err))
-        throw serve::OptionError("NemoChonk --kv-spill-dir failed: " + err);
-      std::fprintf(stderr, "NemoChonk Tier-2 %s spill enabled: dir=%s cap=%.2f GiB (record@ctx=%.2f MiB)\n",
-                   model_.spill_ephemeral() ? "RAM" : "NVMe", o.kv_spill_dir.c_str(), o.kv_spill_gib,
-                   double(model_.spill_record_bytes(o.context)) / 1048576.);
-    }
-    if (o.vision != 0 || o.vision_cpu != 0) {
-      const bool cpu_offload = (o.vision_cpu != 0);
-      const std::string pack_dir = resolve_vision_pack_dir(o.vision_model, o.model_dir);
-      auto enc = std::make_unique<PixtralVisionEncoder>(cpu_offload ? nullptr : model_.card0_queue(), pack_dir,
-                                                        cpu_offload, o.threads);
-      const PixtralStats vst = enc->stats();
-      const int64_t max_pix = vision_pixels(o);
-      vision_store_ = std::make_unique<PixtralVisionStore>(std::move(enc), model_.vocab(), max_pix, o.vision_images);
-      media_hook_ = std::make_unique<PixtralMediaHook>(*vision_store_, o.vision_ffmpeg);
-      model_.set_vision_store(vision_store_.get());
-      constexpr double G = 1073741824.0;
-      std::fprintf(stderr,
-                   "server: nemochonk pixtral vision %s (%d layers, %d bf16 + %d q8, GPU Card0 %.3f GiB, host RAM %.3f GiB, store %lld rows, pack %s, load %.2f s)\n",
-                   cpu_offload ? "CPU offload" : "GPU card 0", vst.layers, vst.bf16_modules, vst.q8_modules,
-                   vst.gpu_bytes / G, vst.host_bytes / G, static_cast<long long>(vision_store_->capacity_rows()),
-                   pack_dir.c_str(), vst.load_seconds);
-    }
+
+  void drain() override { model_->drain(); }
+  core::StepModel &step_model() override { return *model_; }
+  int64_t vocab() const override { return model_->vocab(); }
+  double prefill_part_ms() const override { return 0; }  // a prompt call runs whole
+  std::string drafter() const override { return model_->has_dflash() ? "dflash2" : model_->draft_depth(1) > 0 ? "mtp" : "none"; }
+  std::vector<server::Device> devices() const override { return serve::devices_of(*loader_, *fab_); }
+  std::vector<int32_t> stop_ids() const override { return {2}; }  // </s>: a pack has no generation_config.json
+
+  void start(core::BatchEngine &be, const text::Tokenizer &tok, bool warmup) override {
+    if (!warmup) return;
+    const double ms = be.warm_up(serve::warm_plan(tok, model_->prefill_chunk(), model_->capacity(), false, model_->slots()));
+    std::fprintf(stderr, "server: warm-up took %.0f ms\n", ms);
   }
-  ~Backend() override {
-    // Detach & destroy GPU vision allocations BEFORE model_ destroys Card 0 SYCL queue.
-    model_.set_vision_store(nullptr);
-    media_hook_.reset();
-    vision_store_.reset();
-  }
-  core::StepModel &step_model() override { return model_; }
-  int64_t vocab() const override { return model_.vocab(); }
-  double prefill_part_ms() const override { return 0.; }
-  server::MediaHook *media() override { return media_hook_.get(); }
-  bool layer_split() const { return true; }
-  std::string drafter() const override {
-    if (model_.has_dflash()) return "dflash2";
-    return model_.draft_depth(1) ? "mtp" : "none";
-  }
-  std::vector<server::Device> devices() const override {
-    std::vector<server::Device> result;
-    for (auto &d : sycl::device::get_devices(sycl::info::device_type::gpu)) {
-      auto bytes = d.get_info<sycl::info::device::global_mem_size>();
-      result.push_back(
-          {d.get_info<sycl::info::device::name>(), bytes, 24, {}, d.get_info<sycl::info::device::driver_version>()});
-    }
-    return result;
-  }
-  void start(core::BatchEngine &engine, const text::Tokenizer &, bool warm) override {
-    engine.set_warmup_pending(true);
-    if (warm) {
-      core::WarmRequest r;
-      r.prompt = {1, 1};
-      r.params.temperature = 0;
-      r.params.max_tokens = 2;
-      r.params.ignore_eos = true;
-      engine.warm_up({{r}});
-    }
-    engine.set_warmup_pending(false);
-  }
+
+ private:
+  std::unique_ptr<l0::Loader> loader_;
+  std::unique_ptr<Fabric> fab_;
+  std::unique_ptr<Model> model_;
 };
-std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::string_view) {
-  check(o);
-  constexpr double gib = 1073741824.;
-  const std::string mtp_dir = resolve_mtp_dir(o, true);
-  if (std::filesystem::exists(std::filesystem::path(cfg.dir()) / "trunk.safetensors")) {
-    const KvMode kv_mode = parse_kv(o.kv);
-    const double kv_per_tok = double(8 * cache_bytes(kv_mode));
-    serve::MemPlan p;
-    p.arch = "nemochonk";
-    p.exact = false;
-    p.cards = o.tp;
-    p.slots = o.slots;
-    p.card_gib = util::plan_free_gib();
-    p.context = o.context;
-    const auto pdir = std::filesystem::path(cfg.dir());
-    constexpr int kMoeBlocks[] = {3,  4,  5,  7,  8,  9,  10, 12, 13, 14, 15, 17, 18, 19,
-                                  20, 22, 23, 24, 25, 27, 28, 29, 30, 32, 33, 34, 36, 37};
-    uint64_t pack_bytes = 0;
-    int found_exp = 0;
-    std::error_code ec;
-    if (const auto tsz = std::filesystem::file_size(pdir / "trunk.safetensors", ec); !ec)
-      pack_bytes += tsz;
-    for (int b : kMoeBlocks) {
-      char fn[64];
-      for (const char *pat : {"experts-mixed-L%02d.safetensors", "experts-iq-L%02d.safetensors",
-                              "experts-mxfp4-L%02d.safetensors"}) {
-        std::snprintf(fn, sizeof(fn), pat, b);
-        ec.clear();
-        if (const auto esz = std::filesystem::file_size(pdir / fn, ec); !ec && esz > 0) {
-          pack_bytes += esz;
-          ++found_exp;
-          break;
-        }
-      }
-    }
-    const bool is_mixed = std::filesystem::exists(pdir / "experts-mixed-L03.safetensors");
-    const bool is_iq = std::filesystem::exists(pdir / "experts-iq-L03.safetensors");
-    const double base_w_gib =
-        (found_exp == 28 && pack_bytes > uint64_t(1024) * 1024 * 1024)
-            ? (double(pack_bytes) / gib)
-            : (is_mixed ? 41.4 : (is_iq ? 28.2 : 49.8));
-    const double repl_trunk_gib = (o.tp > 1) ? 0.45 : 0.0;
-    const bool has_dflash = (o.drafter != 0 && !o.drafter_model.empty());
-    const double dflash_sharded_gib = (resolve_dflash_dense_bytes(o) == 4) ? 0.48 : 0.85;
-    const double draft_w_gib =
-        has_dflash ? (dflash_sharded_gib / double(o.tp) + 0.25) : (mtp_dir.empty() ? 0.0 : 1.72 / double(o.tp));
-    p.weights_gib = base_w_gib / double(o.tp) + repl_trunk_gib + draft_w_gib +
-                    vision_gib(o);
-    p.kv_gib = double(o.slots) * double(o.context) * kv_per_tok / gib +
-               (mtp_dir.empty() ? 0.0 : double(o.slots) * double(o.context) * double(cache_bytes(kv_mode)) / gib);
-    p.state_gib = double(o.slots) * snapshot_gib(false) / double(o.tp);
-    p.scratch_gib = std::max(0.5, o.reserve_gib) + 0.65;
-    p.prefix_gib = snapshots(o) * (snapshot_gib(!mtp_dir.empty()) + double(o.context) * kv_per_tok / (4. * gib));
-    const auto host = util::host_mem();
-    p.host_total_gib = host.total / gib;
-    p.host_available_gib = host.available / gib;
-    return serve::plan_json(p);
-  }
-  const auto placement = ::xenithium::nemochonk::plan_placement(cfg.dir(), mtp_dir);
-  const int gpu = placement.gpu_blocks;
-  const int cpu = 14 - gpu;
-  serve::MemPlan p;
-  p.arch = "nemochonk";
-  p.exact = false;
-  const KvMode kv_mode = parse_kv(o.kv);
-  p.cards = 2;
-  p.slots = o.slots;
-  p.card_gib = util::plan_free_gib();
-  p.context = o.context;
-  p.kv_tokens = o.context * o.slots;
-  p.weights_gib = std::max(placement.dense[0], placement.dense[1]) / gib;
-  p.hot_experts = 2 * gpu * 512 + placement.hot[0] + placement.hot[1];
-  p.experts_total = 28 * 512;
-  p.moe_layers = 28;
-  p.hot_gib = 2. * gpu * 792. / 1024 + std::max(placement.hot[0], placement.hot[1]) * (1632. / 512 / 1024);
-  const double layer_kv = double(cache_bytes(kv_mode)) * double(o.context) * double(o.slots) / gib;
-  p.kv_gib = 4 * layer_kv;
-  p.state_gib = double(o.slots) * 16. * (24 * 64 * 128 + 3 * 16896) * 4 / gib;
-  const int rows = std::max(kPrefillRows, ::xenithium::nemochonk::configured_prefill_rows());
-  const bool shared = rows > kPrefillRows;
-  const int expert_buffers = shared ? 1 : gpu;
-  const int keep = ::xenithium::nemochonk::configured_stage_keep();
-  const bool exchange = ::xenithium::nemochonk::configured_expert_switch();
-  const int wide_ranks = placement.tp_experts && !exchange ? 2 : 1;
-  p.scratch_gib = std::max(0.5, o.reserve_gib) + device_scratch(1, o.context, 4, gpu, cpu, 2, rows) / gib;
-  // Count the prefill-only cache separately from always-resident decode experts.
-  p.scratch_gib += cpu * ::xenithium::nemochonk::PrefillStage::cache_bytes(rows, keep) / gib;
-  const int window = ::xenithium::nemochonk::configured_chunk(o.prefill_chunk);
-  if (window >= 1024 && rows < window)
-    p.scratch_gib += rows * 3. * 3072 * sizeof(float) / gib;
-  if (cpu && ::xenithium::nemochonk::prefill_option("XEN_NEMO_STAGE"))
-    p.scratch_gib += ::xenithium::nemochonk::PrefillStage::scratch(rows) / gib;
-  if (::xenithium::nemochonk::prefill_option("XEN_NEMO_DENSE_A8"))
-    p.scratch_gib += (shared ? 1. : 20.) * (placement.tp ? 2 : 1) *
-                     (rows * 12288 + ((rows + 15) / 16 * 16) * 96 * sizeof(float)) / gib;
-  if (::xenithium::nemochonk::prefill_option("XEN_NEMO_EXPERT_A8"))
-    p.scratch_gib += expert_buffers * double(wide_ranks) * rows * 10 *
-                     (4096 + 32 * sizeof(float)) / gib;
-  if (::xenithium::nemochonk::prefill_option("XEN_NEMO_GDP_CHUNK"))
-    p.scratch_gib += (shared ? 1. : 16.) * ::xenithium::nemochonk::gram_floats(rows) * sizeof(float) / gib;
-  const int bin_rows = ::xenithium::nemochonk::configured_bin_rows();
-  p.scratch_gib += expert_buffers * double(wide_ranks) * rows * 10 * (bin_rows - 4) * sizeof(int) / gib;
-  if (exchange) {
-    // One exchange tile and a four-row peer workspace per INT4 layer.
-    const int activation = ::xenithium::nemochonk::prefill_option("XEN_NEMO_EXPERT_A8") ? 4096 + 128 : 0;
-    const int route_bytes = 4096 * 6 + 768 * 4 + bin_rows * 4 + 4 + activation;
-    const int peer_bytes = 4 * 10 * route_bytes + 4 * 768 * 4 + 4;
-    p.scratch_gib += (::xenithium::nemochonk::Experts::exchange_tile + gpu * peer_bytes) / gib;
-  } else {
-    if (placement.tp_experts)
-      p.scratch_gib += expert_buffers * 4. / 1024 * rows / kPrefillRows;
-    if (placement.whole_experts)
-      p.scratch_gib += expert_buffers * double(rows) * 10 * (4096 + 768 / 2) * sizeof(float) / gib;
-  }
-  const int remote_rows = placement.split_prefill ? 4 : rows;
-  if (placement.tp)
-    p.scratch_gib += (shared ? 1. : 20.) * (rows * 12288 * 4 + remote_rows * (6144 * 4 + 12288 * 2)) / gib;
-  if (placement.tp_gdp) {
-    // Wide stages keep one GDP pair alongside the normal projection pair.
-    const double extra = shared ? rows * 18432 + remote_rows * 9216
-                                : 16 * (rows * (18432 - 12288) + remote_rows * (9216 - 6144));
-    p.scratch_gib += extra * sizeof(float) / gib;
-  }
-  p.scratch_gib += std::max(placement.hot_scratch[0], placement.hot_scratch[1]) / gib;
-  // Host expert and embedding files are demand-paged rather than pinned.
-  // Allow for loader staging, two CPU expert workspaces and pipeline transfers.
-  p.host_other_gib = 2. * cpu * 2 * 816. / 1024 + 1.5 + 0.125;
-  if (cpu && ::xenithium::nemochonk::prefill_option("XEN_NEMO_STAGE"))
-    p.cold_gib += 4. * ::xenithium::nemochonk::PrefillStage::slab_bytes(rows) / gib;
-  if (!mtp_dir.empty()) {
-    // Conservative maxima on card 1, plus three rollback prefixes per card.
-    using ::xenithium::nemochonk::MtpExperts;
-    if (MtpExperts::enabled()) {
-      p.weights_gib += 2. * MtpExperts::stack_bytes / gib;
-      p.scratch_gib += MtpExperts::scratch_bytes / gib;
-    }
-    // Both placements stage the full sidecar for checksum verification.
-    p.kv_gib += layer_kv;
-    p.state_gib += 1.5 * snapshot_gib(false);
-    p.host_other_gib += 1872648192. / gib;
-    // The draft reuses the owner's attention and block slots in wide
-    // mode. Its embedding, concat, residual and history remain private.
-    p.scratch_gib += shared ? (rows * 3072. * 18 + 2 * 3072 * sizeof(float)) / gib
-                            : 0.0625 * rows / kPrefillRows;
-  }
-  if (o.vision != 0 && o.vision_cpu == 0) {
-    p.weights_gib += 1.75;  // Card 0 Pixtral Q8-g128 + BF16 outlier locks
-  }
-  p.prefix_gib = snapshots(o) * snapshot_gib(!mtp_dir.empty());
-  const auto host = util::host_mem();
-  p.host_total_gib = host.total / gib;
-  p.host_available_gib = host.available / gib;
-  return serve::plan_json(p);
-}
-} // namespace
+
+}  // namespace
+
 serve::BackendEntry serve_entry() {
-  return {"nemochonk",
-          {"nemochonk"},
-          [](const serve::Options &o, const model::ModelConfig &, std::string_view) -> std::unique_ptr<serve::Backend> {
-            check(o);
-            std::fprintf(stderr, "NemoChonk: %s indexer, FP32 recurrence, signed INT4 target overlays (slots=%d, kv=%s, ctx=%lld)\n",
-                         o.kv == "int4" ? "FP8 E4M3" : "FP16", o.slots, o.kv.c_str(), static_cast<long long>(o.context));
-            return std::make_unique<Backend>(o);
-          },
-          plan,
-          {}};
+  return {"nemochonk", {"nemochonk"},
+          [](const serve::Options &o, const model::ModelConfig &, std::string_view) -> std::unique_ptr<serve::Backend> { return std::make_unique<Backend>(o); }, nullptr};
 }
-} // namespace xenithium::arch::nemochonk
+
+}  // namespace xenithium::arch::nemochonk

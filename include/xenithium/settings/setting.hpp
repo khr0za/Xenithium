@@ -69,8 +69,9 @@ enum class Capability : uint8_t {
   adapters,
   yarn,
   step_graphs,
+  int4_kv,
 };
-inline constexpr int kCapabilityCount = 28;
+inline constexpr int kCapabilityCount = 29;
 
 class Capabilities {
  public:

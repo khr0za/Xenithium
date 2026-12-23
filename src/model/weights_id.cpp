@@ -9,6 +9,7 @@
 #include <string_view>
 #include <vector>
 
+#include "xenithium/util/model_dir.hpp"
 #include "xenithium/util/sha256.hpp"
 
 namespace xenithium::model {
@@ -42,7 +43,7 @@ bool read_bytes(std::ifstream &f, std::string &out, uint64_t n) {
 
 std::optional<std::string> weights_id(const std::string &model_dir, std::string &err) {
   std::error_code ec;
-  const fs::path dir(model_dir), config = dir / "config.json";
+  const fs::path dir(model_dir), config = util::model_config_file(model_dir);
   util::Sha256 h;
   {
     std::ifstream f(config, std::ios::binary);

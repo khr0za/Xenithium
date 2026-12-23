@@ -33,6 +33,7 @@
 #include "xenithium/util/cards.hpp"
 #include "xenithium/util/env.hpp"
 #include "xenithium/util/host_mem.hpp"
+#include "xenithium/util/model_dir.hpp"
 #include "xenithium/util/video.hpp"
 
 namespace {
@@ -900,7 +901,7 @@ ModelInfo probe_model(const std::string &dir_in) {
     m.error = "directory not found";
     return m;
   }
-  m.has_config = is_file(join_path(dir, "config.json"));
+  m.has_config = is_file(util::model_config_file(dir));
   m.drafter = is_file(join_path(dir, "mtp-dense.safetensors"));
   m.dflash = is_dflash_dir(dir);
   m.bytes = tree_bytes(dir, 2);
@@ -967,7 +968,7 @@ std::vector<ModelInfo> scan_models(const std::string &dir) {
   std::vector<ModelInfo> out;
   for (const auto &n : list_dir(dir)) {
     const std::string p = join_path(dir, n);
-    if (!is_dir(p) || !is_file(join_path(p, "config.json"))) continue;
+    if (!is_dir(p) || !is_file(util::model_config_file(p))) continue;
     out.push_back(probe_model(p));
   }
   return out;

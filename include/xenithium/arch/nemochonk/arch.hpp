@@ -26,7 +26,7 @@ inline constexpr int kGpuSampleMaxRows = 16;  // rows of a decode step: the samp
 inline constexpr int64_t kMaxContext = 1048576;
 
 enum class KvMode : uint8_t { fp16, int8_v4, int4 };
-// --kv: bf16 is served as FP16 (the same bytes)
+// --kv: bf16 is served as FP16 (the same bytes), int8 as INT8 K and INT4 V
 KvMode kv_mode_of(std::string_view kv);
 
 // Bytes per token of one attention block, its sparse index included:

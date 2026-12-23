@@ -128,7 +128,9 @@ class NemoChonk final : public model::Arch {
 settings::Profile settings_profile(const ModelConfig *cfg) {
   settings::Profile p;
   p.arch = "nemochonk";
-  p.has = {settings::Capability::moe_runtime_cards};
+  using C = settings::Capability;
+  p.has = {C::moe_runtime_cards, C::step_graphs, C::drafter_switch, C::block_drafter, C::draft_trees, C::int4_kv};
+  p.narrow = {{.key = "XEN_SLOTS", .lo = 1, .hi = kMaxSlots}};
   p.reads = {"XEN_MTP"};
   p.setup_key = "XEN_Q38_TP";
   p.max_context = kMaxContext;
@@ -139,7 +141,7 @@ settings::Profile settings_profile(const ModelConfig *cfg) {
 }  // namespace
 
 KvMode kv_mode_of(std::string_view kv) {
-  if (kv == "int8-v4") return KvMode::int8_v4;
+  if (kv == "int8-v4" || kv == "int8") return KvMode::int8_v4;
   if (kv == "int4") return KvMode::int4;
   return KvMode::fp16;
 }

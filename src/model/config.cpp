@@ -6,6 +6,8 @@
 #include <filesystem>
 #include <stdexcept>
 
+#include "xenithium/util/model_dir.hpp"
+
 namespace xenithium::model {
 
 std::string read_text_file(const std::string &path) {
@@ -24,10 +26,13 @@ std::string read_text_file(const std::string &path) {
 ModelConfig ModelConfig::load(const std::string &model_dir) {
   ModelConfig c;
   c.dir_ = std::filesystem::absolute(model_dir).lexically_normal().string();
-  const std::string path = c.dir_ + "/config.json";
+  const std::string path = util::model_config_file(c.dir_);
   std::string err;
   if (!json::parse(read_text_file(path), c.root_, &err)) throw std::runtime_error(path + ": " + err);
   if (!c.root_.is_object()) throw std::runtime_error(path + ": not a JSON object");
+  // Mistral's params.json names no model type. NemoChonk is the one with gated delta blocks and sparse attention.
+  if (path.ends_with("params.json") && !c.root_.get("model_type") && c.root_.get_object("gdp") && c.root_.get_object("dsa"))
+    c.root_.set("model_type", json::Value::string("nemochonk"));
   return c;
 }
 

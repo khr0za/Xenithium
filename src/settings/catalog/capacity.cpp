@@ -21,7 +21,7 @@ constexpr Choice kQ38CardChoices[] = {{"0"}, {"1"}};
 constexpr Choice kKvPoolTokensChoices[] = {{"auto", "auto (sized for the model)"}};
 constexpr std::string_view kKvPoolTokensWords[] = {"auto"};
 constexpr RefusedValue kKvPoolTokensRefused[] = {{"0", "auto or a token count (0, a fixed context per slot, was removed: the slots share the pool)"}};
-constexpr Choice kKvChoices[] = {{"int8", "int8"}, {"bf16", "bf16"}, {"int8-v4", "int8 K + int4 V (qwen38, 27B)"}};
+constexpr Choice kKvChoices[] = {{"int8", "int8"}, {"bf16", "bf16"}, {"int8-v4", "int8 K + int4 V (qwen38, 27B)"}, {"int4", "int4 K and V (NemoChonk-Nano)"}};
 constexpr Choice kKvSplitChoices[] = {{"heads", "by head (both cards of a head hold all its tokens)"},
     {"tokens", "by token (a quarter of the KV per card)"}};
 constexpr Choice kHotNames[] = {{"", "auto (as many as fit)"}, {"0", "auto (as many as fit)"}};
@@ -162,13 +162,14 @@ constexpr Setting kEntries[] = {
          "Takes (a larger number): - VRAM. On qwen38 TP1 / TP2 it comes out of the hot experts, so decode and prompt reading slow down.\n"
          "Note: when the pool runs out, the newest stream pauses and recomputes later. Nothing is lost."},
     {.key = "XEN_KV", .flag = "--kv", .label = "KV cache dtype", .group = Group::capacity, .kind = Kind::choice, .bounds = {.choices = kKvChoices},
-     .bind = bind<&serve::Options::kv>(), .value_hint = "int8|bf16|int8-v4", .output = Output::numerics, .moves_memory = true,
+     .bind = bind<&serve::Options::kv>(), .value_hint = "int8|bf16|int8-v4|int4", .output = Output::numerics, .moves_memory = true,
      .brief = "Precision of the KV cache. It decides how many tokens fit in the pool.\n"
          "\n"
          "`int8`  half the memory of bf16\n"
          "`bf16`  full precision\n"
          "`int8-v4`  keys int8, values int4 (each 32-dim block of a value rotated by a Hadamard transform before its codes): about a quarter less "
          "memory than int8 (qwen38 and the 27B)\n"
+         "`int4`  keys and values int4, both rotated: 3,200 bytes per token on NemoChonk-Nano, the only model that takes it (there `int8` means `int8-v4`)\n"
          "\n"
          "Gives (int8): + KV pool: twice the tokens of bf16.\n"
          "Takes (int8): - nothing noticeable: the quality change is within run-to-run noise.\n"

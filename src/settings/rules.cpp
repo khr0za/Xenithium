@@ -8,6 +8,7 @@
 #include "paths.hpp"
 #include "xenithium/serve/tp_split.hpp"
 #include "xenithium/settings/profile.hpp"
+#include "xenithium/util/model_dir.hpp"
 #include "xenithium/util/token_rules.hpp"
 
 namespace xenithium::settings {
@@ -158,8 +159,11 @@ std::string hot_text(const View &v) {
 // No arch profile, and the model folder holds a checkpoint: an architecture this engine does not serve.
 bool unknown_checkpoint(const View &v) {
   const std::string m(v.get("XEN_MODEL"));
-  return v.profile().arch.empty() && !m.empty() && paths::is_dir(m) && paths::is_file(m + "/config.json");
+  return v.profile().arch.empty() && !m.empty() && paths::is_dir(m) && paths::is_file(util::model_config_file(m));
 }
+// int4 KV: a runtime without its kernels would hold another KV without a word.
+bool int4_kv_elsewhere(const View &v) { return v.get("XEN_KV") == "int4" && !v.profile().arch.empty() && !v.profile().has.has(Capability::int4_kv); }
+
 bool unknown_checkpoint_refused(const View &v) { return unknown_checkpoint(v) && v.get("XEN_STUB") != "1"; }
 bool unknown_checkpoint_stub(const View &v) { return unknown_checkpoint(v) && v.get("XEN_STUB") == "1"; }
 
@@ -241,6 +245,8 @@ std::vector<Rule> make_generic_rules() {
       {.id = "admin-token.weak", .kind = RuleKind::refuses, .keys = {"XEN_ADMIN_TOKEN"}, .custom = weak_admin_token, .message = weak_admin_token_text,
        .why = "a weak admin token", .fix = "use 16 to 256 characters, 6 or more different ones, no spaces; or leave it empty"},
       {.id = "hot.past-experts", .kind = RuleKind::warns, .keys = {"XEN_HOT"}, .custom = hot_past_experts, .message = hot_text, .stage = Stage::model},
+      {.id = "kv.int4-runtime", .kind = RuleKind::refuses, .keys = {"XEN_KV"}, .custom = int4_kv_elsewhere, .why = "the int4 KV is built for NemoChonk-Nano",
+       .stage = Stage::model},
       {.id = "model.unknown-arch", .kind = RuleKind::refuses, .keys = {"XEN_MODEL"}, .custom = unknown_checkpoint_refused,
        .why = "not an architecture this engine serves", .stage = Stage::model},
       {.id = "model.unknown-arch-stub", .kind = RuleKind::warns, .keys = {"XEN_MODEL"}, .custom = unknown_checkpoint_stub,

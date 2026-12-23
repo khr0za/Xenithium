@@ -1,32 +1,15 @@
-// B-Line, built on Niluthon's Xenithium (Apache-2.0).
-// True all-cards-in-parallel Peer-Mailbox TP2/EP2 and TP4/EP4 engine for
-// NemoChonk-Nano-95B-A7B-Preview (V2: Fused QKVG + Fused SSM-AB + Fused GDP/MoE/Cast
-// + Full-Model SYCL Step Graphs + HeadCands T=64 + Dual INT4-g128 / Native MXFP4).
-
-#include "tp_model.hpp"
-#include "gpu_sample.hpp"
-#include "multislot_draft.hpp"
-#include "tree_ref.hpp"
-#include "iq_grids.hpp"
-#include "prefill.hpp"
-#include "xenithium/arch/nemochonk/vision.hpp"
-#include "xenithium/util/json.hpp" 
-#include "xenithium/arch/common/dflash.hpp"
-#include "xenithium/arch/common/head_cands.hpp"
-#include "xenithium/arch/nemochonk/arch.hpp"
-#include "xenithium/kernels/attention/nemo_dsa_xmx.hpp"
-#include "xenithium/kernels/comm/wire.hpp"
-#include "xenithium/kernels/linear_attention/nemo_gdp_xmx.hpp"
-#include "xenithium/kernels/gemm/dense.hpp"
-#include "xenithium/kernels/gemm/pf_dense.hpp"
-#include "xenithium/kernels/pack.hpp"
-#include "xenithium/kernels/tile/w4_tile.hpp"
-#include "xenithium/rt/fabric.hpp"
-#include "xenithium/rt/l0.hpp"
-#include "../../kernels/attention/topk_wg.hpp"
+// Changed by khr0za.
+// Xenithium · arch nemochonk's runtime: NemoChonk-Nano-95B-A7B on 2 or 4 cards (or 1, for tests), taken from B-Line
+// (its src/arch/nemochonk/tp_model.cpp; see NOTICE).
+//
+// Every card runs every block. Split over the cards: the GDP heads and their state, the DSA query heads, the feed-forward
+// and shared-expert columns, the lm_head's vocabulary, and the routed experts (whole ones: card c owns ids
+// [c 512 / C, (c + 1) 512 / C)). On every card: the three residual streams, the router, the latent projections and the
+// KV cache with its sparse index. Two sums over the cards a block: after the mixer, and after the feed-forward.
+// The sums take our own wire (kernels/comm/wire.hpp): the mailbox for a step's rows, the split sum's copies for a prompt's.
+#include "xenithium/arch/nemochonk/model.hpp"
 
 #include <fcntl.h>
-#include <openssl/evp.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -34,7 +17,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -42,27 +24,39 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
-#include <fstream>
 #include <future>
 #include <limits>
 #include <map>
 #include <mutex>
 #include <numeric>
-#include <sstream>
-#include <stdexcept>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <sycl/ext/intel/esimd.hpp>
-#include <sycl/ext/oneapi/backend/level_zero.hpp>
-#include <level_zero/ze_api.h>
 #include <sycl/ext/intel/math.hpp>
 #include <sycl/sycl.hpp>
-#include <list>
 #include <tuple>
 #include <unordered_map>
 #include <vector>
 
-namespace xenithium::nemochonk {
+#include "../../kernels/attention/topk_wg.hpp"
+#include "multislot_draft.hpp"
+#include "tree_ref.hpp"
+#include "xenithium/arch/common/dflash.hpp"
+#include "xenithium/arch/common/head_cands.hpp"
+#include "xenithium/arch/nemochonk/arch.hpp"
+#include "xenithium/kernels/attention/nemo_dsa_xmx.hpp"
+#include "xenithium/kernels/comm/wire.hpp"
+#include "xenithium/kernels/gemm/dense.hpp"
+#include "xenithium/kernels/gemm/pf_dense.hpp"
+#include "xenithium/kernels/linear_attention/nemo_gdp_xmx.hpp"
+#include "xenithium/kernels/pack.hpp"
+#include "xenithium/kernels/tile/w4_tile.hpp"
+#include "xenithium/model/checkpoint.hpp"
+#include "xenithium/rt/fabric.hpp"
+#include "xenithium/rt/l0.hpp"
+
+namespace xenithium::arch::nemochonk {
 namespace {
 
 namespace esimd = sycl::ext::intel::esimd;
@@ -75,7 +69,8 @@ constexpr int kExpHidden = 4096;
 constexpr int kDenseHidden = 12288;
 constexpr int kExperts = 512;
 constexpr int kRoutes = 10;
-constexpr float kEps = 1e-6f;
+constexpr float kNormEps = 1e-5f;  // params.json norm_eps: the RMS norms
+constexpr float kEps = 1e-6f;      // the Q / K normalisation, and dsa.norm_eps: the sparse index
 constexpr int kMoeArN = 4096; // 4*1024 >= kDim+kLatent(3840) -> hits reduce_i8<1024> on prefill!
 
 constexpr int kGdpHeadsTotal = 24;
@@ -97,14 +92,11 @@ constexpr int kW4Group = kernels::kW4Group; // 128
 constexpr int kW4Width = kernels::kW4Width; // 16
 constexpr size_t kW4Scales = size_t(kLatent) * kExpHidden / kW4Group;
 constexpr size_t kW4Codes = size_t(kLatent) * kExpHidden / 2;
-constexpr size_t kW4Record = 2 + kW4Group / 2;
-constexpr size_t kW4ExpertBytes = kW4Scales * kW4Record;
 constexpr size_t kXf4Scales = size_t(kLatent) * kExpHidden / 32;
-constexpr size_t kXf4GgufExpertBytes = size_t(kLatent) * kExpHidden / 32 * 17;
 
 void ensure(bool ok, const std::string &msg) {
   if (!ok)
-    throw std::runtime_error("NemoChonk TP: " + msg);
+    throw std::runtime_error("nemochonk: " + msg);
 }
 
 bool env_flag(const char *name, bool def) {
@@ -133,7 +125,7 @@ struct MappedFile {
     struct stat st{};
     if (::fstat(fd, &st) != 0 || st.st_size <= 0) {
       ::close(fd);
-      throw std::runtime_error("NemoChonk TP: cannot stat " + path);
+      throw std::runtime_error("nemochonk: cannot stat " + path);
     }
     size = static_cast<size_t>(st.st_size);
     void *p = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
@@ -150,51 +142,42 @@ struct MappedFile {
 };
 
 
-struct SafetensorsFile {
+// One safetensors file of the pack, mapped. Every read names the tensor's shape: a file whose bytes do not fit it is
+// refused (the header reader checked the ranges against the file).
+struct PackFile {
   struct Tensor {
-    std::string dtype;
-    std::vector<int64_t> shape;
+    model::DType dtype = model::DType::unknown;
     const uint8_t *ptr = nullptr;
     size_t nbytes = 0;
   };
   MappedFile mf;
   std::unordered_map<std::string, Tensor> map;
 
-  explicit SafetensorsFile(const std::string &path) : mf(path) {
-    ensure(mf.size >= 8, "safetensors truncated: " + path);
-    uint64_t hlen = 0;
-    std::memcpy(&hlen, mf.data, 8);
-    ensure(hlen > 0 && hlen <= (1ull << 28) && 8 + hlen <= mf.size, "bad safetensors header: " + path);
-    const std::string hstr(reinterpret_cast<const char *>(mf.data + 8), static_cast<size_t>(hlen));
-    json::Value root;
-    std::string err;
-    ensure(json::parse(hstr, root, &err) && root.is_object(), "safetensors json: " + path + ": " + err);
-    const size_t data_off = static_cast<size_t>(8 + hlen);
-    for (const auto &kv : root.obj) {
-      if (kv.first == "__metadata__" || !kv.second.is_object())
-        continue;
-      const std::string *dt = kv.second.get_string("dtype");
-      const json::Value *sh = kv.second.get_array("shape");
-      const json::Value *offs = kv.second.get_array("data_offsets");
-      ensure(dt && sh && offs && offs->arr.size() == 2, "bad tensor entry: " + kv.first);
-      const uint64_t s = static_cast<uint64_t>(offs->arr[0].num);
-      const uint64_t e = static_cast<uint64_t>(offs->arr[1].num);
-      ensure(e >= s && data_off + e <= mf.size, "tensor bounds: " + kv.first);
-      Tensor t;
-      t.dtype = *dt;
-      for (const auto &d : sh->arr)
-        t.shape.push_back(static_cast<int64_t>(d.num));
-      t.ptr = mf.data + data_off + s;
-      t.nbytes = static_cast<size_t>(e - s);
-      map.emplace(kv.first, std::move(t));
+  explicit PackFile(const std::string &path) : mf(path) {
+    for (const auto &t : model::read_safetensors_header(path, nullptr)) {
+      ensure(t.offset + t.bytes <= mf.size, path + ": changed while it was read");
+      map.emplace(t.name, Tensor{t.dtype, mf.data + t.offset, static_cast<size_t>(t.bytes)});
     }
   }
-  bool has(const std::string &k) const { return map.find(k) != map.end(); }
+  bool has(const std::string &k) const { return map.contains(k); }
   const Tensor &at(const std::string &k) const {
-    auto it = map.find(k);
-    ensure(it != map.end(), "missing safetensors key: " + k);
+    const auto it = map.find(k);
+    ensure(it != map.end(), "the pack has no tensor " + k);
     return it->second;
   }
+  const uint8_t *bytes(const std::string &k, size_t want) const {
+    const Tensor &t = at(k);
+    ensure(t.nbytes == want, k + ": " + std::to_string(t.nbytes) + " bytes, want " + std::to_string(want));
+    return t.ptr;
+  }
+  const float *f32(const std::string &k, size_t count) const {
+    ensure(at(k).dtype == model::DType::f32, k + ": not F32");
+    return reinterpret_cast<const float *>(bytes(k, count * 4));
+  }
+  // The rows of a Q8_0 matrix: per 32 values a FP16 scale and 32 INT8 codes
+  const uint8_t *q8_0(const std::string &k, int rows, int cols) const { return bytes(k + ".q8_0", size_t(rows) * (cols / 32) * 34); }
+  // A dense matrix as BF16 bits [rows][cols], from Q8_0 or BF16
+  void dense(const std::string &k, int rows, int cols, std::vector<uint16_t> &out) const;
 };
 
 inline float fp16_to_f32_host(uint16_t h) {
@@ -219,27 +202,6 @@ inline float fp16_to_f32_host(uint16_t h) {
   return f;
 }
 
-void decode_q8_0_to_bf16(const uint8_t *raw, int rows, int cols, std::vector<uint16_t> &out) {
-  ensure(cols % 32 == 0, "q8_0 cols must be multiple of 32");
-  const int nb = cols / 32;
-  const size_t rb = size_t(nb) * 34;
-  out.resize(size_t(rows) * cols);
-  for (int r = 0; r < rows; ++r) {
-    const uint8_t *rp = raw + size_t(r) * rb;
-    uint16_t *dp = out.data() + size_t(r) * cols;
-    for (int b = 0; b < nb; ++b) {
-      const uint8_t *bp = rp + size_t(b) * 34;
-      uint16_t d16 = 0;
-      std::memcpy(&d16, bp, 2);
-      const float d = fp16_to_f32_host(d16);
-      const int8_t *qs = reinterpret_cast<const int8_t *>(bp + 2);
-      uint16_t *dst = dp + size_t(b) * 32;
-      for (int j = 0; j < 32; ++j)
-        dst[j] = kernels::bf16_bits(d * static_cast<float>(qs[j]));
-    }
-  }
-}
-
 void decode_q8_0_rows_to_bf16(const uint8_t *raw, int row0, int nrows, int cols, uint16_t *dst_all) {
   const int nb = cols / 32;
   const size_t rb = size_t(nb) * 34;
@@ -259,36 +221,29 @@ void decode_q8_0_rows_to_bf16(const uint8_t *raw, int row0, int nrows, int cols,
   }
 }
 
+void PackFile::dense(const std::string &k, int rows, int cols, std::vector<uint16_t> &out) const {
+  out.resize(size_t(rows) * cols);
+  if (has(k + ".q8_0")) {
+    decode_q8_0_rows_to_bf16(q8_0(k, rows, cols), 0, rows, cols, out.data());
+  } else {
+    ensure(at(k).dtype == model::DType::bf16, k + ": not Q8_0 or BF16");
+    std::memcpy(out.data(), bytes(k, out.size() * 2), out.size() * 2);
+  }
+}
+
 void decode_f16_to_f32(const uint16_t *src, size_t n, std::vector<float> &out) {
   out.resize(n);
   for (size_t i = 0; i < n; ++i)
     out[i] = fp16_to_f32_host(src[i]);
 }
 
-uint32_t tp_crc32(const uint8_t *data, size_t len, uint32_t crc = 0u) {
-  static const std::array<uint32_t, 256> tbl = []() {
-    std::array<uint32_t, 256> t{};
-    for (uint32_t i = 0; i < 256; ++i) {
-      uint32_t c = i;
-      for (int k = 0; k < 8; ++k)
-        c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-      t[i] = c;
-    }
-    return t;
-  }();
-  uint32_t c = ~crc;
-  for (size_t i = 0; i < len; ++i)
-    c = tbl[(c ^ data[i]) & 0xFFu] ^ (c >> 8);
-  return ~c;
-}
-
 struct TpSlotMap {
-  int slot[arch::nemochonk::kMaxMultiVerifyRows];
-  int pos[arch::nemochonk::kMaxMultiVerifyRows];
+  int slot[kMaxMultiVerifyRows];
+  int pos[kMaxMultiVerifyRows];
   int count;
-  int seg_slot[arch::nemochonk::kMaxSlots];
-  int seg_row0[arch::nemochonk::kMaxSlots];
-  int seg_rows[arch::nemochonk::kMaxSlots];
+  int seg_slot[kMaxSlots];
+  int seg_row0[kMaxSlots];
+  int seg_rows[kMaxSlots];
   int n_segs;
 };
 
@@ -358,35 +313,6 @@ inline void wht64_inplace_dev(float *v) {
     v[i] *= 0.125f;
 }
 
-struct Spec {
-  std::string key, type, digest;
-  int k = 0, n = 0, e = 1;
-  size_t offset = 0, bytes = 0;
-};
-
-std::array<std::vector<Spec>, 41> read_index(const std::string &dir) {
-  std::ifstream f(std::filesystem::path(dir) / "tensors.tsv", std::ios::binary);
-  ensure(bool(f), "missing tensors.tsv");
-  std::string text((std::istreambuf_iterator<char>(f)), {});
-  (void)arch::nemochonk::gpu_blocks_per_card(text);
-  std::array<std::vector<Spec>, 41> out;
-  std::istringstream in(text);
-  Spec s;
-  while (in >> s.key >> s.type >> s.k >> s.n >> s.e >> s.offset >> s.bytes >> s.digest) {
-    if (s.key.starts_with("blk.")) {
-      auto dot = s.key.find('.', 4);
-      ensure(dot != std::string::npos, "bad tensor key " + s.key);
-      int b = std::stoi(s.key.substr(4, dot - 4));
-      ensure(b >= 0 && b < 40, "bad block index " + s.key);
-      s.key = s.key.substr(dot + 1);
-      out[static_cast<size_t>(b)].push_back(s);
-    } else {
-      out[40].push_back(s);
-    }
-  }
-  return out;
-}
-
 inline int idx_bucket_for(int pos, int ctx) {
   if (pos < kDsaTop)
     return 0;
@@ -410,9 +336,7 @@ struct ExpertW {
   uint8_t *codes = nullptr;
   sycl::half *scales_f16 = nullptr;
   uint8_t *scales_u8 = nullptr;
-  uint8_t *iq_blocks = nullptr; // raw GGML IQ2_XXS (66 B), IQ2_S (82 B), or IQ3_S (110 B) per 256
   bool mxfp4 = false;
-  uint8_t iq_fmt = 0;           // 0 = W4/MXFP4, 1 = IQ2_XXS, 3 = IQ2_S, 4 = IQ3_S
 };
 
 inline uint16_t read_u16_ua(const uint8_t *p) {
@@ -531,7 +455,7 @@ sycl::event k_read_streams_rms_bf16(sycl::queue &q, const float *streams, const 
             esimd::slm_scatter<float, 1>(esimd::simd<uint32_t, 1>(static_cast<uint32_t>((kWg + tid) * 4)), esimd::simd<float, 1>(0.f));
           esimd::barrier();
           const float tot = esimd::reduce<float>(esimd::slm_block_load<float, 32>(0), std::plus<>{});
-          const float inv = esimd::rsqrt(esimd::simd<float, 1>(tot / float(kDim) + kEps))[0];
+          const float inv = esimd::rsqrt(esimd::simd<float, 1>(tot / float(kDim) + kNormEps))[0];
           const esimd::simd<float, 64> y0 = v0 * inv * esimd::block_load<float, 64>(norm_w + j0);
           const esimd::simd<float, 64> y1 = v1 * inv * esimd::block_load<float, 64>(norm_w + j0 + 64);
           if (out_f32) {
@@ -562,7 +486,7 @@ sycl::event k_read_streams_rms_bf16(sycl::queue &q, const float *streams, const 
       vals[t] = v;
       ss += v * v;
     }
-    const float inv = sycl::rsqrt(sycl::reduce_over_group(it.get_group(), ss, sycl::plus<float>()) / float(kDim) + kEps);
+    const float inv = sycl::rsqrt(sycl::reduce_over_group(it.get_group(), ss, sycl::plus<float>()) / float(kDim) + kNormEps);
 #pragma unroll
     for (int t = 0; t < kDim / 256; ++t) {
       const int j = i + t * 256;
@@ -615,9 +539,9 @@ sycl::event k_read_streams_dual(sycl::queue &q, const float *streams, const floa
           }
           esimd::barrier();
           const float inv_m = esimd::rsqrt(esimd::simd<float, 1>(
-              esimd::reduce<float>(esimd::slm_block_load<float, 32>(0), std::plus<>{}) / float(kDim) + kEps))[0];
+              esimd::reduce<float>(esimd::slm_block_load<float, 32>(0), std::plus<>{}) / float(kDim) + kNormEps))[0];
           const float inv_a = esimd::rsqrt(esimd::simd<float, 1>(
-              esimd::reduce<float>(esimd::slm_block_load<float, 32>(128u), std::plus<>{}) / float(kDim) + kEps))[0];
+              esimd::reduce<float>(esimd::slm_block_load<float, 32>(128u), std::plus<>{}) / float(kDim) + kNormEps))[0];
           const esimd::simd<float, 64> ym0 = vm0 * inv_m * esimd::block_load<float, 64>(moe_norm + j0);
           const esimd::simd<float, 64> ym1 = vm1 * inv_m * esimd::block_load<float, 64>(moe_norm + j0 + 64);
           const esimd::simd<float, 64> ya0 = va0 * inv_a * esimd::block_load<float, 64>(attn_norm + j0);
@@ -657,9 +581,9 @@ sycl::event k_read_streams_dual(sycl::queue &q, const float *streams, const floa
       ssa += va * va;
     }
     const float inv_m =
-        sycl::rsqrt(sycl::reduce_over_group(it.get_group(), ssm, sycl::plus<float>()) / float(kDim) + kEps);
+        sycl::rsqrt(sycl::reduce_over_group(it.get_group(), ssm, sycl::plus<float>()) / float(kDim) + kNormEps);
     const float inv_a =
-        sycl::rsqrt(sycl::reduce_over_group(it.get_group(), ssa, sycl::plus<float>()) / float(kDim) + kEps);
+        sycl::rsqrt(sycl::reduce_over_group(it.get_group(), ssa, sycl::plus<float>()) / float(kDim) + kNormEps);
 #pragma unroll
     for (int t = 0; t < kDim / 256; ++t) {
       const int j = i + t * 256;
@@ -745,7 +669,7 @@ sycl::event k_write_streams_bf16_and_read_bf16(sycl::queue &q, float *streams, c
         esimd::slm_scatter<float, 1>(esimd::simd<uint32_t, 1>(static_cast<uint32_t>((kWg + tid) * 4)), esimd::simd<float, 1>(0.f));
       esimd::barrier();
       const float total_ss = esimd::reduce<float>(esimd::slm_block_load<float, 32>(0), std::plus<>{});
-      const float inv = esimd::rsqrt(esimd::simd<float, 1>(total_ss / float(kDim) + kEps))[0];
+      const float inv = esimd::rsqrt(esimd::simd<float, 1>(total_ss / float(kDim) + kNormEps))[0];
 
       const esimd::simd<float, 64> nw0 = esimd::block_load<float, 64>(next_norm + j0);
       const esimd::simd<float, 64> nw1 = esimd::block_load<float, 64>(next_norm + j0 + 64);
@@ -784,7 +708,7 @@ sycl::event k_write_streams_bf16_and_read_bf16(sycl::queue &q, float *streams, c
       vals[t] = nv;
       ss += nv * nv;
     }
-    const float inv = sycl::rsqrt(sycl::reduce_over_group(it.get_group(), ss, sycl::plus<float>()) / float(kDim) + kEps);
+    const float inv = sycl::rsqrt(sycl::reduce_over_group(it.get_group(), ss, sycl::plus<float>()) / float(kDim) + kNormEps);
 #pragma unroll
     for (int t = 0; t < kDim / 256; ++t) {
       const int j = tid + t * 256;
@@ -873,7 +797,7 @@ sycl::event k_write_streams_and_next(sycl::queue &q, float *streams, const float
       esimd::barrier();
 
       const float inv_a = esimd::rsqrt(esimd::simd<float, 1>(
-          esimd::reduce<float>(esimd::slm_block_load<float, 32>(0), std::plus<>{}) / float(kDim) + kEps))[0];
+          esimd::reduce<float>(esimd::slm_block_load<float, 32>(0), std::plus<>{}) / float(kDim) + kNormEps))[0];
       const esimd::simd<float, 64> na0 = esimd::block_load<float, 64>(next_attn_norm + j0);
       const esimd::simd<float, 64> na1 = esimd::block_load<float, 64>(next_attn_norm + j0 + 64);
       const esimd::simd<float, 64> ya0 = va0 * inv_a * na0;
@@ -889,7 +813,7 @@ sycl::event k_write_streams_and_next(sycl::queue &q, float *streams, const float
 
       if constexpr (NextDual) {
         const float inv_m = esimd::rsqrt(esimd::simd<float, 1>(
-            esimd::reduce<float>(esimd::slm_block_load<float, 32>(128), std::plus<>{}) / float(kDim) + kEps))[0];
+            esimd::reduce<float>(esimd::slm_block_load<float, 32>(128), std::plus<>{}) / float(kDim) + kNormEps))[0];
         const esimd::simd<float, 64> nm0 = esimd::block_load<float, 64>(next_moe_norm + j0);
         const esimd::simd<float, 64> nm1 = esimd::block_load<float, 64>(next_moe_norm + j0 + 64);
         const esimd::simd<float, 64> ym0 = vm0 * inv_m * nm0;
@@ -943,7 +867,7 @@ sycl::event k_write_streams_and_next(sycl::queue &q, float *streams, const float
       }
     }
     const float inv_a =
-        sycl::rsqrt(sycl::reduce_over_group(it.get_group(), ssa, sycl::plus<float>()) / float(kDim) + kEps);
+        sycl::rsqrt(sycl::reduce_over_group(it.get_group(), ssa, sycl::plus<float>()) / float(kDim) + kNormEps);
     const float inv_m = NextDual
                             ? sycl::rsqrt(sycl::reduce_over_group(it.get_group(), ssm, sycl::plus<float>()) /
                                               float(kDim) +
@@ -996,7 +920,7 @@ sycl::event k_rms_moe_reduced_bf16(sycl::queue &q, const bf16 *moe_sum, const fl
       ss += v[t] * v[t];
     }
     const float inv =
-        sycl::rsqrt(sycl::reduce_over_group(it.get_group(), ss, sycl::plus<float>()) / float(kLatent) + kEps);
+        sycl::rsqrt(sycl::reduce_over_group(it.get_group(), ss, sycl::plus<float>()) / float(kLatent) + kNormEps);
 #pragma unroll
     for (int t = 0; t < kLatent / 256; ++t) {
       const int j = tid + t * 256;
@@ -1027,26 +951,6 @@ sycl::event k_squared_relu_to_bf16(sycl::queue &q, const float *h, bf16 *out, si
     const float u = 16.f * sycl::tanh(sycl::fmax(0.f, h[j]) * (1.f / 16.f));
     out[j] = bf16(u * u);
   });
-}
-
-// Vectorized float4 FP32 router GEMV (exact match to model.cpp, 100% coalesced 256B loads!)
-sycl::event k_router_f32(sycl::queue &q, const float *x, const float *w, float *logits, int rows) {
-  return q.parallel_for(sycl::nd_range<1>(size_t(rows) * kExperts * 16, 16),
-                        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-                          const int g = static_cast<int>(it.get_group_linear_id());
-                          const int r = g / kExperts, c = g % kExperts;
-                          const int lane = static_cast<int>(it.get_local_linear_id());
-                          const auto *xr = reinterpret_cast<const sycl::float4 *>(x + static_cast<size_t>(r) * kDim);
-                          const auto *wr = reinterpret_cast<const sycl::float4 *>(w + static_cast<size_t>(c) * kDim);
-                          float acc = 0.f;
-                          for (int j = lane; j < kDim / 4; j += 16) {
-                            const sycl::float4 xv = xr[j], wv = wr[j];
-                            acc += xv.x() * wv.x() + xv.y() * wv.y() + xv.z() * wv.z() + xv.w() * wv.w();
-                          }
-                          const float sum = sycl::reduce_over_group(it.get_sub_group(), acc, sycl::plus<float>());
-                          if (lane == 0)
-                            logits[static_cast<size_t>(r) * kExperts + c] = sum;
-                        });
 }
 
 // High-occupancy 16-lane sub-group top-10 router (16 rows/WG, zero SLM, zero workgroup barriers, bit-exact tie-break!)
@@ -2186,7 +2090,7 @@ void k_gdp_verify_tape_multi(sycl::queue &q, const float *qkvg, const float *ab_
 }
 
 struct TpSegPos8 {
-  int32_t p[arch::nemochonk::kMaxSlots];
+  int32_t p[kMaxSlots];
 };
 
 // By-value device upload of per-segment starting positions S.pos_d[0..n-1].
@@ -2213,8 +2117,8 @@ inline void k_set_seg_pos(sycl::queue &q, int32_t *pos_d, TpSegPos8 vals, int n)
 }
 
 struct TpRollbackMap {
-  int slot[arch::nemochonk::kMaxSlots];
-  int tape_row[arch::nemochonk::kMaxSlots];
+  int slot[kMaxSlots];
+  int tape_row[kMaxSlots];
   int count;
 };
 
@@ -3966,1055 +3870,8 @@ void k_ep_mxfp4_prefill_a8_down(sycl::queue &q, ExpertW w, const int *bin_meta, 
 // 1 thread owns 2 adjacent N=16 tiles (32 cols!) x 16 rows = 32 GRFs -> halves A8 loads, zero SLM/barriers in Up!
 
 
-// ---------- GPU IQ2_XXS (Up: 66 B/256) & IQ2_S (Down: 82 B/256) Routed Expert Kernels ----------
-// Exact GGML dequant-dot on GPU (16-lane subgroup per (route, output_row), coalesced reads, zero SLM).
-void k_ep_decode_iq_up(sycl::queue &q, const uint8_t *iq_blocks, const uint64_t *grid, const uint8_t *ksigns,
-                       const int *ids, const float *latent, bf16 *hidden_out, int rows, int e0, int ne) {
-  constexpr size_t kRowBytes = (kLatent / 256) * 66; // 3 * 66 = 198 B
-  constexpr size_t kExpBytes = size_t(kExpHidden) * kRowBytes;
-  q.parallel_for(sycl::nd_range<1>(size_t(rows) * kRoutes * kExpHidden * 16, 256),
-                 [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-                   const auto sg = it.get_sub_group();
-                   const size_t idx = size_t(it.get_group_linear_id()) * 16 + sg.get_group_linear_id();
-                   const int route = static_cast<int>(idx / kExpHidden);
-                   const int row = static_cast<int>(idx % kExpHidden);
-                   const int expert = ids[route];
-                   if (expert < e0 || expert >= e0 + ne)
-                     return;
-                   const int lane = static_cast<int>(sg.get_local_linear_id());
-                   const uint8_t *rptr = iq_blocks + size_t(expert - e0) * kExpBytes + size_t(row) * kRowBytes;
-                   const float *xptr = latent + size_t(route / kRoutes) * kLatent;
-                   float acc = 0.f;
-                   for (int sb = lane; sb < 24; sb += 16) {
-                     const int b = sb >> 3, ib = sb & 7;
-                     const uint8_t *blk = rptr + size_t(b) * 66;
-                     const float d = float(sycl::bit_cast<sycl::half>(read_u16_ua(blk)));
-                     const uint32_t a0 = read_u32_ua(blk + 2 + ib * 8);
-                     const uint32_t a1 = read_u32_ua(blk + 2 + ib * 8 + 4);
-                     const float dl = d * (0.5f + float(a1 >> 28)) * 0.25f;
-                     const float *xs = xptr + sb * 32;
-                     float sub = 0.f;
-#pragma unroll
-                     for (int l = 0; l < 4; ++l) {
-                       const uint64_t g = grid[(a0 >> (8 * l)) & 0xffu];
-                       const uint8_t sg_m = ksigns[(a1 >> (7 * l)) & 127u];
-#pragma unroll
-                       for (int j = 0; j < 8; ++j) {
-                         const float wv = float((g >> (8 * j)) & 0xffu);
-                         sub += ((sg_m & (1u << j)) ? -wv : wv) * xs[l * 8 + j];
-                       }
-                     }
-                     acc += dl * sub;
-                   }
-                   const float total = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
-                   if (lane == 0) {
-                     const float u = 16.f * sycl::tanh(sycl::fmax(0.f, total) * (1.f / 16.f));
-                     hidden_out[size_t(route) * kExpHidden + row] = bf16(u * u);
-                   }
-                 });
-}
-
-void k_ep_decode_iq_down(sycl::queue &q, const uint8_t *iq_blocks, const uint64_t *grid, const int *ids,
-                         const bf16 *hidden_in, float *val_out, int rows, int e0, int ne) {
-  constexpr size_t kRowBytes = (kExpHidden / 256) * 82; // 16 * 82 = 1312 B
-  constexpr size_t kExpBytes = size_t(kLatent) * kRowBytes;
-  q.parallel_for(sycl::nd_range<1>(size_t(rows) * kRoutes * kLatent * 16, 256),
-                 [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-                   const auto sg = it.get_sub_group();
-                   const size_t idx = size_t(it.get_group_linear_id()) * 16 + sg.get_group_linear_id();
-                   const int route = static_cast<int>(idx / kLatent);
-                   const int row = static_cast<int>(idx % kLatent);
-                   const int expert = ids[route];
-                   if (expert < e0 || expert >= e0 + ne)
-                     return;
-                   const int b = static_cast<int>(sg.get_local_linear_id()); // 16 lanes = 16 super-blocks!
-                   const uint8_t *blk = iq_blocks + size_t(expert - e0) * kExpBytes + size_t(row) * kRowBytes + size_t(b) * 82;
-                   const bf16 *xb = hidden_in + size_t(route) * kExpHidden + size_t(b) * 256;
-                   const float d = float(sycl::bit_cast<sycl::half>(read_u16_ua(blk)));
-                   const uint8_t *qs = blk + 2;
-                   const uint8_t *signs = blk + 34;
-                   const uint8_t *qh = blk + 66;
-                   const uint8_t *scales = blk + 74;
-                   float acc = 0.f;
-                   for (int ib = 0; ib < 8; ++ib) {
-                     const float db0 = d * (0.5f + float(scales[ib] & 0xfu)) * 0.25f;
-                     const float db1 = d * (0.5f + float(scales[ib] >> 4)) * 0.25f;
-                     const uint8_t qhb = qh[ib];
-                     const bf16 *xs = xb + ib * 32;
-#pragma unroll
-                     for (int l = 0; l < 4; ++l) {
-                       const float dl = (l < 2) ? db0 : db1;
-                       const int gidx = static_cast<int>(qs[ib * 4 + l]) | ((static_cast<int>(qhb) << (8 - 2 * l)) & 0x300);
-                       const uint64_t g = grid[gidx];
-                       const uint8_t sg_m = signs[ib * 4 + l];
-                       float sub = 0.f;
-#pragma unroll
-                       for (int j = 0; j < 8; ++j) {
-                         const float wv = float((g >> (8 * j)) & 0xffu);
-                         sub += ((sg_m & (1u << j)) ? -wv : wv) * float(xs[l * 8 + j]);
-                       }
-                       acc += dl * sub;
-                     }
-                   }
-                   const float total = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
-                   if (b == 0)
-                     val_out[size_t(route) * kLatent + row] = total;
-                 });
-}
-
-// Grouped prefill IQ2_XXS (Up) & IQ2_S (Down): dequantize each 8-weight group ONCE across up to 16 routes in a bin!
-void k_ep_call16_iq_up(sycl::queue &q, const uint8_t *iq_blocks, const uint64_t *grid, const uint8_t *ksigns,
-                       const int *ids, const int *bins, int rows, int e0, int ne, const float *latent, bf16 *hidden_out) {
-  constexpr int Bin = 16;
-  constexpr size_t kRowBytes = (kLatent / 256) * 66;
-  constexpr size_t kExpBytes = size_t(kExpHidden) * kRowBytes;
-  const int routes = rows * kRoutes;
-  const int limit = std::min(routes, routes / Bin + ne);
-  q.parallel_for(sycl::nd_range<1>(size_t(limit) * kExpHidden * 16, 256),
-                 [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-                   const auto sg = it.get_sub_group();
-                   const size_t idx = size_t(it.get_group_linear_id()) * 16 + sg.get_group_linear_id();
-                   const int bin = static_cast<int>(idx / kExpHidden);
-                   const int row = static_cast<int>(idx % kExpHidden);
-                   if (bin >= bins[0])
-                     return;
-                   const int *slots = bins + 1 + bin * Bin;
-                   if (slots[0] < 0)
-                     return;
-                   const int expert = ids[slots[0]];
-                   if (expert < e0 || expert >= e0 + ne)
-                     return;
-                   int live = 0;
-                   int r_tok[Bin];
-                   while (live < Bin && slots[live] >= 0) {
-                     r_tok[live] = slots[live] / kRoutes;
-                     ++live;
-                   }
-                   const int lane = static_cast<int>(sg.get_local_linear_id());
-                   const uint8_t *rptr = iq_blocks + size_t(expert - e0) * kExpBytes + size_t(row) * kRowBytes;
-                   float acc[Bin]{};
-                   for (int sb = lane; sb < 24; sb += 16) {
-                     const int b = sb >> 3, ib = sb & 7;
-                     const uint8_t *blk = rptr + size_t(b) * 66;
-                     const float d = float(sycl::bit_cast<sycl::half>(read_u16_ua(blk)));
-                     const uint32_t a0 = read_u32_ua(blk + 2 + ib * 8);
-                     const uint32_t a1 = read_u32_ua(blk + 2 + ib * 8 + 4);
-                     const float dl = d * (0.5f + float(a1 >> 28)) * 0.25f;
-#pragma unroll
-                     for (int l = 0; l < 4; ++l) {
-                       const uint64_t g = grid[(a0 >> (8 * l)) & 0xffu];
-                       const uint8_t sg_m = ksigns[(a1 >> (7 * l)) & 127u];
-                       float wv[8];
-#pragma unroll
-                       for (int j = 0; j < 8; ++j) {
-                         const float v = dl * float((g >> (8 * j)) & 0xffu);
-                         wv[j] = (sg_m & (1u << j)) ? -v : v;
-                       }
-                       const int k_off = sb * 32 + l * 8;
-                       for (int m = 0; m < live; ++m) {
-                         const float *xs = latent + size_t(r_tok[m]) * kLatent + k_off;
-                         float s = 0.f;
-#pragma unroll
-                         for (int j = 0; j < 8; ++j)
-                           s += wv[j] * xs[j];
-                         acc[m] += s;
-                       }
-                     }
-                   }
-                   for (int m = 0; m < live; ++m) {
-                     const float total = sycl::reduce_over_group(sg, acc[m], sycl::plus<float>());
-                     if (lane == 0) {
-                       const float u = 16.f * sycl::tanh(sycl::fmax(0.f, total) * (1.f / 16.f));
-                       hidden_out[size_t(slots[m]) * kExpHidden + row] = bf16(u * u);
-                     }
-                   }
-                 });
-}
-
-void k_ep_call16_iq_down(sycl::queue &q, const uint8_t *iq_blocks, const uint64_t *grid, const int *ids,
-                         const int *bins, int rows, int e0, int ne, const bf16 *hidden_in, float *val_out) {
-  constexpr int Bin = 16;
-  constexpr size_t kRowBytes = (kExpHidden / 256) * 82;
-  constexpr size_t kExpBytes = size_t(kLatent) * kRowBytes;
-  const int routes = rows * kRoutes;
-  const int limit = std::min(routes, routes / Bin + ne);
-  q.parallel_for(sycl::nd_range<1>(size_t(limit) * kLatent * 16, 256),
-                 [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-                   const auto sg = it.get_sub_group();
-                   const size_t idx = size_t(it.get_group_linear_id()) * 16 + sg.get_group_linear_id();
-                   const int bin = static_cast<int>(idx / kLatent);
-                   const int row = static_cast<int>(idx % kLatent);
-                   if (bin >= bins[0])
-                     return;
-                   const int *slots = bins + 1 + bin * Bin;
-                   if (slots[0] < 0)
-                     return;
-                   const int expert = ids[slots[0]];
-                   if (expert < e0 || expert >= e0 + ne)
-                     return;
-                   int live = 0;
-                   while (live < Bin && slots[live] >= 0)
-                     ++live;
-                   const int b = static_cast<int>(sg.get_local_linear_id());
-                   const uint8_t *blk =
-                       iq_blocks + size_t(expert - e0) * kExpBytes + size_t(row) * kRowBytes + size_t(b) * 82;
-                   const float d = float(sycl::bit_cast<sycl::half>(read_u16_ua(blk)));
-                   const uint8_t *qs = blk + 2;
-                   const uint8_t *signs = blk + 34;
-                   const uint8_t *qh = blk + 66;
-                   const uint8_t *scales = blk + 74;
-                   float acc[Bin]{};
-                   for (int ib = 0; ib < 8; ++ib) {
-                     const float db0 = d * (0.5f + float(scales[ib] & 0xfu)) * 0.25f;
-                     const float db1 = d * (0.5f + float(scales[ib] >> 4)) * 0.25f;
-                     const uint8_t qhb = qh[ib];
-#pragma unroll
-                     for (int l = 0; l < 4; ++l) {
-                       const float dl = (l < 2) ? db0 : db1;
-                       const int gidx = static_cast<int>(qs[ib * 4 + l]) | ((static_cast<int>(qhb) << (8 - 2 * l)) & 0x300);
-                       const uint64_t g = grid[gidx];
-                       const uint8_t sg_m = signs[ib * 4 + l];
-                       float wv[8];
-#pragma unroll
-                       for (int j = 0; j < 8; ++j) {
-                         const float v = dl * float((g >> (8 * j)) & 0xffu);
-                         wv[j] = (sg_m & (1u << j)) ? -v : v;
-                       }
-                       const int k_off = b * 256 + ib * 32 + l * 8;
-                       for (int m = 0; m < live; ++m) {
-                         const bf16 *xs = hidden_in + size_t(slots[m]) * kExpHidden + k_off;
-                         float s = 0.f;
-#pragma unroll
-                         for (int j = 0; j < 8; ++j)
-                           s += wv[j] * float(xs[j]);
-                         acc[m] += s;
-                       }
-                     }
-                   }
-                   for (int m = 0; m < live; ++m) {
-                     const float total = sycl::reduce_over_group(sg, acc[m], sycl::plus<float>());
-                     if (b == 0)
-                       val_out[size_t(slots[m]) * kLatent + row] = total;
-                   }
-                 });
-}
-
-void k_ep_decode_iq2s_up(sycl::queue &q, const uint8_t *iq_blocks, const uint64_t *grid, const int *ids,
-                         const float *latent, bf16 *hidden_out, int rows, int e0, int ne) {
-  constexpr size_t kRowBytes = (kLatent / 256) * 82; // 3 * 82 = 246 B
-  constexpr size_t kExpBytes = size_t(kExpHidden) * kRowBytes;
-  q.parallel_for(sycl::nd_range<1>(size_t(rows) * kRoutes * kExpHidden * 16, 256),
-                 [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-                   const auto sg = it.get_sub_group();
-                   const size_t idx = size_t(it.get_group_linear_id()) * 16 + sg.get_group_linear_id();
-                   const int route = static_cast<int>(idx / kExpHidden);
-                   const int row = static_cast<int>(idx % kExpHidden);
-                   const int expert = ids[route];
-                   if (expert < e0 || expert >= e0 + ne)
-                     return;
-                   const int lane = static_cast<int>(sg.get_local_linear_id());
-                   const uint8_t *rptr = iq_blocks + size_t(expert - e0) * kExpBytes + size_t(row) * kRowBytes;
-                   const float *xptr = latent + size_t(route / kRoutes) * kLatent;
-                   float acc = 0.f;
-                   for (int sb = lane; sb < 24; sb += 16) {
-                     const int b = sb >> 3, ib = sb & 7;
-                     const uint8_t *blk = rptr + size_t(b) * 82;
-                     const float d = float(sycl::bit_cast<sycl::half>(read_u16_ua(blk)));
-                     const uint8_t sc = blk[74 + ib];
-                     const float db0 = d * (0.5f + float(sc & 0xfu)) * 0.25f;
-                     const float db1 = d * (0.5f + float(sc >> 4)) * 0.25f;
-                     const uint8_t qhb = blk[66 + ib];
-                     const uint8_t *qs = blk + 2 + ib * 4;
-                     const uint8_t *signs = blk + 34 + ib * 4;
-                     const float *xs = xptr + sb * 32;
-#pragma unroll
-                     for (int l = 0; l < 4; ++l) {
-                       const float dl = (l < 2) ? db0 : db1;
-                       const int gidx = static_cast<int>(qs[l]) | ((static_cast<int>(qhb) << (8 - 2 * l)) & 0x300);
-                       const uint64_t g = grid[gidx];
-                       const uint8_t sg_m = signs[l];
-                       float sub = 0.f;
-#pragma unroll
-                       for (int j = 0; j < 8; ++j) {
-                         const float wv = float((g >> (8 * j)) & 0xffu);
-                         sub += ((sg_m & (1u << j)) ? -wv : wv) * xs[l * 8 + j];
-                       }
-                       acc += dl * sub;
-                     }
-                   }
-                   const float total = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
-                   if (lane == 0) {
-                     const float u = 16.f * sycl::tanh(sycl::fmax(0.f, total) * (1.f / 16.f));
-                     hidden_out[size_t(route) * kExpHidden + row] = bf16(u * u);
-                   }
-                 });
-}
-
-void k_ep_decode_iq3s_up(sycl::queue &q, const uint8_t *iq_blocks, const uint32_t *grid, const int *ids,
-                         const float *latent, bf16 *hidden_out, int rows, int e0, int ne) {
-  constexpr size_t kRowBytes = (kLatent / 256) * 110; // 3 * 110 = 330 B
-  constexpr size_t kExpBytes = size_t(kExpHidden) * kRowBytes;
-  q.parallel_for(sycl::nd_range<1>(size_t(rows) * kRoutes * kExpHidden * 16, 256),
-                 [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-                   const auto sg = it.get_sub_group();
-                   const size_t idx = size_t(it.get_group_linear_id()) * 16 + sg.get_group_linear_id();
-                   const int route = static_cast<int>(idx / kExpHidden);
-                   const int row = static_cast<int>(idx % kExpHidden);
-                   const int expert = ids[route];
-                   if (expert < e0 || expert >= e0 + ne)
-                     return;
-                   const int lane = static_cast<int>(sg.get_local_linear_id());
-                   const uint8_t *rptr = iq_blocks + size_t(expert - e0) * kExpBytes + size_t(row) * kRowBytes;
-                   const float *xptr = latent + size_t(route / kRoutes) * kLatent;
-                   float acc = 0.f;
-                   for (int sb = lane; sb < 24; sb += 16) {
-                     const int b = sb >> 3, ib = sb & 7;
-                     const uint8_t *blk = rptr + size_t(b) * 110;
-                     const float d = float(sycl::bit_cast<sycl::half>(read_u16_ua(blk)));
-                     const uint8_t sc_byte = blk[106 + (ib >> 1)];
-                     const uint8_t sc_nib = (ib & 1) ? static_cast<uint8_t>(sc_byte >> 4)
-                                                     : static_cast<uint8_t>(sc_byte & 0xfu);
-                     const float db = d * float(1u + 2u * sc_nib);
-                     const uint8_t qhb = blk[66 + ib];
-                     const uint8_t *qs = blk + 2 + ib * 8;
-                     const uint8_t *signs = blk + 74 + ib * 4;
-                     const float *xs = xptr + sb * 32;
-                     float sub = 0.f;
-#pragma unroll
-                     for (int l = 0; l < 4; ++l) {
-                       const int i1 = static_cast<int>(qs[2 * l + 0]) | ((static_cast<int>(qhb) << (8 - 2 * l)) & 256);
-                       const int i2 = static_cast<int>(qs[2 * l + 1]) | ((static_cast<int>(qhb) << (7 - 2 * l)) & 256);
-                       const uint32_t g1 = grid[i1];
-                       const uint32_t g2 = grid[i2];
-                       const uint8_t sg_m = signs[l];
-#pragma unroll
-                       for (int j = 0; j < 4; ++j) {
-                         const float w0 = float((g1 >> (8 * j)) & 0xffu);
-                         const float w4 = float((g2 >> (8 * j)) & 0xffu);
-                         sub += ((sg_m & (1u << j)) ? -w0 : w0) * xs[l * 8 + j];
-                         sub += ((sg_m & (1u << (j + 4))) ? -w4 : w4) * xs[l * 8 + j + 4];
-                       }
-                     }
-                     acc += db * sub;
-                   }
-                   const float total = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
-                   if (lane == 0) {
-                     const float u = 16.f * sycl::tanh(sycl::fmax(0.f, total) * (1.f / 16.f));
-                     hidden_out[size_t(route) * kExpHidden + row] = bf16(u * u);
-                   }
-                 });
-}
-
-void k_ep_decode_iq2xxs_down(sycl::queue &q, const uint8_t *iq_blocks, const uint64_t *grid, const uint8_t *ksigns,
-                             const int *ids, const bf16 *hidden_in, float *val_out, int rows, int e0, int ne) {
-  constexpr size_t kRowBytes = (kExpHidden / 256) * 66; // 16 * 66 = 1056 B
-  constexpr size_t kExpBytes = size_t(kLatent) * kRowBytes;
-  q.parallel_for(sycl::nd_range<1>(size_t(rows) * kRoutes * kLatent * 16, 256),
-                 [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-                   const auto sg = it.get_sub_group();
-                   const size_t idx = size_t(it.get_group_linear_id()) * 16 + sg.get_group_linear_id();
-                   const int route = static_cast<int>(idx / kLatent);
-                   const int row = static_cast<int>(idx % kLatent);
-                   const int expert = ids[route];
-                   if (expert < e0 || expert >= e0 + ne)
-                     return;
-                   const int b = static_cast<int>(sg.get_local_linear_id());
-                   const uint8_t *blk = iq_blocks + size_t(expert - e0) * kExpBytes + size_t(row) * kRowBytes + size_t(b) * 66;
-                   const bf16 *xb = hidden_in + size_t(route) * kExpHidden + size_t(b) * 256;
-                   const float d = float(sycl::bit_cast<sycl::half>(read_u16_ua(blk)));
-                   float acc = 0.f;
-                   for (int ib = 0; ib < 8; ++ib) {
-                     const uint32_t a0 = read_u32_ua(blk + 2 + ib * 8);
-                     const uint32_t a1 = read_u32_ua(blk + 2 + ib * 8 + 4);
-                     const float dl = d * (0.5f + float(a1 >> 28)) * 0.25f;
-                     const bf16 *xs = xb + ib * 32;
-                     float sub = 0.f;
-#pragma unroll
-                     for (int l = 0; l < 4; ++l) {
-                       const uint64_t g = grid[(a0 >> (8 * l)) & 0xffu];
-                       const uint8_t sg_m = ksigns[(a1 >> (7 * l)) & 127u];
-#pragma unroll
-                       for (int j = 0; j < 8; ++j) {
-                         const float wv = float((g >> (8 * j)) & 0xffu);
-                         sub += ((sg_m & (1u << j)) ? -wv : wv) * float(xs[l * 8 + j]);
-                       }
-                     }
-                     acc += dl * sub;
-                   }
-                   const float total = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
-                   if (b == 0)
-                     val_out[size_t(route) * kLatent + row] = total;
-                 });
-}
-
-void k_ep_decode_iq3s_down(sycl::queue &q, const uint8_t *iq_blocks, const uint32_t *grid, const int *ids,
-                           const bf16 *hidden_in, float *val_out, int rows, int e0, int ne) {
-  constexpr size_t kRowBytes = (kExpHidden / 256) * 110; // 16 * 110 = 1760 B
-  constexpr size_t kExpBytes = size_t(kLatent) * kRowBytes;
-  q.parallel_for(sycl::nd_range<1>(size_t(rows) * kRoutes * kLatent * 16, 256),
-                 [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-                   const auto sg = it.get_sub_group();
-                   const size_t idx = size_t(it.get_group_linear_id()) * 16 + sg.get_group_linear_id();
-                   const int route = static_cast<int>(idx / kLatent);
-                   const int row = static_cast<int>(idx % kLatent);
-                   const int expert = ids[route];
-                   if (expert < e0 || expert >= e0 + ne)
-                     return;
-                   const int b = static_cast<int>(sg.get_local_linear_id()); // 16 lanes = 16 super-blocks!
-                   const uint8_t *blk = iq_blocks + size_t(expert - e0) * kExpBytes + size_t(row) * kRowBytes + size_t(b) * 110;
-                   const bf16 *xb = hidden_in + size_t(route) * kExpHidden + size_t(b) * 256;
-                   const float d = float(sycl::bit_cast<sycl::half>(read_u16_ua(blk)));
-                   const uint8_t *qs_base = blk + 2;
-                   const uint8_t *qh_base = blk + 66;
-                   const uint8_t *sg_base = blk + 74;
-                   const uint8_t *sc_base = blk + 106;
-                   float acc = 0.f;
-                   for (int ib = 0; ib < 8; ++ib) {
-                     const uint8_t sc_byte = sc_base[ib >> 1];
-                     const uint8_t sc_nib = (ib & 1) ? static_cast<uint8_t>(sc_byte >> 4)
-                                                     : static_cast<uint8_t>(sc_byte & 0xfu);
-                     const float db = d * float(1u + 2u * sc_nib);
-                     const uint8_t qhb = qh_base[ib];
-                     const uint8_t *qs = qs_base + ib * 8;
-                     const uint8_t *signs = sg_base + ib * 4;
-                     const bf16 *xs = xb + ib * 32;
-                     float sub = 0.f;
-#pragma unroll
-                     for (int l = 0; l < 4; ++l) {
-                       const int i1 = static_cast<int>(qs[2 * l + 0]) | ((static_cast<int>(qhb) << (8 - 2 * l)) & 256);
-                       const int i2 = static_cast<int>(qs[2 * l + 1]) | ((static_cast<int>(qhb) << (7 - 2 * l)) & 256);
-                       const uint32_t g1 = grid[i1];
-                       const uint32_t g2 = grid[i2];
-                       const uint8_t sg_m = signs[l];
-#pragma unroll
-                       for (int j = 0; j < 4; ++j) {
-                         const float w0 = float((g1 >> (8 * j)) & 0xffu);
-                         const float w4 = float((g2 >> (8 * j)) & 0xffu);
-                         sub += ((sg_m & (1u << j)) ? -w0 : w0) * float(xs[l * 8 + j]);
-                         sub += ((sg_m & (1u << (j + 4))) ? -w4 : w4) * float(xs[l * 8 + j + 4]);
-                       }
-                     }
-                     acc += db * sub;
-                   }
-                   const float total = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
-                   if (b == 0)
-                     val_out[size_t(route) * kLatent + row] = total;
-                 });
-}
-
-void k_ep_call16_iq2s_up(sycl::queue &q, const uint8_t *iq_blocks, const uint64_t *grid, const int *ids,
-                         const int *bins, int rows, int e0, int ne, const float *latent, bf16 *hidden_out) {
-  constexpr int Bin = 16;
-  constexpr size_t kRowBytes = (kLatent / 256) * 82;
-  constexpr size_t kExpBytes = size_t(kExpHidden) * kRowBytes;
-  const int routes = rows * kRoutes;
-  const int limit = std::min(routes, routes / Bin + ne);
-  q.parallel_for(sycl::nd_range<1>(size_t(limit) * kExpHidden * 16, 256),
-                 [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-                   const auto sg = it.get_sub_group();
-                   const size_t idx = size_t(it.get_group_linear_id()) * 16 + sg.get_group_linear_id();
-                   const int bin = static_cast<int>(idx / kExpHidden);
-                   const int row = static_cast<int>(idx % kExpHidden);
-                   if (bin >= bins[0])
-                     return;
-                   const int *slots = bins + 1 + bin * Bin;
-                   if (slots[0] < 0)
-                     return;
-                   const int expert = ids[slots[0]];
-                   if (expert < e0 || expert >= e0 + ne)
-                     return;
-                   int live = 0;
-                   int r_tok[Bin];
-                   while (live < Bin && slots[live] >= 0) {
-                     r_tok[live] = slots[live] / kRoutes;
-                     ++live;
-                   }
-                   const int lane = static_cast<int>(sg.get_local_linear_id());
-                   const uint8_t *rptr = iq_blocks + size_t(expert - e0) * kExpBytes + size_t(row) * kRowBytes;
-                   float acc[Bin]{};
-                   for (int sb = lane; sb < 24; sb += 16) {
-                     const int b = sb >> 3, ib = sb & 7;
-                     const uint8_t *blk = rptr + size_t(b) * 82;
-                     const float d = float(sycl::bit_cast<sycl::half>(read_u16_ua(blk)));
-                     const uint8_t sc = blk[74 + ib];
-                     const float db0 = d * (0.5f + float(sc & 0xfu)) * 0.25f;
-                     const float db1 = d * (0.5f + float(sc >> 4)) * 0.25f;
-                     const uint8_t qhb = blk[66 + ib];
-                     const uint8_t *qs = blk + 2 + ib * 4;
-                     const uint8_t *signs = blk + 34 + ib * 4;
-#pragma unroll
-                     for (int l = 0; l < 4; ++l) {
-                       const float dl = (l < 2) ? db0 : db1;
-                       const int gidx = static_cast<int>(qs[l]) | ((static_cast<int>(qhb) << (8 - 2 * l)) & 0x300);
-                       const uint64_t g = grid[gidx];
-                       const uint8_t sg_m = signs[l];
-                       float wv[8];
-#pragma unroll
-                       for (int j = 0; j < 8; ++j) {
-                         const float v = dl * float((g >> (8 * j)) & 0xffu);
-                         wv[j] = (sg_m & (1u << j)) ? -v : v;
-                       }
-                       const int k_off = sb * 32 + l * 8;
-                       for (int m = 0; m < live; ++m) {
-                         const float *xs = latent + size_t(r_tok[m]) * kLatent + k_off;
-                         float s = 0.f;
-#pragma unroll
-                         for (int j = 0; j < 8; ++j)
-                           s += wv[j] * xs[j];
-                         acc[m] += s;
-                       }
-                     }
-                   }
-                   for (int m = 0; m < live; ++m) {
-                     const float total = sycl::reduce_over_group(sg, acc[m], sycl::plus<float>());
-                     if (lane == 0) {
-                       const float u = 16.f * sycl::tanh(sycl::fmax(0.f, total) * (1.f / 16.f));
-                       hidden_out[size_t(slots[m]) * kExpHidden + row] = bf16(u * u);
-                     }
-                   }
-                 });
-}
-
-void k_ep_call16_iq3s_up(sycl::queue &q, const uint8_t *iq_blocks, const uint32_t *grid, const int *ids,
-                         const int *bins, int rows, int e0, int ne, const float *latent, bf16 *hidden_out) {
-  constexpr int Bin = 16;
-  constexpr size_t kRowBytes = (kLatent / 256) * 110;
-  constexpr size_t kExpBytes = size_t(kExpHidden) * kRowBytes;
-  const int routes = rows * kRoutes;
-  const int limit = std::min(routes, routes / Bin + ne);
-  q.parallel_for(sycl::nd_range<1>(size_t(limit) * kExpHidden * 16, 256),
-                 [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-                   const auto sg = it.get_sub_group();
-                   const size_t idx = size_t(it.get_group_linear_id()) * 16 + sg.get_group_linear_id();
-                   const int bin = static_cast<int>(idx / kExpHidden);
-                   const int row = static_cast<int>(idx % kExpHidden);
-                   if (bin >= bins[0])
-                     return;
-                   const int *slots = bins + 1 + bin * Bin;
-                   if (slots[0] < 0)
-                     return;
-                   const int expert = ids[slots[0]];
-                   if (expert < e0 || expert >= e0 + ne)
-                     return;
-                   int live = 0;
-                   int r_tok[Bin];
-                   while (live < Bin && slots[live] >= 0) {
-                     r_tok[live] = slots[live] / kRoutes;
-                     ++live;
-                   }
-                   const int lane = static_cast<int>(sg.get_local_linear_id());
-                   const uint8_t *rptr = iq_blocks + size_t(expert - e0) * kExpBytes + size_t(row) * kRowBytes;
-                   float acc[Bin]{};
-                   for (int sb = lane; sb < 24; sb += 16) {
-                     const int b = sb >> 3, ib = sb & 7;
-                     const uint8_t *blk = rptr + size_t(b) * 110;
-                     const float d = float(sycl::bit_cast<sycl::half>(read_u16_ua(blk)));
-                     const uint8_t sc_byte = blk[106 + (ib >> 1)];
-                     const uint8_t sc_nib = (ib & 1) ? static_cast<uint8_t>(sc_byte >> 4)
-                                                     : static_cast<uint8_t>(sc_byte & 0xfu);
-                     const float db = d * float(1u + 2u * sc_nib);
-                     const uint8_t qhb = blk[66 + ib];
-                     const uint8_t *qs = blk + 2 + ib * 8;
-                     const uint8_t *signs = blk + 74 + ib * 4;
-#pragma unroll
-                     for (int l = 0; l < 4; ++l) {
-                       const int i1 = static_cast<int>(qs[2 * l + 0]) | ((static_cast<int>(qhb) << (8 - 2 * l)) & 256);
-                       const int i2 = static_cast<int>(qs[2 * l + 1]) | ((static_cast<int>(qhb) << (7 - 2 * l)) & 256);
-                       const uint32_t g1 = grid[i1];
-                       const uint32_t g2 = grid[i2];
-                       const uint8_t sg_m = signs[l];
-                       float wv[8];
-#pragma unroll
-                       for (int j = 0; j < 4; ++j) {
-                         const float v0 = db * float((g1 >> (8 * j)) & 0xffu);
-                         const float v4 = db * float((g2 >> (8 * j)) & 0xffu);
-                         wv[j] = (sg_m & (1u << j)) ? -v0 : v0;
-                         wv[j + 4] = (sg_m & (1u << (j + 4))) ? -v4 : v4;
-                       }
-                       const int k_off = sb * 32 + l * 8;
-                       for (int m = 0; m < live; ++m) {
-                         const float *xs = latent + size_t(r_tok[m]) * kLatent + k_off;
-                         float s = 0.f;
-#pragma unroll
-                         for (int j = 0; j < 8; ++j)
-                           s += wv[j] * xs[j];
-                         acc[m] += s;
-                       }
-                     }
-                   }
-                   for (int m = 0; m < live; ++m) {
-                     const float total = sycl::reduce_over_group(sg, acc[m], sycl::plus<float>());
-                     if (lane == 0) {
-                       const float u = 16.f * sycl::tanh(sycl::fmax(0.f, total) * (1.f / 16.f));
-                       hidden_out[size_t(slots[m]) * kExpHidden + row] = bf16(u * u);
-                     }
-                   }
-                 });
-}
-
-void k_ep_call16_iq2xxs_down(sycl::queue &q, const uint8_t *iq_blocks, const uint64_t *grid, const uint8_t *ksigns,
-                             const int *ids, const int *bins, int rows, int e0, int ne, const bf16 *hidden_in,
-                             float *val_out) {
-  constexpr int Bin = 16;
-  constexpr size_t kRowBytes = (kExpHidden / 256) * 66;
-  constexpr size_t kExpBytes = size_t(kLatent) * kRowBytes;
-  const int routes = rows * kRoutes;
-  const int limit = std::min(routes, routes / Bin + ne);
-  q.parallel_for(sycl::nd_range<1>(size_t(limit) * kLatent * 16, 256),
-                 [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-                   const auto sg = it.get_sub_group();
-                   const size_t idx = size_t(it.get_group_linear_id()) * 16 + sg.get_group_linear_id();
-                   const int bin = static_cast<int>(idx / kLatent);
-                   const int row = static_cast<int>(idx % kLatent);
-                   if (bin >= bins[0])
-                     return;
-                   const int *slots = bins + 1 + bin * Bin;
-                   if (slots[0] < 0)
-                     return;
-                   const int expert = ids[slots[0]];
-                   if (expert < e0 || expert >= e0 + ne)
-                     return;
-                   int live = 0;
-                   while (live < Bin && slots[live] >= 0)
-                     ++live;
-                   const int b = static_cast<int>(sg.get_local_linear_id());
-                   const uint8_t *blk =
-                       iq_blocks + size_t(expert - e0) * kExpBytes + size_t(row) * kRowBytes + size_t(b) * 66;
-                   const float d = float(sycl::bit_cast<sycl::half>(read_u16_ua(blk)));
-                   float acc[Bin]{};
-                   for (int ib = 0; ib < 8; ++ib) {
-                     const uint32_t a0 = read_u32_ua(blk + 2 + ib * 8);
-                     const uint32_t a1 = read_u32_ua(blk + 2 + ib * 8 + 4);
-                     const float dl = d * (0.5f + float(a1 >> 28)) * 0.25f;
-#pragma unroll
-                     for (int l = 0; l < 4; ++l) {
-                       const uint64_t g = grid[(a0 >> (8 * l)) & 0xffu];
-                       const uint8_t sg_m = ksigns[(a1 >> (7 * l)) & 127u];
-                       float wv[8];
-#pragma unroll
-                       for (int j = 0; j < 8; ++j) {
-                         const float v = dl * float((g >> (8 * j)) & 0xffu);
-                         wv[j] = (sg_m & (1u << j)) ? -v : v;
-                       }
-                       const int k_off = b * 256 + ib * 32 + l * 8;
-                       for (int m = 0; m < live; ++m) {
-                         const bf16 *xs = hidden_in + size_t(slots[m]) * kExpHidden + k_off;
-                         float s = 0.f;
-#pragma unroll
-                         for (int j = 0; j < 8; ++j)
-                           s += wv[j] * float(xs[j]);
-                         acc[m] += s;
-                       }
-                     }
-                   }
-                   for (int m = 0; m < live; ++m) {
-                     const float total = sycl::reduce_over_group(sg, acc[m], sycl::plus<float>());
-                     if (b == 0)
-                       val_out[size_t(slots[m]) * kLatent + row] = total;
-                   }
-                 });
-}
-
-void k_ep_call16_iq3s_down(sycl::queue &q, const uint8_t *iq_blocks, const uint32_t *grid, const int *ids,
-                           const int *bins, int rows, int e0, int ne, const bf16 *hidden_in, float *val_out) {
-  constexpr int Bin = 16;
-  constexpr size_t kRowBytes = (kExpHidden / 256) * 110;
-  constexpr size_t kExpBytes = size_t(kLatent) * kRowBytes;
-  const int routes = rows * kRoutes;
-  const int limit = std::min(routes, routes / Bin + ne);
-  q.parallel_for(sycl::nd_range<1>(size_t(limit) * kLatent * 16, 256),
-                 [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-                   const auto sg = it.get_sub_group();
-                   const size_t idx = size_t(it.get_group_linear_id()) * 16 + sg.get_group_linear_id();
-                   const int bin = static_cast<int>(idx / kLatent);
-                   const int row = static_cast<int>(idx % kLatent);
-                   if (bin >= bins[0])
-                     return;
-                   const int *slots = bins + 1 + bin * Bin;
-                   if (slots[0] < 0)
-                     return;
-                   const int expert = ids[slots[0]];
-                   if (expert < e0 || expert >= e0 + ne)
-                     return;
-                   int live = 0;
-                   while (live < Bin && slots[live] >= 0)
-                     ++live;
-                   const int b = static_cast<int>(sg.get_local_linear_id());
-                   const uint8_t *blk =
-                       iq_blocks + size_t(expert - e0) * kExpBytes + size_t(row) * kRowBytes + size_t(b) * 110;
-                   const float d = float(sycl::bit_cast<sycl::half>(read_u16_ua(blk)));
-                   const uint8_t *qs_base = blk + 2;
-                   const uint8_t *qh_base = blk + 66;
-                   const uint8_t *sg_base = blk + 74;
-                   const uint8_t *sc_base = blk + 106;
-                   float acc[Bin]{};
-                   for (int ib = 0; ib < 8; ++ib) {
-                     const uint8_t sc_byte = sc_base[ib >> 1];
-                     const uint8_t sc_nib = (ib & 1) ? static_cast<uint8_t>(sc_byte >> 4)
-                                                     : static_cast<uint8_t>(sc_byte & 0xfu);
-                     const float db = d * float(1u + 2u * sc_nib);
-                     const uint8_t qhb = qh_base[ib];
-                     const uint8_t *qs = qs_base + ib * 8;
-                     const uint8_t *signs = sg_base + ib * 4;
-#pragma unroll
-                     for (int l = 0; l < 4; ++l) {
-                       const int i1 = static_cast<int>(qs[2 * l + 0]) | ((static_cast<int>(qhb) << (8 - 2 * l)) & 256);
-                       const int i2 = static_cast<int>(qs[2 * l + 1]) | ((static_cast<int>(qhb) << (7 - 2 * l)) & 256);
-                       const uint32_t g1 = grid[i1];
-                       const uint32_t g2 = grid[i2];
-                       const uint8_t sg_m = signs[l];
-                       float wv[8];
-#pragma unroll
-                       for (int j = 0; j < 4; ++j) {
-                         const float v0 = db * float((g1 >> (8 * j)) & 0xffu);
-                         const float v4 = db * float((g2 >> (8 * j)) & 0xffu);
-                         wv[j] = (sg_m & (1u << j)) ? -v0 : v0;
-                         wv[j + 4] = (sg_m & (1u << (j + 4))) ? -v4 : v4;
-                       }
-                       const int k_off = b * 256 + ib * 32 + l * 8;
-                       for (int m = 0; m < live; ++m) {
-                         const bf16 *xs = hidden_in + size_t(slots[m]) * kExpHidden + k_off;
-                         float s = 0.f;
-#pragma unroll
-                         for (int j = 0; j < 8; ++j)
-                           s += wv[j] * float(xs[j]);
-                         acc[m] += s;
-                       }
-                     }
-                   }
-                   for (int m = 0; m < live; ++m) {
-                     const float total = sycl::reduce_over_group(sg, acc[m], sycl::plus<float>());
-                     if (b == 0)
-                       val_out[size_t(slots[m]) * kLatent + row] = total;
-                   }
-                 });
-}
-
 // ---------- High-Occupancy 128-GRF ESIMD XMX Prefill Kernels for IQ3_S & IQ2_S (rows >= 32) ----------
 constexpr int kIqXmxBin = 32;
-
-// Zero-extra-VRAM Bin=32 CSR binner reusing S.exp_bins (capacity: 1 + batch * kRoutes * 16 ints).
-// Layout: bins[0] = total_bins; bins[1 + bin*3 + {0,1,2}] = {local_expert, start_idx, live};
-//         bins[1 + limit*3 + 0..local_routes-1] = sorted route indices.
-// Max ints used: 1 + limit*3 + routes <= 1 + 4*routes <= 1 + 16*routes.
-void k_ep_bin_iq_csr(sycl::queue &q, const int *ids, int *bins, int rows, int e0, int ne) {
-  const int routes = rows * kRoutes;
-  const int limit = std::min(routes, routes / kIqXmxBin + ne);
-  int *meta = bins + 1;
-  int *sorted_routes = bins + 1 + limit * 3;
-  q.submit([&](sycl::handler &h) {
-    sycl::local_accessor<int> counts(512, h);
-    sycl::local_accessor<int> base_route(512, h);
-    sycl::local_accessor<int> base_bin(512, h);
-    h.parallel_for(sycl::nd_range<1>(256, 256), [=](sycl::nd_item<1> it) {
-      const int lid = static_cast<int>(it.get_local_linear_id());
-      const auto grp = it.get_group();
-      for (int e = lid; e < ne; e += 256)
-        counts[e] = 0;
-      sycl::group_barrier(grp);
-      for (int r = lid; r < routes; r += 256) {
-        const int e = ids[r];
-        if (e >= e0 && e < e0 + ne) {
-          sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
-                           sycl::access::address_space::local_space>
-              ref(counts[e - e0]);
-          ref.fetch_add(1);
-        }
-      }
-      sycl::group_barrier(grp);
-      if (lid == 0) {
-        int r_off = 0;
-        int b_off = 0;
-        for (int e = 0; e < ne; ++e) {
-          const int c = counts[e];
-          base_route[e] = r_off;
-          base_bin[e] = b_off;
-          r_off += c;
-          b_off += (c + kIqXmxBin - 1) / kIqXmxBin;
-        }
-        bins[0] = b_off;
-      }
-      sycl::group_barrier(grp);
-      for (int e = lid; e < ne; e += 256) {
-        const int c = counts[e];
-        const int nb_e = (c + kIqXmxBin - 1) / kIqXmxBin;
-        const int r0 = base_route[e];
-        const int b0 = base_bin[e];
-        for (int j = 0; j < nb_e; ++j) {
-          const int off = j * kIqXmxBin;
-          const int live = (c - off) < kIqXmxBin ? (c - off) : kIqXmxBin;
-          const int bidx = (b0 + j) * 3;
-          meta[bidx + 0] = e;
-          meta[bidx + 1] = r0 + off;
-          meta[bidx + 2] = live;
-        }
-        counts[e] = 0;
-      }
-      sycl::group_barrier(grp);
-      for (int r = lid; r < routes; r += 256) {
-        const int e = ids[r];
-        if (e >= e0 && e < e0 + ne) {
-          const int le = e - e0;
-          sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
-                           sycl::access::address_space::local_space>
-              ref(counts[le]);
-          const int pos = ref.fetch_add(1);
-          sorted_routes[base_route[le] + pos] = r;
-        }
-      }
-    });
-  });
-}
-
-// Pack 4 exact integer grid bytes (0..43) x 16 rows + 4 sign bits directly into Battlemage VNNI BF16 B32.
-// Every integer in [0, 127] has exact zero low-16 bits in IEEE-754 FP32, so (f_even >> 16) | f_odd packs
-// (bf16(k_even), bf16(k_odd)) with zero rounding error and zero transpose.
-SYCL_ESIMD_FUNCTION inline void iq_pack4_vnni(esimd::simd<uint32_t, 128> &B32, int d0,
-                                              esimd::simd<uint32_t, 16> g32,
-                                              esimd::simd<uint32_t, 16> sg_m, int sbit) {
-  const esimd::simd<uint32_t, 16> u0 = g32 & 0xffu;
-  const esimd::simd<uint32_t, 16> u1 = (g32 >> 8) & 0xffu;
-  const esimd::simd<uint32_t, 16> u2 = (g32 >> 16) & 0xffu;
-  const esimd::simd<uint32_t, 16> u3 = g32 >> 24;
-  const esimd::simd<uint32_t, 16> s0 = (sg_m << (31 - (sbit + 0))) & 0x80000000u;
-  const esimd::simd<uint32_t, 16> s1 = (sg_m << (31 - (sbit + 1))) & 0x80000000u;
-  const esimd::simd<uint32_t, 16> s2 = (sg_m << (31 - (sbit + 2))) & 0x80000000u;
-  const esimd::simd<uint32_t, 16> s3 = (sg_m << (31 - (sbit + 3))) & 0x80000000u;
-  esimd::simd<float, 16> vf0 = u0;
-  esimd::simd<float, 16> vf1 = u1;
-  esimd::simd<float, 16> vf2 = u2;
-  esimd::simd<float, 16> vf3 = u3;
-  const esimd::simd<uint32_t, 16> f0 = vf0.template bit_cast_view<uint32_t>().read() | s0;
-  const esimd::simd<uint32_t, 16> f1 = vf1.template bit_cast_view<uint32_t>().read() | s1;
-  const esimd::simd<uint32_t, 16> f2 = vf2.template bit_cast_view<uint32_t>().read() | s2;
-  const esimd::simd<uint32_t, 16> f3 = vf3.template bit_cast_view<uint32_t>().read() | s3;
-  B32.template select<16, 1>((d0 + 0) * 16) = (f0 >> 16) | (f1 & 0xFFFF0000u);
-  B32.template select<16, 1>((d0 + 1) * 16) = (f2 >> 16) | (f3 & 0xFFFF0000u);
-}
-
-template <bool Up, int IqFmt>
-void k_ep_prefill_iq_xmx(sycl::queue &q, const uint8_t *iq_blocks, const uint32_t *grid32, const uint64_t *grid64,
-                         const uint8_t *ksigns, const int *bins, int rows, int ne, const float *latent,
-                         const bf16 *hidden_in, bf16 *hidden_out, float *val_out) {
-  static_assert(IqFmt == 1 || IqFmt == 3 || IqFmt == 4, "IqFmt must be 1 (IQ2_XXS), 3 (IQ2_S), or 4 (IQ3_S)");
-  constexpr int n = Up ? kExpHidden : kLatent;
-  constexpr int k = Up ? kLatent : kExpHidden;
-  constexpr int nb = k / 256;
-  constexpr int kBlkBytes = (IqFmt == 4) ? 110 : ((IqFmt == 3) ? 82 : 66);
-  constexpr size_t kRowBytes = size_t(nb) * kBlkBytes;
-  constexpr size_t kExpBytes = size_t(n) * kRowBytes;
-  constexpr int tiles = n / 16; // 256 for Up, 48 for Down (both divisible by Wg=8)
-  constexpr int Wg = 8;
-  const int routes = rows * kRoutes;
-  const int limit = std::min(routes, routes / kIqXmxBin + ne);
-  const int *meta = bins + 1;
-  const int *sorted_routes = bins + 1 + limit * 3;
-
-  q.parallel_for(
-      sycl::nd_range<1>(size_t(limit) * tiles, Wg),
-      [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
-        const size_t gid = it.get_global_linear_id();
-        const int bin = static_cast<int>(gid / tiles);
-        const int tile = static_cast<int>(gid % tiles);
-        if (bin >= bins[0])
-          return;
-        const int bidx = bin * 3;
-        const int le = meta[bidx + 0];
-        const int start = meta[bidx + 1];
-        const int live = meta[bidx + 2];
-        if (live <= 0 || le < 0 || le >= ne)
-          return;
-
-        const uint8_t *exp_ptr = iq_blocks + size_t(le) * kExpBytes;
-        const esimd::simd<uint32_t, 16> lane_n(0, 1);
-        const esimd::simd<uint32_t, 16> row_base =
-            (lane_n + static_cast<uint32_t>(tile * 16)) * static_cast<uint32_t>(kRowBytes);
-
-        auto run = [&]<int Chunks>() SYCL_ESIMD_FUNCTION {
-          constexpr int R = Chunks * 8;
-          int r_slots[R];
-          int r_tok[R];
-          const int r_fallback = sorted_routes[start];
-#pragma unroll
-          for (int m = 0; m < R; ++m) {
-            const int sr = (m < live) ? sorted_routes[start + m] : r_fallback;
-            r_slots[m] = sr;
-            if constexpr (Up)
-              r_tok[m] = sr / kRoutes;
-          }
-
-          esimd::simd<float, R * 16> acc(0.f);
-          for (int b = 0; b < nb; ++b) {
-            const esimd::simd<uint32_t, 16> blk_off = row_base + static_cast<uint32_t>(b * kBlkBytes);
-            auto g16 = [&](int off) SYCL_ESIMD_FUNCTION {
-              const esimd::simd<uint32_t, 16> o = blk_off + static_cast<uint32_t>(off);
-              return esimd::simd<uint32_t, 16>(
-                  esimd::gather<uint16_t, 16>(reinterpret_cast<const uint16_t *>(exp_ptr), o));
-            };
-            auto g8 = [&](int off) SYCL_ESIMD_FUNCTION {
-              const esimd::simd<uint32_t, 16> o = blk_off + static_cast<uint32_t>(off);
-              return esimd::simd<uint32_t, 16>(esimd::gather<uint8_t, 16>(exp_ptr, o));
-            };
-
-            const esimd::simd<float, 16> d_vec = esimd::simd<float, 16>(
-                esimd::gather<sycl::half, 16>(reinterpret_cast<const sycl::half *>(exp_ptr), blk_off));
-            esimd::simd<uint32_t, 16> sc_lo(0u), sc_hi(0u);
-            if constexpr (IqFmt == 4) {
-              sc_lo = g16(106);
-              sc_hi = g16(108);
-            }
-
-            for (int ib = 0; ib < 8; ++ib) {
-              esimd::simd<uint32_t, 16> qhb(0u), a0_xxs(0u), a1_xxs(0u);
-              esimd::simd<float, 16> db0, db1;
-              if constexpr (IqFmt == 1) {
-                a0_xxs = g16(2 + ib * 8 + 0) | (g16(2 + ib * 8 + 2) << 16);
-                a1_xxs = g16(2 + ib * 8 + 4) | (g16(2 + ib * 8 + 6) << 16);
-                db0 = (d_vec * (esimd::simd<float, 16>(a1_xxs >> 28) + 0.5f)) * 0.25f;
-                db1 = db0;
-              } else if constexpr (IqFmt == 4) {
-                qhb = g8(66 + ib);
-                const esimd::simd<uint32_t, 16> sc_word = (ib < 4) ? sc_lo : sc_hi;
-                const esimd::simd<uint32_t, 16> sc_nib = (sc_word >> (4 * (ib & 3))) & 0xfu;
-                db0 = d_vec * (esimd::simd<float, 16>(sc_nib) * 2.f + 1.f);
-                db1 = db0;
-              } else {
-                qhb = g8(66 + ib);
-                const esimd::simd<uint32_t, 16> sc = g8(74 + ib);
-                db0 = (d_vec * (esimd::simd<float, 16>(sc & 0xfu) + 0.5f)) * 0.25f;
-                db1 = (d_vec * (esimd::simd<float, 16>(sc >> 4) + 0.5f)) * 0.25f;
-              }
-
-#pragma unroll
-              for (int h = 0; h < 2; ++h) {
-                esimd::simd<uint32_t, 128> B32;
-                if constexpr (IqFmt == 1) {
-                  const int l0 = 2 * h;
-                  const int l1 = 2 * h + 1;
-                  const esimd::simd<uint32_t, 16> idx0 = (a0_xxs >> (8 * l0)) & 0xffu;
-                  const esimd::simd<uint32_t, 16> idx1 = (a0_xxs >> (8 * l1)) & 0xffu;
-                  const esimd::simd<uint32_t, 16> s0_idx = (a1_xxs >> (7 * l0)) & 127u;
-                  const esimd::simd<uint32_t, 16> s1_idx = (a1_xxs >> (7 * l1)) & 127u;
-                  const esimd::simd<uint32_t, 16> sg0 =
-                      esimd::simd<uint32_t, 16>(esimd::gather<uint8_t, 16>(ksigns, s0_idx));
-                  const esimd::simd<uint32_t, 16> sg1 =
-                      esimd::simd<uint32_t, 16>(esimd::gather<uint8_t, 16>(ksigns, s1_idx));
-
-                  esimd::simd<uint64_t, 16> g0 = esimd::gather<uint64_t, 16>(grid64, idx0 * 8u);
-                  auto gv0 = g0.template bit_cast_view<uint32_t>();
-                  iq_pack4_vnni(B32, 0, gv0.template select<16, 2>(0).read(), sg0, 0);
-                  iq_pack4_vnni(B32, 2, gv0.template select<16, 2>(1).read(), sg0, 4);
-
-                  esimd::simd<uint64_t, 16> g1 = esimd::gather<uint64_t, 16>(grid64, idx1 * 8u);
-                  auto gv1 = g1.template bit_cast_view<uint32_t>();
-                  iq_pack4_vnni(B32, 4, gv1.template select<16, 2>(0).read(), sg1, 0);
-                  iq_pack4_vnni(B32, 6, gv1.template select<16, 2>(1).read(), sg1, 4);
-                } else if constexpr (IqFmt == 4) {
-                  const int l0 = 2 * h;
-                  const int l1 = 2 * h + 1;
-                  const esimd::simd<uint32_t, 16> sg16 = g16(74 + ib * 4 + 2 * h);
-                  const esimd::simd<uint32_t, 16> sg0 = sg16 & 0xffu;
-                  const esimd::simd<uint32_t, 16> sg1 = sg16 >> 8;
-
-                  const esimd::simd<uint32_t, 16> qs0 = g16(2 + ib * 8 + 2 * l0);
-                  const esimd::simd<uint32_t, 16> i0a = (qs0 & 0xffu) | ((qhb << (8 - 2 * l0)) & 256u);
-                  const esimd::simd<uint32_t, 16> i0b = (qs0 >> 8) | ((qhb << (7 - 2 * l0)) & 256u);
-                  const esimd::simd<uint32_t, 16> g0a = esimd::gather<uint32_t, 16>(grid32, i0a * 4u);
-                  const esimd::simd<uint32_t, 16> g0b = esimd::gather<uint32_t, 16>(grid32, i0b * 4u);
-                  iq_pack4_vnni(B32, 0, g0a, sg0, 0);
-                  iq_pack4_vnni(B32, 2, g0b, sg0, 4);
-
-                  const esimd::simd<uint32_t, 16> qs1 = g16(2 + ib * 8 + 2 * l1);
-                  const esimd::simd<uint32_t, 16> i1a = (qs1 & 0xffu) | ((qhb << (8 - 2 * l1)) & 256u);
-                  const esimd::simd<uint32_t, 16> i1b = (qs1 >> 8) | ((qhb << (7 - 2 * l1)) & 256u);
-                  const esimd::simd<uint32_t, 16> g1a = esimd::gather<uint32_t, 16>(grid32, i1a * 4u);
-                  const esimd::simd<uint32_t, 16> g1b = esimd::gather<uint32_t, 16>(grid32, i1b * 4u);
-                  iq_pack4_vnni(B32, 4, g1a, sg1, 0);
-                  iq_pack4_vnni(B32, 6, g1b, sg1, 4);
-                } else {
-                  const esimd::simd<uint32_t, 16> qs16 = g16(2 + ib * 4 + 2 * h);
-                  const esimd::simd<uint32_t, 16> sg16 = g16(34 + ib * 4 + 2 * h);
-                  const esimd::simd<uint32_t, 16> sg0 = sg16 & 0xffu;
-                  const esimd::simd<uint32_t, 16> sg1 = sg16 >> 8;
-                  const esimd::simd<uint32_t, 16> idx0 = (qs16 & 0xffu) | ((qhb << (8 - 4 * h)) & 0x300u);
-                  const esimd::simd<uint32_t, 16> idx1 = (qs16 >> 8) | ((qhb << (6 - 4 * h)) & 0x300u);
-
-                  esimd::simd<uint64_t, 16> g0 = esimd::gather<uint64_t, 16>(grid64, idx0 * 8u);
-                  auto gv0 = g0.template bit_cast_view<uint32_t>();
-                  iq_pack4_vnni(B32, 0, gv0.template select<16, 2>(0).read(), sg0, 0);
-                  iq_pack4_vnni(B32, 2, gv0.template select<16, 2>(1).read(), sg0, 4);
-
-                  esimd::simd<uint64_t, 16> g1 = esimd::gather<uint64_t, 16>(grid64, idx1 * 8u);
-                  auto gv1 = g1.template bit_cast_view<uint32_t>();
-                  iq_pack4_vnni(B32, 4, gv1.template select<16, 2>(0).read(), sg1, 0);
-                  iq_pack4_vnni(B32, 6, gv1.template select<16, 2>(1).read(), sg1, 4);
-                }
-
-                const esimd::simd<bf16, 256> B = B32.template bit_cast_view<bf16>().read();
-                const esimd::simd<float, 16> dl = (h == 0) ? db0 : db1;
-                const int kk = b * 256 + ib * 32 + h * 16;
-
-#pragma unroll
-                for (int c = 0; c < Chunks; ++c) {
-                  esimd::simd<float, 128> s(0.f);
-                  if constexpr (Up) {
-                    // 2-term BF16 split (a_hi + a_lo) preserves ~15 bits of FP32 latent mantissa!
-                    esimd::simd<bf16, 128> a_hi, a_lo;
-#pragma unroll
-                    for (int r = 0; r < 8; ++r) {
-                      const esimd::simd<float, 16> xf =
-                          esimd::block_load<float, 16>(latent + size_t(r_tok[c * 8 + r]) * k + kk);
-                      const esimd::simd<bf16, 16> hi = esimd::simd<bf16, 16>(xf);
-                      const esimd::simd<bf16, 16> lo = esimd::simd<bf16, 16>(xf - esimd::simd<float, 16>(hi));
-                      a_hi.template select<16, 1>(r * 16) = hi;
-                      a_lo.template select<16, 1>(r * 16) = lo;
-                    }
-                    s = esimd::xmx::dpas<8, 8, float, float, bf16, bf16>(s, B, a_hi);
-                    s = esimd::xmx::dpas<8, 8, float, float, bf16, bf16>(s, B, a_lo);
-                  } else {
-                    esimd::simd<bf16, 128> a;
-#pragma unroll
-                    for (int r = 0; r < 8; ++r)
-                      a.template select<16, 1>(r * 16) =
-                          esimd::block_load<bf16, 16>(hidden_in + size_t(r_slots[c * 8 + r]) * k + kk);
-                    s = esimd::xmx::dpas<8, 8, float, float, bf16, bf16>(s, B, a);
-                  }
-#pragma unroll
-                  for (int r = 0; r < 8; ++r)
-                    acc.template select<16, 1>((c * 8 + r) * 16) += s.template select<16, 1>(r * 16) * dl;
-                }
-              }
-            }
-          }
-
-#pragma unroll
-          for (int m = 0; m < R; ++m) {
-            if (m >= live)
-              break;
-            const esimd::simd<float, 16> v = acc.template select<16, 1>(m * 16).read();
-            if constexpr (Up) {
-              const esimd::simd<float, 16> pos = esimd::max<float>(v, esimd::simd<float, 16>(0.f));
-              const esimd::simd<float, 16> em2 = esimd::exp2((-0.125f * 1.4426950408889634f) * pos);
-              const esimd::simd<float, 16> u = 16.f * ((1.f - em2) * esimd::inv(1.f + em2));
-              const esimd::simd<bf16, 16> ho = u * u;
-              ho.copy_to(hidden_out + size_t(r_slots[m]) * n + tile * 16);
-            } else {
-              v.copy_to(val_out + size_t(r_slots[m]) * n + tile * 16);
-            }
-          }
-        };
-
-        if (live <= 8)
-          run.template operator()<1>();
-        else if (live <= 16)
-          run.template operator()<2>();
-        else if (live <= 24)
-          run.template operator()<3>();
-        else
-          run.template operator()<4>();
-      });
-}
-
 
 void k_ep_reduce_local(sycl::queue &q, const int *ids, const float *weights, const float *values, float *out,
                        int out_stride, int out_off, int rows, int e0, int ne) {
@@ -5084,7 +3941,6 @@ struct TpBlock {
   bool is_dsa = false;
   bool has_ffn = false;
   bool is_moe = false;
-  bool has_router_gemm = false;
 
   float *hc_attn_read = nullptr, *hc_attn_mix = nullptr, *hc_attn_write = nullptr;
   float *attn_norm = nullptr;
@@ -5115,12 +3971,10 @@ struct TpBlock {
   // Dense FFN or MoE
   MatW ffn_up{}, ffn_down{};
   MatW ffn_latent_down{}, ffn_latent_up{};
-  float *router_f32 = nullptr, *exp_bias = nullptr;
-  MatW router_hi{}, router_lo{};
+  float *exp_bias = nullptr;
+  MatW router{};
   ExpertW exp_up{}, exp_down{};
 };
-
-constexpr int kBulkMaxLanes = 8;
 
 struct CardState {
   int rank = 0;
@@ -5131,18 +3985,22 @@ struct CardState {
   int num_slots = 1;
   int dsa_tile = kDsaSeg;
   int max_head_rows = 16;
-  arch::nemochonk::KvMode kv_mode = arch::nemochonk::KvMode::int8_v4;
+  KvMode kv_mode = KvMode::int8_v4;
   bool dense_a8 = true;
   bool dense_stream = true;
   int dense_min_items = 2048;
   sycl::queue *q = nullptr;
   std::mutex upload_mtx;
-  std::vector<void *> owned;
+  std::vector<void *> owned;      // Fabric::alloc
+  std::vector<void *> mailboxes;  // Fabric::alloc_mailbox and alloc_host
+  Fabric *fab = nullptr;
 
   uint32_t *inbox = nullptr;
-  uint32_t *hop1_inbox = nullptr;
   uint32_t *wire_err = nullptr;
-  kernels::PairWire wire{};
+  kernels::PairWire wire{};                 // a step's rows
+  kernels::PairSplit split{};               // a prompt's rows (kSplitMinRows and more)
+  std::optional<sycl::queue> side;          // the split sums' copies, beside the compute queue
+  uint32_t *err_host = nullptr;             // wire_err as the host last read it
 
   int32_t *pos_d = nullptr;
   int32_t *tree_parent_d = nullptr; // [16] parent row per verify node (-1 for root)
@@ -5166,9 +4024,6 @@ struct CardState {
 
   // Router & Expert scratch (exp_pre eliminated by fused epilogue!)
   float *r_logits = nullptr;
-  bf16 *r_lo_a = nullptr;
-  float *r_tmp1 = nullptr;
-  float *r_tmp2 = nullptr;
   int *r_ids = nullptr;
   float *r_weights = nullptr;
   float *z = nullptr;
@@ -5220,17 +4075,6 @@ struct CardState {
   Winner *winners_d = nullptr;
   Winner *winners_host = nullptr; // Fabric host-pinned [max_head_rows]
 
-  // Device LUTs for IQ2_XXS / IQ2_S / IQ3_S packs (~12.6 KB total)
-  uint64_t *iq2xxs_grid_d = nullptr;
-  uint64_t *iq2s_grid_d = nullptr;
-  uint32_t *iq3s_grid_d = nullptr;
-  uint8_t *iq_ksigns_d = nullptr;
-
-  // Lazy-allocated capture buffers (0 bytes during normal serving)
-  bf16 *cap_taps_d = nullptr;     // Card 0 only: [batch][5 * kDim]
-  bf16 *cap_head_d = nullptr;     // All cards:   [batch][kDim]
-  CardTop1 *cap_top1_d = nullptr; // All cards:   [max_head_rows]
-
   // Separate ownership list for resizable verify tapes (freed cleanly on resize and in free_all)
   std::vector<void *> tape_owned;
   float **gdp_hist_ptrs_d = nullptr;
@@ -5240,23 +4084,7 @@ struct CardState {
   int gdp_layer_count = 0;
 
   // Optional DBlaze-2 / DFlash-2 prefill context wire + scratch (0 bytes when no drafter)
-  static constexpr int kBulkMaxLanes = 8;
-  // Bulk Copy-Engine INT8-g32 DMA AllReduce (v1.4.4: Hardware BCS immediate list, zero CCS contention!)
-  uint8_t *bulk_send[2] = {nullptr, nullptr};
-  uint8_t *bulk_recv[2] = {nullptr, nullptr};
-  uint32_t *bulk_flags = nullptr;
-  uint32_t *bulk_tab = nullptr;
-  std::unique_ptr<sycl::queue> bulk_side;
-  ze_command_list_handle_t bcs_list = nullptr;
-  ze_event_pool_handle_t bcs_epool = nullptr;
-  ze_event_handle_t bcs_mid_ev[2][kBulkMaxLanes]{};
-  ze_event_handle_t bcs_done_ev[2][kBulkMaxLanes]{};
-  sycl::event bulk_q_ev[2][kBulkMaxLanes]{};
-  sycl::event bulk_ev_last{};
-  bool bulk_have_last = false;
-
   uint32_t *df_pf_inbox = nullptr;
-  uint32_t *df_pf_hop1_inbox = nullptr;
   kernels::PairRowsWire df_pf_wire{};
   float *df_ykv = nullptr;
 
@@ -5285,9 +4113,7 @@ struct CardState {
       counted += (n * sizeof(T) + 65535) / 65536 * 65536;
       return nullptr;
     }
-    auto *p = sycl::aligned_alloc_device<T>(4096, n, *q);
-    if (!p)
-      throw std::bad_alloc();
+    auto *p = static_cast<T *>(fab->alloc(static_cast<size_t>(rank), n * sizeof(T)));
     std::lock_guard<std::mutex> lk(upload_mtx);
     owned.push_back(p);
     return p;
@@ -5295,8 +4121,7 @@ struct CardState {
 
   void free_tapes() {
     if (!q) return;
-    for (void *p : tape_owned)
-      sycl::free(p, *q);
+    for (void *p : tape_owned) fab->release(p);
     tape_owned.clear();
     gdp_hist_ptrs_d = nullptr;
     gdp_state_ptrs_d = nullptr;
@@ -5314,9 +4139,10 @@ struct CardState {
       return;
     q->wait();
     free_tapes();
-    for (void *p : owned)
-      sycl::free(p, *q);
+    for (void *p : owned) fab->release(p);
+    for (void *p : mailboxes) fab->release(p);
     owned.clear();
+    mailboxes.clear();
   }
 };
 
@@ -5380,121 +4206,6 @@ void slice_update_major_bf16(const uint16_t *src, int updates, int full_heads, i
   }
 }
 
-void load_ep_experts_i4(std::deque<CardState> &cards, int block_id, bool is_up, const std::string &file,
-                        const std::string &hash) {
-  const int C = static_cast<int>(cards.size());
-  const int ne = kExperts / C;
-  const int n = is_up ? kExpHidden : kLatent;
-  const int k = is_up ? kLatent : kExpHidden;
-  constexpr int batch = 8;
-  static_assert((kExperts / 4) % batch == 0);
-
-  std::ifstream f(file, std::ios::binary);
-  ensure(bool(f), "cannot open " + file);
-  ensure(hash.size() == 64, "bad sha256 for " + file);
-  std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> md(EVP_MD_CTX_new(), EVP_MD_CTX_free);
-  ensure(md && EVP_DigestInit_ex(md.get(), EVP_sha256(), nullptr) == 1, "sha256 init failed");
-
-  for (int c = 0; c < C; ++c) {
-    auto &ew = is_up ? cards[static_cast<size_t>(c)].blocks[static_cast<size_t>(block_id)].exp_up
-                     : cards[static_cast<size_t>(c)].blocks[static_cast<size_t>(block_id)].exp_down;
-    ew.mxfp4 = false;
-    ew.codes = cards[static_cast<size_t>(c)].alloc<uint8_t>(size_t(ne) * kW4Codes);
-    ew.scales_f16 = cards[static_cast<size_t>(c)].alloc<sycl::half>(size_t(ne) * kW4Scales);
-  }
-
-  std::vector<uint8_t> raw(batch * kW4ExpertBytes), codes(batch * kW4Codes);
-  std::vector<uint16_t> scales(batch * kW4Scales);
-  std::vector<uint32_t> words(kW4Codes / 4);
-
-  for (int base = 0; base < kExperts; base += batch) {
-    ensure(bool(f.read(reinterpret_cast<char *>(raw.data()), static_cast<std::streamsize>(raw.size()))),
-           "truncated " + file);
-    ensure(EVP_DigestUpdate(md.get(), raw.data(), raw.size()) == 1, "sha256 update failed");
-    const int owner = base / ne;
-    const int local_base = base % ne;
-    for (int i = 0; i < batch; ++i) {
-      for (int row = 0; row < n; ++row) {
-        for (int g = 0; g < k / kW4Group; ++g) {
-          const uint8_t *p = raw.data() + i * kW4ExpertBytes + (size_t(row) * (k / kW4Group) + g) * kW4Record;
-          std::memcpy(&scales[size_t(i) * kW4Scales + size_t(g) * n + row], p, 2);
-          for (int j = 0; j < kW4Group / 8; ++j) {
-            uint32_t v;
-            std::memcpy(&v, p + 2 + 4 * j, 4);
-            words[size_t(row) * (k / 8) + size_t(g) * (kW4Group / 8) + j] = v ^ 0x88888888u;
-          }
-        }
-      }
-      kernels::pack_w4_ct_rows(words.data(), n, k, 0, n, codes.data() + size_t(i) * kW4Codes);
-    }
-    auto &cs = cards[static_cast<size_t>(owner)];
-    auto &ew = is_up ? cs.blocks[static_cast<size_t>(block_id)].exp_up : cs.blocks[static_cast<size_t>(block_id)].exp_down;
-    std::lock_guard<std::mutex> lk(cs.upload_mtx);
-    cs.q->memcpy(ew.codes + size_t(local_base) * kW4Codes, codes.data(), codes.size());
-    cs.q->memcpy(ew.scales_f16 + size_t(local_base) * kW4Scales, scales.data(), scales.size() * 2).wait_and_throw();
-  }
-  std::array<uint8_t, 32> digest{};
-  unsigned dlen = 0;
-  ensure(f.peek() == EOF && !f.bad(), "trailing bytes in " + file);
-  ensure(EVP_DigestFinal_ex(md.get(), digest.data(), &dlen) == 1 && dlen == 32, "sha256 final failed");
-  constexpr char hex[] = "0123456789abcdef";
-  for (unsigned i = 0; i < 32; ++i)
-    ensure(hex[digest[i] >> 4] == hash[2 * i] && hex[digest[i] & 15] == hash[2 * i + 1], "sha256 mismatch: " + file);
-}
-
-void load_ep_experts_mxfp4(std::deque<CardState> &cards, int block_id, bool is_up, const uint8_t *gguf_stack) {
-  const int C = static_cast<int>(cards.size());
-  const int ne = kExperts / C;
-  const int n = is_up ? kExpHidden : kLatent;
-  const int k = is_up ? kLatent : kExpHidden;
-  constexpr int batch = 8;
-
-  for (int c = 0; c < C; ++c) {
-    auto &ew = is_up ? cards[static_cast<size_t>(c)].blocks[static_cast<size_t>(block_id)].exp_up
-                     : cards[static_cast<size_t>(c)].blocks[static_cast<size_t>(block_id)].exp_down;
-    ew.mxfp4 = true;
-    ew.codes = cards[static_cast<size_t>(c)].alloc<uint8_t>(size_t(ne) * kW4Codes);
-    ew.scales_u8 = cards[static_cast<size_t>(c)].alloc<uint8_t>(size_t(ne) * kXf4Scales);
-  }
-
-  std::vector<uint8_t> codes(batch * kW4Codes), scales(batch * kXf4Scales);
-  std::vector<uint32_t> words(kW4Codes / 4);
-
-  for (int base = 0; base < kExperts; base += batch) {
-    const int owner = base / ne;
-    const int local_base = base % ne;
-    for (int i = 0; i < batch; ++i) {
-      const uint8_t *ebase = gguf_stack + size_t(base + i) * kXf4GgufExpertBytes;
-      for (int row = 0; row < n; ++row) {
-        const uint8_t *rptr = ebase + size_t(row) * (k / 32) * 17;
-        for (int blk = 0; blk < k / 32; ++blk) {
-          const uint8_t *p = rptr + blk * 17;
-          scales[size_t(i) * kXf4Scales + size_t(blk) * n + row] = p[0];
-          uint32_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
-          for (int j = 0; j < 8; ++j) {
-            w0 |= uint32_t(p[1 + j] & 15u) << (4 * j);
-            w1 |= uint32_t(p[1 + 8 + j] & 15u) << (4 * j);
-            w2 |= uint32_t(p[1 + j] >> 4) << (4 * j);
-            w3 |= uint32_t(p[1 + 8 + j] >> 4) << (4 * j);
-          }
-          uint32_t *dst = words.data() + size_t(row) * (k / 8) + size_t(blk) * 4;
-          dst[0] = w0;
-          dst[1] = w1;
-          dst[2] = w2;
-          dst[3] = w3;
-        }
-      }
-      kernels::pack_w4_ct_rows(words.data(), n, k, 0, n, codes.data() + size_t(i) * kW4Codes);
-    }
-    auto &cs = cards[static_cast<size_t>(owner)];
-    auto &ew = is_up ? cs.blocks[static_cast<size_t>(block_id)].exp_up : cs.blocks[static_cast<size_t>(block_id)].exp_down;
-    std::lock_guard<std::mutex> lk(cs.upload_mtx);
-    cs.q->memcpy(ew.codes + size_t(local_base) * kW4Codes, codes.data(), codes.size());
-    cs.q->memcpy(ew.scales_u8 + size_t(local_base) * kXf4Scales, scales.data(), scales.size()).wait_and_throw();
-  }
-}
-
-
 void k_mtp_project_concat_bf16(sycl::queue &q, const bf16 *emb, const float *h_in, const float *enorm,
                                const float *hnorm, bf16 *concat_bf16, int rows) {
   q.parallel_for(sycl::nd_range<1>(size_t(rows) * 256, 256), [=](sycl::nd_item<1> it) {
@@ -5509,8 +4220,8 @@ void k_mtp_project_concat_bf16(sycl::queue &q, const bf16 *emb, const float *h_i
       sse += ev * ev;
       ssh += hv * hv;
     }
-    const float inve = sycl::rsqrt(sycl::reduce_over_group(g, sse, sycl::plus<float>()) / float(kDim) + kEps);
-    const float invh = sycl::rsqrt(sycl::reduce_over_group(g, ssh, sycl::plus<float>()) / float(kDim) + kEps);
+    const float inve = sycl::rsqrt(sycl::reduce_over_group(g, sse, sycl::plus<float>()) / float(kDim) + kNormEps);
+    const float invh = sycl::rsqrt(sycl::reduce_over_group(g, ssh, sycl::plus<float>()) / float(kDim) + kNormEps);
     bf16 *dst = concat_bf16 + size_t(r) * (2 * kDim);
     for (int t = 0; t < kDim / 256; ++t) {
       const int j = tid + t * 256;
@@ -5531,7 +4242,7 @@ void k_rms_f32_to_f32_bf16(sycl::queue &q, const float *x, const float *w, float
       const float v = x[off + j];
       ss += v * v;
     }
-    const float inv = sycl::rsqrt(sycl::reduce_over_group(it.get_group(), ss, sycl::plus<float>()) / float(kDim) + kEps);
+    const float inv = sycl::rsqrt(sycl::reduce_over_group(it.get_group(), ss, sycl::plus<float>()) / float(kDim) + kNormEps);
     for (int t = 0; t < kDim / 256; ++t) {
       const int j = tid + t * 256;
       const float v = x[off + j] * inv * w[j];
@@ -5553,118 +4264,6 @@ void k_add_bf16_and_f32_inplace(sycl::queue &q, float *dst, const bf16 *a, const
   });
 }
 
-// ---------- Lever 1 (v1.4.4): Bulk Copy-Engine INT8-g32 DMA AllReduce (TP2 prefill, bit-exact to wire_i8) ----------
-constexpr int kBulkMaxRows = 4096;
-// kBulkMaxLanes defined above CardState
-constexpr int kBulkActiveMoeN = kDim + kLatent; // 3840 (multiple of 256, skips 256 dead pad cols in kMoeArN=4096!)
-inline constexpr size_t bulk_i8_row_bytes(int n_act) { return static_cast<size_t>(n_act) + static_cast<size_t>(n_act / 32) * 2u; }
-
-struct NemoBulkArQuantK;
-struct NemoBulkArWaitK;
-struct NemoBulkArDeqSumK;
-
-sycl::event k_bulk_ar_quant(sycl::queue &q, const float *part, int rows, int stride, int n_act, uint8_t *blob,
-                            const sycl::event *dep) {
-  const int ng = n_act / 256;
-  const size_t row_b = bulk_i8_row_bytes(n_act);
-  const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(ng);
-  constexpr size_t kWg = 64;
-  const size_t global = ((total + kWg - 1) / kWg) * kWg;
-  return q.submit([&](sycl::handler &h) {
-    if (dep)
-      h.depends_on(*dep);
-    h.parallel_for<NemoBulkArQuantK>(sycl::nd_range<1>(global, kWg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-      const size_t idx = it.get_global_id(0);
-      if (idx >= total)
-        return;
-      const size_t row = idx / static_cast<size_t>(ng);
-      const int g = static_cast<int>(idx % static_cast<size_t>(ng));
-      const float *src = part + row * static_cast<size_t>(stride) + static_cast<size_t>(g) * 256u;
-      uint8_t *rb = blob + row * row_b;
-      esimd::simd<uint8_t, 256> codes256;
-      esimd::simd<bf16, 8> scales_b;
-#pragma unroll
-      for (int p = 0; p < 4; ++p) {
-        esimd::simd<float, 64> v64 = esimd::block_load<float, 64>(src + p * 64);
-#pragma unroll
-        for (int sub = 0; sub < 2; ++sub) {
-          const int b = p * 2 + sub;
-          const esimd::simd<float, 32> v = v64.template select<32, 1>(sub * 32);
-          const esimd::simd<float, 8> s8(esimd::hmax<float>(esimd::abs(v)) * (1.f / 127.f));
-          const esimd::simd<bf16, 8> sb = s8;
-          const esimd::simd<float, 8> sf = sb;
-          const float sc = sf[0] > 0.f ? static_cast<float>(sf[0]) : 1.f;
-          esimd::simd<float, 32> c = esimd::rnde<float, 32>(v * (1.f / sc));
-          c = esimd::min<float, 32>(esimd::max<float, 32>(c, esimd::simd<float, 32>(-127.f)),
-                                    esimd::simd<float, 32>(127.f));
-          codes256.template select<32, 1>(b * 32) = esimd::convert<uint8_t>(esimd::convert<int>(c) + 127);
-          scales_b[b] = static_cast<bf16>(sc);
-        }
-      }
-      esimd::block_store<uint8_t, 256>(rb + static_cast<size_t>(g) * 256u, codes256);
-      esimd::block_store<bf16, 8>(reinterpret_cast<bf16 *>(rb + static_cast<size_t>(n_act) + static_cast<size_t>(g) * 16u),
-                                  scales_b);
-    });
-  });
-}
-
-sycl::event k_bulk_ar_wait(sycl::queue &q, uint32_t *flag, uint32_t expect, uint32_t *error) {
-  return q.single_task<NemoBulkArWaitK>([=]() {
-    if (*error != 0)
-      return;
-    sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::system,
-                     sycl::access::address_space::global_space>
-        a(*flag);
-    uint64_t spins = 0;
-    while (a.load() != expect) {
-      if (++spins > (1ull << 26)) {
-        *error = 0x7fff0002u;
-        return;
-      }
-    }
-    sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::system);
-  });
-}
-
-sycl::event k_bulk_ar_deq_sum(sycl::queue &q, const uint8_t *own, const uint8_t *peer, int rows, int stride, int n_act,
-                              bf16 *out, int dst_col_off = 0) {
-  const int ng = n_act / 256;
-  const size_t row_b = bulk_i8_row_bytes(n_act);
-  const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(ng);
-  constexpr size_t kWg = 64;
-  const size_t global = ((total + kWg - 1) / kWg) * kWg;
-  return q.parallel_for<NemoBulkArDeqSumK>(sycl::nd_range<1>(global, kWg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-    const size_t idx = it.get_global_id(0);
-    if (idx >= total)
-      return;
-    const size_t row = idx / static_cast<size_t>(ng);
-    const int g = static_cast<int>(idx % static_cast<size_t>(ng));
-    const uint8_t *ro = own + row * row_b;
-    const uint8_t *rp = peer + row * row_b;
-    const esimd::simd<bf16, 8> so_b =
-        esimd::block_load<bf16, 8>(reinterpret_cast<const bf16 *>(ro + static_cast<size_t>(n_act) + static_cast<size_t>(g) * 16u));
-    const esimd::simd<bf16, 8> sp_b =
-        esimd::block_load<bf16, 8>(reinterpret_cast<const bf16 *>(rp + static_cast<size_t>(n_act) + static_cast<size_t>(g) * 16u));
-    esimd::simd<uint8_t, 256> co256 = esimd::block_load<uint8_t, 256>(ro + static_cast<size_t>(g) * 256u);
-    esimd::simd<uint8_t, 256> cp256 = esimd::block_load<uint8_t, 256>(rp + static_cast<size_t>(g) * 256u);
-    bf16 *dst = out + row * static_cast<size_t>(stride) + static_cast<size_t>(dst_col_off) + static_cast<size_t>(g) * 256u;
-#pragma unroll
-    for (int half = 0; half < 2; ++half) {
-      esimd::simd<bf16, 128> ob128;
-#pragma unroll
-      for (int sub = 0; sub < 4; ++sub) {
-        const int b = half * 4 + sub;
-        const esimd::simd<uint8_t, 32> co = co256.template select<32, 1>(b * 32);
-        const esimd::simd<uint8_t, 32> cp = cp256.template select<32, 1>(b * 32);
-        const esimd::simd<float, 32> fo = esimd::convert<float>(esimd::convert<int>(co) - 127) * static_cast<float>(so_b[b]);
-        const esimd::simd<float, 32> fp = esimd::convert<float>(esimd::convert<int>(cp) - 127) * static_cast<float>(sp_b[b]);
-        ob128.template select<32, 1>(sub * 32) = esimd::simd<bf16, 32>(fo + fp);
-      }
-      esimd::block_store<bf16, 128>(dst + static_cast<size_t>(half) * 128u, ob128);
-    }
-  });
-}
-
 // Zero-cast dense matmul dispatch (all callers supply bf16 input directly!)
 void run_mat_bf16(CardState &cs, const MatW &w, const bf16 *a, float *y, int rows, bool prefill,
                   bool allow_stream = true) {
@@ -5677,11 +4276,6 @@ void run_mat_bf16(CardState &cs, const MatW &w, const bf16 *a, float *y, int row
       kernels::pf_dense(q, rows, dw, a, w.k, {y, nullptr, w.np}, &a8);
     } else {
       kernels::pf_dense(q, rows, dw, a, w.k, {y, nullptr, w.np}, nullptr);
-    }
-  } else if (rows > kernels::kMaxShape) {
-    for (int r0 = 0; r0 < rows; r0 += 1024) {
-      const int chunk = std::min(1024, rows - r0);
-      kernels::dense_prompt_gemm(q, chunk, a + size_t(r0) * w.k, dw, y + size_t(r0) * w.np);
     }
   } else {
     int ks = 0;
@@ -5701,25 +4295,7 @@ void run_mat_bf16(CardState &cs, const MatW &w, const bf16 *a, float *y, int row
   }
 }
 
-void run_mat_bf16_sqrelu(CardState &cs, const MatW &w, const bf16 *a, bf16 *y_bf16, int rows) {
-  auto &q = *cs.q;
-  kernels::DenseWeights dw{w.data, w.scale, w.i8 ? kernels::DenseKind::i8 : kernels::DenseKind::bf16, w.np, w.k};
-  int ks = 0;
-  if (cs.dense_stream)
-    dw.l2 = kernels::DenseL2::stream;
-  if (cs.dense_min_items > 0) {
-    const int tiles = w.np / 16;
-    const int groups = std::max(1, w.k / 128);
-    const int max_ks = std::min(16, cs.dense_min_items >= 4096 ? groups : std::max(1, groups / 2));
-    ks = 1;
-    while (ks * 2 <= max_ks && tiles * ks < cs.dense_min_items)
-      ks *= 2;
-  }
-  kernels::dense_gemm_sqrelu_bf16(q, rows, a, dw, y_bf16, ks);
-}
-
-// ---------- Main Unified TP2/EP2 & TP4/EP4 Master v1.4.3 StepModel ----------
-class TpModel final : public TpStepModel {
+class ModelImpl final : public Model {
   using StepExec =
       sycl::ext::oneapi::experimental::command_graph<sycl::ext::oneapi::experimental::graph_state::executable>;
   struct GraphEntry {
@@ -5740,14 +4316,6 @@ class TpModel final : public TpStepModel {
     std::vector<std::vector<uint8_t>> dflash_ring; // [C] optional DFlash context ring
   };
 
-  struct SpillEntry {
-    uint64_t key = 0;
-    size_t bytes = 0;
-    int pos = 0;
-    std::vector<uint8_t> ram; // populated in RAM mode
-    std::string path;         // populated in NVMe mode
-  };
-
   int C_ = 2;
   int ctx_ = 0;
   int num_slots_ = 1;
@@ -5756,46 +4324,27 @@ class TpModel final : public TpStepModel {
   int chunk_ = 4096;
   int vpc_ = 0;
   int max_head_rows_ = 16;
-  arch::nemochonk::KvMode kv_mode_ = arch::nemochonk::KvMode::int8_v4;
-  bool is_pack_ = false;
+  KvMode kv_mode_ = KvMode::int8_v4;
   bool graphs_on_ = false;
   bool graphs_logged_ = false;
-  bool use_mxfp4_ = false;
-  bool mxfp4_fallback_ = true;
-  bool router_bf16_ = false;
   bool prof_ = false;
   bool dec_prof_ = false;
   bool in_graph_ = false;
   bool wire_i8_ = true;
   bool wire_bf16_ = true;
-  bool bulk_ar_on_ = false;
-  bool bulk_bcs_on_ = false;
-  bool overlap_ar_on_ = false;
-  int bulk_max_rows_ = 0;
-  int bulk_lanes_ = 4;
-  uint32_t bulk_use_ = 0;
+  uint32_t split_seq_ = 0;
+  int split_rows_ = 0;  // the most rows a split sum takes (0: none)
   bool expert_a8_ = true;
   bool copy_lookup_ = false;
   int copy_max_rows_ = 16;
-  bool gpu_sample_on_ = true;
   bool dsa_xmx_ = true;
   bool gdp_xmx_ = true;
-  bool iq_xmx_on_ = true;
   bool dflash_head_w4_ = false;
   int ep_decode_max_rows_ = 4;
   bool ep_verify_small_ = true;
   int ep_verify_min_rows_ = 2;
   bool has_mtp_ = false;
   int depth_ = 0;
-  double draft_time_ = 0.0;
-  std::atomic<int> mxfp4_tensors_{0};
-  std::atomic<int> i4_tensors_{0};
-  std::atomic<int> iq_tensors_{0};
-  std::atomic<int> iq2xxs_tensors_{0};
-  std::atomic<int> iq2s_tensors_{0};
-  std::atomic<int> iq3s_tensors_{0};
-  bool is_iq_pack_ = false;
-  bool is_mixed_pack_ = false;
 
   struct ProfAccum {
     int steps = 0;
@@ -5841,18 +4390,14 @@ class TpModel final : public TpStepModel {
     fflush(stderr);
   }
 
-  std::unique_ptr<l0::Loader> loader_;
-  std::unique_ptr<Fabric> fab_;
-  std::unique_ptr<MappedFile> base_;
+  const l0::Loader *loader_ = nullptr;
+  Fabric *fab_ = nullptr;
   std::vector<uint16_t> emb_table_owned_;
   const uint16_t *emb_table_ = nullptr;
-  const arch::nemochonk::PixtralVisionStore *vision_store_ = nullptr;
   uint16_t *emb_host_pinned_ = nullptr; // Fabric host-pinned [batch_][kDim]
   int32_t *pos_host_pinned_ = nullptr;  // Fabric host-pinned [4]
   std::deque<CardState> cs_;
   std::unique_ptr<arch::HeadCands> cands_;
-  std::unique_ptr<sycl::queue> vision_q_;
-  TpGpuSampler gpu_sampler_;
 
   // Multi-slot + verify state
   std::vector<int> slot_pos_;
@@ -5861,9 +4406,6 @@ class TpModel final : public TpStepModel {
   int last_rows_ = 0;
   bool logits_ready_ = false;
   int winners_ready_rows_ = 0;
-  int cached_picks_rows_ = 0;
-  std::array<int32_t, GpuSampler::kMaxRows> cached_picks_{};
-  std::array<float, GpuSampler::kMaxRows> cached_rmax_{};
   int verifying_ = 0;
   int verify_slot_ = 0;
   bool verify_multi_ = false;
@@ -5871,17 +4413,11 @@ class TpModel final : public TpStepModel {
   std::vector<int> verify_seg_row0_;
   std::vector<int> verify_seg_rows_;
   int verify_tape_rows_ = 0;
-  int multi_draft_cap_ = arch::nemochonk::kMaxMultiVerifyRows;
+  int multi_draft_cap_ = kMaxMultiVerifyRows;
   bool verify_used_host_tape_ = false;
   std::vector<int32_t> verify_inputs_;
   std::vector<std::vector<float>> copy_snap_gdp_; // [C] host backup for rows > verify_tape_rows_ verify
   std::vector<std::vector<float>> copy_snap_mtp_hist_;
-
-  // Teacher-forcing hidden-state capture (target_layer_ids = [4, 12, 20, 28, 36])
-  static constexpr std::array<int, 5> kDefaultTapLayers = {4, 12, 20, 28, 36};
-  std::array<int, 40> cap_tap_of_{};
-  bool cap_on_ = false;
-  int cap_rows_ = 0;
 
   // Optional 5-layer dense DBlaze-2 / DFlash-2 drafter
   std::unique_ptr<arch::DFlash> dflash_;
@@ -5896,26 +4432,11 @@ class TpModel final : public TpStepModel {
   std::array<uint32_t, kMaxTreeVerifyRows> tree_mask_h_{};
   std::array<int, kMaxTreeVerifyRows> tree_depth_h_{};
   uint32_t dflash_pf_par_ = 0;
-  double dflash_ms_total_ = 0.0;
-  int dflash_passes_ = 0;
   uint32_t parity_ = 0;
   std::map<GraphKey, GraphEntry> graphs_;
   std::map<MultiGraphKey, GraphEntry> multi_graphs_;
   bool multi_graphs_on_ = true;
   std::vector<Snapshot> snaps_;
-
-  // Tier-2 RAM / NVMe spill state
-  bool spill_on_ = false;
-  bool spill_ram_on_ = false;
-  std::string spill_dir_;
-  std::string model_dir_; // names the pack in spill_tag_ (PR #82)
-  uint64_t spill_cap_ = 0;
-  uint64_t spill_used_ = 0;
-  uint64_t spill_evict_ = 0;
-  uint64_t spill_next_key_ = 1;
-  uint64_t spill_tag_ = 0x4E454D4F54503031ull;
-  std::list<uint64_t> spill_lru_;
-  std::unordered_map<uint64_t, std::pair<SpillEntry, std::list<uint64_t>::iterator>> spill_map_;
 
   // ---------- Sizing helpers ----------
   size_t gdp_ch_per_card() const {
@@ -5927,9 +4448,9 @@ class TpModel final : public TpStepModel {
   size_t gdp_snap_floats_per_card() const { return 32 * (gdp_hist_floats_per_card() + gdp_state_floats_per_card()); }
 
   size_t kv_bytes_per_layer_per_tok() const {
-    if (kv_mode_ == arch::nemochonk::KvMode::int4)
+    if (kv_mode_ == KvMode::int4)
       return 128 + 128 + 4 * sizeof(bf16) + 4 * sizeof(bf16) + kIdxDim; // 400 B (K4+V4+ks+vs+FP8 idx)
-    if (kv_mode_ == arch::nemochonk::KvMode::int8_v4)
+    if (kv_mode_ == KvMode::int8_v4)
       return kDsaDim + 128 + sizeof(float) + 8 * sizeof(bf16) + kIdxDim * sizeof(sycl::half); // 660 B
     return kDsaDim * sizeof(sycl::half) * 2 + kIdxDim * sizeof(sycl::half); // 1280 B
   }
@@ -5942,12 +4463,8 @@ class TpModel final : public TpStepModel {
     ensure(rows >= 0 && rows <= batch_, "stage_tokens_host rows exceed batch_");
     for (int i = 0; i < rows; ++i) {
       const int32_t tok = tokens[i];
-      if (tok >= kVocab && vision_store_) {
-        std::memcpy(emb_host_pinned_ + size_t(i) * kDim, vision_store_->row_ptr(tok - kVocab), kDim * sizeof(uint16_t));
-      } else {
-        ensure(unsigned(tok) < unsigned(kVocab), "token outside vocab");
-        std::memcpy(emb_host_pinned_ + size_t(i) * kDim, emb_table_ + size_t(tok) * kDim, kDim * sizeof(uint16_t));
-      }
+      ensure(unsigned(tok) < unsigned(kVocab), "token outside vocab");
+      std::memcpy(emb_host_pinned_ + size_t(i) * kDim, emb_table_ + size_t(tok) * kDim, kDim * sizeof(uint16_t));
     }
   }
 
@@ -5970,8 +4487,8 @@ class TpModel final : public TpStepModel {
       for (size_t i = 0; i < S.blocks.size(); ++i) {
         auto &b = S.blocks[i];
         if (!b.is_dsa) {
-          b.gdp_hist_tape = sycl::aligned_alloc_device<float>(256, size_t(max_rows) * hsz, *S.q);
-          b.gdp_state_tape = sycl::aligned_alloc_device<float>(256, size_t(max_rows) * ssz, *S.q);
+          b.gdp_hist_tape = static_cast<float *>(fab_->alloc(static_cast<size_t>(c), size_t(max_rows) * hsz * sizeof(float)));
+          b.gdp_state_tape = static_cast<float *>(fab_->alloc(static_cast<size_t>(c), size_t(max_rows) * ssz * sizeof(float)));
           ensure(b.gdp_hist_tape && b.gdp_state_tape, "verify tape allocation failed");
           ensure((reinterpret_cast<uintptr_t>(b.gdp_history) % 16) == 0 &&
                      (reinterpret_cast<uintptr_t>(b.gdp_state) % 16) == 0 &&
@@ -5988,10 +4505,10 @@ class TpModel final : public TpStepModel {
       }
       const size_t nl = h_ptrs.size();
       if (nl > 0) {
-        S.gdp_hist_ptrs_d = sycl::malloc_device<float *>(nl, *S.q);
-        S.gdp_state_ptrs_d = sycl::malloc_device<float *>(nl, *S.q);
-        S.gdp_hist_tape_ptrs_d = sycl::malloc_device<float *>(nl, *S.q);
-        S.gdp_state_tape_ptrs_d = sycl::malloc_device<float *>(nl, *S.q);
+        S.gdp_hist_ptrs_d = static_cast<float **>(fab_->alloc(static_cast<size_t>(c), nl * sizeof(float *)));
+        S.gdp_state_ptrs_d = static_cast<float **>(fab_->alloc(static_cast<size_t>(c), nl * sizeof(float *)));
+        S.gdp_hist_tape_ptrs_d = static_cast<float **>(fab_->alloc(static_cast<size_t>(c), nl * sizeof(float *)));
+        S.gdp_state_tape_ptrs_d = static_cast<float **>(fab_->alloc(static_cast<size_t>(c), nl * sizeof(float *)));
         ensure(S.gdp_hist_ptrs_d && S.gdp_state_ptrs_d && S.gdp_hist_tape_ptrs_d && S.gdp_state_tape_ptrs_d,
                "rollback ptr table alloc failed");
         S.tape_owned.push_back(S.gdp_hist_ptrs_d);
@@ -6015,14 +4532,6 @@ class TpModel final : public TpStepModel {
   }
 
   void capture_block_taps(int blk_id, int rows, bool prefill) {
-    if (cap_on_) {
-      ensure(rows <= batch_, "capture rows exceed batch_");
-      const int tj = cap_tap_of_[static_cast<size_t>(blk_id)];
-      if (tj >= 0) {
-        auto &S0 = cs_[0];
-        k_capture_stream_mean(*S0.q, S0.streams, S0.cap_taps_d, rows, 5 * kDim, tj * kDim, 0, kDim);
-      }
-    }
     if (dflash_) {
       const int fj = dflash_feat_of_[static_cast<size_t>(blk_id)];
       if (fj >= 0) {
@@ -6049,13 +4558,13 @@ class TpModel final : public TpStepModel {
       q0.memcpy(dst.data() + off, src, bytes);
       off += bytes;
     };
-    if (kv_mode_ == arch::nemochonk::KvMode::int4) {
+    if (kv_mode_ == KvMode::int4) {
       pull(b.int4_kv.keys + base * 128, size_t(ntok) * 128);
       pull(b.int4_kv.values + base * 128, size_t(ntok) * 128);
       pull(b.int4_kv.ks + base * 4, size_t(ntok) * 4 * sizeof(bf16));
       pull(b.int4_kv.vs + base * 4, size_t(ntok) * 4 * sizeof(bf16));
       pull(b.index_keys_fp8 + base * kIdxDim, size_t(ntok) * kIdxDim);
-    } else if (kv_mode_ == arch::nemochonk::KvMode::int8_v4) {
+    } else if (kv_mode_ == KvMode::int8_v4) {
       pull(b.packed_kv.keys + base * kDsaDim, size_t(ntok) * kDsaDim);
       pull(b.packed_kv.values + base * 128, size_t(ntok) * 128);
       pull(b.packed_kv.ks + base, size_t(ntok) * sizeof(float));
@@ -6075,13 +4584,13 @@ class TpModel final : public TpStepModel {
       q.memcpy(dst, src + off, bytes);
       off += bytes;
     };
-    if (kv_mode_ == arch::nemochonk::KvMode::int4) {
+    if (kv_mode_ == KvMode::int4) {
       push(b.int4_kv.keys + base * 128, size_t(ntok) * 128);
       push(b.int4_kv.values + base * 128, size_t(ntok) * 128);
       push(b.int4_kv.ks + base * 4, size_t(ntok) * 4 * sizeof(bf16));
       push(b.int4_kv.vs + base * 4, size_t(ntok) * 4 * sizeof(bf16));
       push(b.index_keys_fp8 + base * kIdxDim, size_t(ntok) * kIdxDim);
-    } else if (kv_mode_ == arch::nemochonk::KvMode::int8_v4) {
+    } else if (kv_mode_ == KvMode::int8_v4) {
       push(b.packed_kv.keys + base * kDsaDim, size_t(ntok) * kDsaDim);
       push(b.packed_kv.values + base * 128, size_t(ntok) * 128);
       push(b.packed_kv.ks + base, size_t(ntok) * sizeof(float));
@@ -6097,13 +4606,13 @@ class TpModel final : public TpStepModel {
   void dsa_kv_copy_d2d(TpBlock &b, sycl::queue &q, int dst_slot, int src_slot, int ntok) const {
     if (ntok <= 0 || dst_slot == src_slot) return;
     const size_t db = size_t(dst_slot) * ctx_, sb = size_t(src_slot) * ctx_;
-    if (kv_mode_ == arch::nemochonk::KvMode::int4) {
+    if (kv_mode_ == KvMode::int4) {
       q.memcpy(b.int4_kv.keys + db * 128, b.int4_kv.keys + sb * 128, size_t(ntok) * 128);
       q.memcpy(b.int4_kv.values + db * 128, b.int4_kv.values + sb * 128, size_t(ntok) * 128);
       q.memcpy(b.int4_kv.ks + db * 4, b.int4_kv.ks + sb * 4, size_t(ntok) * 4 * sizeof(bf16));
       q.memcpy(b.int4_kv.vs + db * 4, b.int4_kv.vs + sb * 4, size_t(ntok) * 4 * sizeof(bf16));
       q.memcpy(b.index_keys_fp8 + db * kIdxDim, b.index_keys_fp8 + sb * kIdxDim, size_t(ntok) * kIdxDim);
-    } else if (kv_mode_ == arch::nemochonk::KvMode::int8_v4) {
+    } else if (kv_mode_ == KvMode::int8_v4) {
       q.memcpy(b.packed_kv.keys + db * kDsaDim, b.packed_kv.keys + sb * kDsaDim, size_t(ntok) * kDsaDim);
       q.memcpy(b.packed_kv.values + db * 128, b.packed_kv.values + sb * 128, size_t(ntok) * 128);
       q.memcpy(b.packed_kv.ks + db, b.packed_kv.ks + sb, size_t(ntok) * sizeof(float));
@@ -6116,90 +4625,26 @@ class TpModel final : public TpStepModel {
     }
   }
 
-  struct BulkArHandle {
-    int par = 0;
-    uint32_t val = 0;
-    int rows = 0;
-    int n_act = 0;
-    int lanes = 1;
-  };
+  // Prompt sums of this many rows and more go by the split sum's copies, fewer by the mailbox.
+  static constexpr int kSplitMinRows = 256;
 
-  BulkArHandle bulk_ar_start_tp2(const float *src0, const float *src1, int rows, int src_stride, int n_act,
-                                 int max_lanes = 1) {
-    const float *srcs[2] = {src0, src1};
-    const size_t row_b = bulk_i8_row_bytes(n_act);
-    const int L = (rows >= 512) ? std::min(max_lanes, kBulkMaxLanes) : 1;
-    const uint32_t use = bulk_use_++;
-    const int par = static_cast<int>(use & 1u);
-    const uint32_t val = (use % 4094u) + 1u;
-    for (int t = 0; t < L; ++t) {
-      const int sr0 = (rows * t) / L;
-      const int sm = (rows * (t + 1)) / L - sr0;
-      if (sm <= 0)
-        continue;
-      for (int c = 0; c < 2; ++c) {
-        auto &S = cs_[static_cast<size_t>(c)];
-        auto &P = cs_[static_cast<size_t>(c ^ 1)];
-        const size_t off = size_t(sr0) * row_b;
-        const size_t bytes = size_t(sm) * row_b;
-        if (bulk_bcs_on_ && S.bcs_list) {
-          sycl::event eq = k_bulk_ar_quant(*S.q, srcs[c] + size_t(sr0) * src_stride, sm, src_stride, n_act,
-                                           S.bulk_send[par] + off, nullptr);
-          S.bulk_q_ev[par][t] = eq;
-          ze_event_handle_t ev_q = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(eq);
-          ze_event_handle_t mid = S.bcs_mid_ev[par][t];
-          ze_event_handle_t done = S.bcs_done_ev[par][t];
-          zeCommandListAppendMemoryCopy(S.bcs_list, P.bulk_recv[par] + off, S.bulk_send[par] + off, bytes, mid, 1, &ev_q);
-          zeCommandListAppendMemoryCopy(S.bcs_list, P.bulk_flags + size_t(par * kBulkMaxLanes + t) * 4u,
-                                        S.bulk_tab + size_t(val) * 4u, 16, done, 1, &mid);
-          zeCommandListAppendBarrier(S.bcs_list, nullptr, 1, &done);
-          zeCommandListAppendEventReset(S.bcs_list, mid);
-          zeCommandListAppendEventReset(S.bcs_list, done);
-          zeCommandListAppendBarrier(S.bcs_list, nullptr, 0, nullptr);
-        } else {
-          const sycl::event *dep = (t == 0 && S.bulk_have_last) ? &S.bulk_ev_last : nullptr;
-          sycl::event eq = k_bulk_ar_quant(*S.q, srcs[c] + size_t(sr0) * src_stride, sm, src_stride, n_act,
-                                           S.bulk_send[par] + off, dep);
-          S.bulk_ev_last = S.bulk_side->memcpy(P.bulk_recv[par] + off, S.bulk_send[par] + off, bytes, eq);
-          S.bulk_side->memcpy(P.bulk_flags + size_t(par * kBulkMaxLanes + t) * 4u, S.bulk_tab + size_t(val) * 4u, 16);
-          S.bulk_have_last = true;
-        }
-      }
-    }
-    return BulkArHandle{par, val, rows, n_act, L};
-  }
-
-  void bulk_ar_finish_tp2(const BulkArHandle &h, bf16 *dst0, bf16 *dst1, int dst_stride, int dst_col_off = 0) {
-    bf16 *dsts[2] = {dst0, dst1};
-    const size_t row_b = bulk_i8_row_bytes(h.n_act);
-    for (int t = 0; t < h.lanes; ++t) {
-      const int sr0 = (h.rows * t) / h.lanes;
-      const int sm = (h.rows * (t + 1)) / h.lanes - sr0;
-      if (sm <= 0)
-        continue;
-      for (int c = 0; c < 2; ++c) {
-        auto &S = cs_[static_cast<size_t>(c)];
-        k_bulk_ar_wait(*S.q, S.bulk_flags + size_t(h.par * kBulkMaxLanes + t) * 4u, h.val, S.wire_err);
-        k_bulk_ar_deq_sum(*S.q, S.bulk_send[h.par] + size_t(sr0) * row_b, S.bulk_recv[h.par] + size_t(sr0) * row_b, sm,
-                          dst_stride, h.n_act, dsts[c] + size_t(sr0) * dst_stride, dst_col_off);
-      }
-    }
-  }
-
-  // ---------- Collective AllReduce ----------
+  // ar_out = the sum of every card's part, [rows][n]
   void allreduce(int rows, int n) {
     if (C_ == 1) {
       k_cast_f32_to_bf16(*cs_[0].q, cs_[0].part, cs_[0].ar_out, size_t(rows) * n);
       return;
     }
-    if (bulk_ar_on_ && C_ == 2 && wire_i8_ && rows >= 256 && (n % 256 == 0)) {
-      const int n_act = (n == kMoeArN) ? kBulkActiveMoeN : n;
-      for (int r0 = 0; r0 < rows; r0 += bulk_max_rows_) {
-        const int m = std::min(bulk_max_rows_, rows - r0);
-        const BulkArHandle h =
-            bulk_ar_start_tp2(cs_[0].part + size_t(r0) * n, cs_[1].part + size_t(r0) * n, m, n, n_act, bulk_lanes_);
-        bulk_ar_finish_tp2(h, cs_[0].ar_out + size_t(r0) * n, cs_[1].ar_out + size_t(r0) * n, n, 0);
+    if (rows >= kSplitMinRows && split_rows_ >= rows) {
+      sycl::queue *q[kernels::kWireCardsMax], *side[kernels::kWireCardsMax];
+      const float *part[kernels::kWireCardsMax];
+      bf16 *out[kernels::kWireCardsMax];
+      kernels::PairSplit sp[kernels::kWireCardsMax];
+      for (int c = 0; c < C_; ++c) {
+        auto &S = cs_[static_cast<size_t>(c)];
+        q[c] = S.q, side[c] = &*S.side, part[c] = S.part, out[c] = S.ar_out, sp[c] = S.split;
       }
+      split_seq_ = kernels::pair_split_next_seq(split_seq_);
+      kernels::pair_split_rows(q, rows, n, part, out, sp, split_seq_, nullptr, side);
       return;
     }
     const int kChunk = kernels::kPairRows;
@@ -6227,17 +4672,17 @@ class TpModel final : public TpStepModel {
     if (tp_prof) { q.wait_and_throw(); double t1 = prof_now_ms(); prof_acc_.dsa_proj += t1 - pt0; pt0 = t1; }
 
     const int32_t *pd = graph_mode ? S.pos_d : nullptr;
-    if (kv_mode_ == arch::nemochonk::KvMode::int4) {
+    if (kv_mode_ == KvMode::int4) {
       k_int4_kv_append_d(q, b.int4_kv.slice(base_off), S.dsa_k, S.dsa_v, pd, pos, rows);
       k_wht64_vecs(q, S.dsa_q, rows * lh); // orthogonal WHT-64 on Q matches rotated K!
-    } else if (kv_mode_ == arch::nemochonk::KvMode::int8_v4) {
+    } else if (kv_mode_ == KvMode::int8_v4) {
       k_packed_kv_append_d(q, b.packed_kv.slice(base_off), S.dsa_k, S.dsa_v, pd, pos, rows);
     } else {
       k_half_kv_append_d(q, b.half_kv.slice(base_off), S.dsa_k, S.dsa_v, pd, pos, rows);
     }
 
     run_mat_bf16(S, b.idx_k, S.x_bf16, S.dsa_idx_k, rows, prefill);
-    if (kv_mode_ == arch::nemochonk::KvMode::int4) {
+    if (kv_mode_ == KvMode::int4) {
       k_layer_norm_fp8_d(q, S.dsa_idx_k, b.idx_k_norm_w, b.idx_k_norm_b, b.index_keys_fp8, pd,
                          base_off + (graph_mode ? 0 : size_t(pos)), rows);
     } else {
@@ -6249,7 +4694,7 @@ class TpModel final : public TpStepModel {
     const uint32_t *tmask_d = tree_mode ? S.tree_mask_d : nullptr;
     auto dispatch_attend = [&](const float *qptr, const int32_t *sel, const int32_t *pos_ptr, int pos_val, int segs,
                                int n_rows, bf16 *res_ptr, const uint32_t *tm, int row_off) {
-      if (kv_mode_ == arch::nemochonk::KvMode::int4) {
+      if (kv_mode_ == KvMode::int4) {
         static const bool use_dsa_dec_esimd = env_flag("XEN_NEMO_DSA_DEC_ESIMD", true);
         static const bool use_dsa_dec_bf16 = env_flag("XEN_NEMO_DSA_DEC_BF16", false);
         static const int dsa_dec_nsplit_env = env_int("XEN_NEMO_DSA_DEC_NSPLIT", 0, 0, kDsaTop / kDsaSeg);
@@ -6280,7 +4725,7 @@ class TpModel final : public TpStepModel {
         } else {
           k_attend_heads_bf16_d<4, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr, tm, row_off);
         }
-      } else if (kv_mode_ == arch::nemochonk::KvMode::int8_v4) {
+      } else if (kv_mode_ == KvMode::int8_v4) {
         auto kv = b.packed_kv.slice(base_off);
         if (C_ == 1) {
           k_attend_heads_bf16_d<16, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr, tm, row_off);
@@ -6324,7 +4769,7 @@ class TpModel final : public TpStepModel {
 
     auto run_scores = [&](const float *iq, const float *hw, const int32_t *pos_ptr, int pos_val, int bmax, int n_rows,
                           const uint32_t *tm, int row_off) {
-      if (kv_mode_ == arch::nemochonk::KvMode::int4) {
+      if (kv_mode_ == KvMode::int4) {
         static const bool use_idx_dec_128 = env_flag("XEN_NEMO_DSA_IDX_DEC_128", true);
         if (use_idx_dec_128 && !prefill && n_rows <= 16) {
           kernels::nemo_dsa::index_scores_fp8_dec_128(q, iq, b.index_keys_fp8 + base_off * kIdxDim, hw, S.dsa_ranks,
@@ -6375,13 +4820,13 @@ class TpModel final : public TpStepModel {
       const int bm_stride = (ctx_ + 15) / 16;
       kernels::nemo_dsa::KvView kv_view{};
       kv_view.base_off = base_off;
-      if (kv_mode_ == arch::nemochonk::KvMode::int4) {
+      if (kv_mode_ == KvMode::int4) {
         kv_view.kind = kernels::nemo_dsa::KvKind::int4;
         kv_view.keys = b.int4_kv.keys;
         kv_view.values = b.int4_kv.values;
         kv_view.ks = b.int4_kv.ks;
         kv_view.vs = b.int4_kv.vs;
-      } else if (kv_mode_ == arch::nemochonk::KvMode::int8_v4) {
+      } else if (kv_mode_ == KvMode::int8_v4) {
         kv_view.kind = kernels::nemo_dsa::KvKind::int8_v4;
         kv_view.keys = b.packed_kv.keys;
         kv_view.values = b.packed_kv.values;
@@ -6401,7 +4846,7 @@ class TpModel final : public TpStepModel {
         static const bool use_sel_128 = env_flag("XEN_NEMO_SEL_128", true);
         static const int dsa_s8_nsplit = env_int("XEN_NEMO_DSA_NSPLIT", 2, 1, kDsaTop / kDsaSeg);
         if (sparse) {
-          if (kv_mode_ == arch::nemochonk::KvMode::int4) {
+          if (kv_mode_ == KvMode::int4) {
             if (use_idx_128)
               kernels::nemo_dsa::index_scores_fp8_128(q, S.dsa_idx_q + size_t(r) * kIdxHeads * kIdxDim,
                                                       b.index_keys_fp8 + base_off * kIdxDim,
@@ -6427,7 +4872,7 @@ class TpModel final : public TpStepModel {
         const int max_cnt = sparse ? kDsaTop : (start + n);
         const int nsplit = (max_cnt >= 512) ? ((n >= 256) ? 1 : (n >= 32) ? 4 : 8) : 1;
         static const bool use_dsa_s8 = env_flag("XEN_NEMO_DSA_S8", true);
-        if (use_dsa_s8 && kv_mode_ == arch::nemochonk::KvMode::int4) {
+        if (use_dsa_s8 && kv_mode_ == KvMode::int4) {
           const int s8_sp = (max_cnt >= 512) ? ((n >= 128) ? dsa_s8_nsplit : (n >= 32) ? 4 : 8) : 1;
           kernels::nemo_dsa::attend_i4_s8_128(q, S.dsa_q + size_t(r) * lh * kDsaDim, kv_view,
                                               sparse ? S.dsa_sel : nullptr, start, lh, n, s8_sp, S.dsa_partials,
@@ -6478,7 +4923,7 @@ class TpModel final : public TpStepModel {
     run_mat_bf16(S, b.attn_v, S.x_bf16, S.dsa_v, rows, false);
     run_mat_bf16(S, b.idx_k, S.x_bf16, S.dsa_idx_k, rows, false);
 
-    if (kv_mode_ == arch::nemochonk::KvMode::int4)
+    if (kv_mode_ == KvMode::int4)
       k_wht64_vecs(q, S.dsa_q, rows * lh);
 
     bool any_sparse = graph_mode ? (sparse_mask != 0) : false;
@@ -6512,14 +4957,14 @@ class TpModel final : public TpStepModel {
 
     auto dispatch_attend_seg = [&](size_t base_off, const float *qptr, const int32_t *sel, const int32_t *pos_ptr,
                                    int pos_val, int segs, int n_rows, bf16 *res_ptr) {
-      if (kv_mode_ == arch::nemochonk::KvMode::int4) {
+      if (kv_mode_ == KvMode::int4) {
         auto kv = b.int4_kv.slice(base_off);
         if (C_ == 1) k_attend_heads_bf16_d<16, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
         else if (C_ == 2) {
           if (n_rows == 1) k_attend_heads_bf16_d<8, 8>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
           else k_attend_heads_bf16_d<8, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
         } else k_attend_heads_bf16_d<4, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
-      } else if (kv_mode_ == arch::nemochonk::KvMode::int8_v4) {
+      } else if (kv_mode_ == KvMode::int8_v4) {
         auto kv = b.packed_kv.slice(base_off);
         if (C_ == 1) k_attend_heads_bf16_d<16, 4>(q, qptr, kv, sel, pos_ptr, pos_val, segs, n_rows, S.dsa_partials, res_ptr);
         else if (C_ == 2) {
@@ -6541,12 +4986,12 @@ class TpModel final : public TpStepModel {
       const int p0 = smap.pos[r0];
       const size_t base_off = size_t(sl) * ctx_;
       const int32_t *pd = graph_mode ? (S.pos_d + sg) : nullptr;
-      if (kv_mode_ == arch::nemochonk::KvMode::int4) {
+      if (kv_mode_ == KvMode::int4) {
         k_int4_kv_append_d(q, b.int4_kv.slice(base_off), S.dsa_k + size_t(r0) * kDsaDim,
                            S.dsa_v + size_t(r0) * kDsaDim, pd, p0, sr);
         k_layer_norm_fp8_d(q, S.dsa_idx_k + size_t(r0) * kIdxDim, b.idx_k_norm_w, b.idx_k_norm_b, b.index_keys_fp8,
                            pd, base_off + (graph_mode ? 0 : size_t(p0)), sr);
-      } else if (kv_mode_ == arch::nemochonk::KvMode::int8_v4) {
+      } else if (kv_mode_ == KvMode::int8_v4) {
         k_packed_kv_append_d(q, b.packed_kv.slice(base_off), S.dsa_k + size_t(r0) * kDsaDim,
                              S.dsa_v + size_t(r0) * kDsaDim, pd, p0, sr);
         k_layer_norm_d<kIdxDim>(q, S.dsa_idx_k + size_t(r0) * kIdxDim, b.idx_k_norm_w, b.idx_k_norm_b,
@@ -6563,7 +5008,7 @@ class TpModel final : public TpStepModel {
         const float *qptr = S.dsa_q + size_t(r0) * lh * kDsaDim;
         bf16 *res_ptr = S.dsa_res_bf16 + size_t(r0) * lh * kDsaDim;
         if (seg_sparse) {
-          if (kv_mode_ == arch::nemochonk::KvMode::int4) {
+          if (kv_mode_ == KvMode::int4) {
             k_index_scores_fp8_d(q, S.dsa_idx_q + size_t(r0) * kIdxHeads * kIdxDim,
                                  b.index_keys_fp8 + base_off * kIdxDim, S.dsa_hw + size_t(r0) * kIdxHeads,
                                  S.dsa_ranks, pd, 0, idx_bucket, sr, ctx_);
@@ -6585,7 +5030,7 @@ class TpModel final : public TpStepModel {
                                : std::min({dsa_tile_, sr - j, kDsaSeg - start % kDsaSeg});
           const int row_base = r0 + j;
           if (sparse) {
-            if (kv_mode_ == arch::nemochonk::KvMode::int4) {
+            if (kv_mode_ == KvMode::int4) {
               k_index_scores_fp8_d(q, S.dsa_idx_q + size_t(row_base) * kIdxHeads * kIdxDim,
                                    b.index_keys_fp8 + base_off * kIdxDim, S.dsa_hw + size_t(row_base) * kIdxHeads,
                                    S.dsa_ranks, nullptr, start, 0, n, ctx_);
@@ -6708,6 +5153,62 @@ class TpModel final : public TpStepModel {
     }
   }
 
+  // The routed experts of a block, from the router's row (S.skip_bf16) to every route's latent output (S.exp_val):
+  // routes, the latent projection, then up and down over this card's experts [e0, e0 + ne).
+  void run_routed_experts(CardState &S, TpBlock &b, int rows, bool prefill) {
+    auto &q = *S.q;
+    const int ne = kExperts / C_;
+    const int e0 = S.rank * ne;
+    const bool tp_prof = prof_ && (prefill || dec_prof_) && !in_graph_ && (S.rank == 0);
+    double pt0 = tp_prof ? (q.wait_and_throw(), prof_now_ms()) : 0.0;
+    auto lap = [&](double &acc) {
+      if (!tp_prof) return;
+      q.wait_and_throw();
+      const double t1 = prof_now_ms();
+      acc += t1 - pt0;
+      pt0 = t1;
+    };
+    run_mat_bf16(S, b.router, S.skip_bf16, S.r_logits, rows, prefill);
+    const bool small_verify = ep_verify_small_ && !prefill && rows >= ep_verify_min_rows_ && rows <= 8;
+    if (small_verify)
+      k_route_top10_and_bin_small(q, S.r_logits, b.exp_bias, S.r_ids, S.r_weights, S.exp_bins, rows, e0, ne);
+    else
+      k_route_top10(q, S.r_logits, b.exp_bias, S.r_ids, S.r_weights, rows);
+    lap(prof_acc_.moe_router);
+    run_mat_bf16(S, b.ffn_latent_down, S.skip_bf16, S.z, rows, prefill);
+    lap(prof_acc_.moe_lat_dn);
+    if (small_verify) {
+      if (rows <= 4) {
+        k_ep_verify_small_mxfp4<true, 4>(q, b.exp_up, S.exp_bins, rows, ne, S.z, nullptr, S.exp_hid, nullptr);
+        lap(prof_acc_.moe_exp_up);
+        k_ep_verify_small_mxfp4<false, 4>(q, b.exp_down, S.exp_bins, rows, ne, nullptr, S.exp_hid, nullptr, S.exp_val);
+      } else {
+        k_ep_verify_small_mxfp4<true, 8>(q, b.exp_up, S.exp_bins, rows, ne, S.z, nullptr, S.exp_hid, nullptr);
+        lap(prof_acc_.moe_exp_up);
+        k_ep_verify_small_mxfp4<false, 8>(q, b.exp_down, S.exp_bins, rows, ne, nullptr, S.exp_hid, nullptr, S.exp_val);
+      }
+    } else if (rows <= ep_decode_max_rows_) {
+      k_ep_decode<true, true>(q, b.exp_up, S.r_ids, S.z, nullptr, S.exp_hid, nullptr, rows, e0, ne);
+      k_ep_decode<false, true>(q, b.exp_down, S.r_ids, nullptr, S.exp_hid, nullptr, S.exp_val, rows, e0, ne);
+    } else if (prefill && expert_a8_ && rows >= 32) {
+      k_quant_latent_g32(q, S.z, S.z_q8, S.z_sc, rows);
+      k_ep_bin_a8<64>(q, S.r_ids, S.exp_bins, S.exp_routes, rows, e0, ne);
+      k_gather_latent_a8(q, S.exp_bins, S.exp_routes, S.z_q8, S.z_sc, S.z_sorted_q8, S.z_sorted_sc, rows);
+      lap(prof_acc_.moe_bin);
+      auto *hid_q8 = reinterpret_cast<int8_t *>(S.exp_hid);
+      k_ep_mxfp4_prefill_a8_up(q, b.exp_up, S.exp_bins, rows, ne, S.z_sorted_q8, S.z_sorted_sc, hid_q8, S.exp_hid_sc);
+      lap(prof_acc_.moe_exp_up);
+      k_ep_mxfp4_prefill_a8_down(q, b.exp_down, S.exp_bins, S.exp_routes, rows, ne, hid_q8, S.exp_hid_sc, S.exp_val);
+    } else {
+      k_ep_bin_local(q, S.r_ids, S.exp_bins, rows, e0, ne);
+      lap(prof_acc_.moe_bin);
+      k_ep_call16<true, true>(q, b.exp_up, S.r_ids, S.exp_bins, rows, e0, ne, S.z, nullptr, S.exp_hid, nullptr);
+      lap(prof_acc_.moe_exp_up);
+      k_ep_call16<false, true>(q, b.exp_down, S.r_ids, S.exp_bins, rows, e0, ne, nullptr, S.exp_hid, nullptr, S.exp_val);
+    }
+    lap(prof_acc_.moe_exp_dn);
+  }
+
   void submit_card_ffn_pre(CardState &S, TpBlock &b, int rows, bool prefill) {
     auto &q = *S.q;
     if (!b.has_ffn)
@@ -6719,171 +5220,19 @@ class TpModel final : public TpStepModel {
     if (!b.is_moe) {
       double pt0 = tp_prof ? (q.wait_and_throw(), prof_now_ms()) : 0.0;
       const int hid_n = kDenseHidden / C_;
-      static const bool fuse_sqrelu = env_flag("XEN_NEMO_FUSE_SQRELU", true);
-      if (fuse_sqrelu && !prefill && rows <= 8 && (b.ffn_up.np % 16) == 0 && (b.ffn_up.k % 128) == 0) {
-        run_mat_bf16_sqrelu(S, b.ffn_up, S.x_bf16, S.ff_hid_bf16, rows);
-      } else {
-        run_mat_bf16(S, b.ffn_up, S.x_bf16, S.ff_hid, rows, prefill);
-        k_squared_relu_to_bf16(q, S.ff_hid, S.ff_hid_bf16, size_t(rows) * hid_n);
-      }
+      run_mat_bf16(S, b.ffn_up, S.x_bf16, S.ff_hid, rows, prefill);
+      k_squared_relu_to_bf16(q, S.ff_hid, S.ff_hid_bf16, size_t(rows) * hid_n);
       run_mat_bf16(S, b.ffn_down, S.ff_hid_bf16, S.part, rows, prefill);
       if (tp_prof) { q.wait_and_throw(); prof_acc_.dense_ffn += prof_now_ms() - pt0; }
       return;
     }
     double pt0 = tp_prof ? (q.wait_and_throw(), prof_now_ms()) : 0.0;
 
-    if (router_bf16_) {
-      run_mat_bf16(S, b.router_hi, S.skip_bf16, S.r_logits, rows, prefill);
-    } else if (prefill && rows >= 128 && b.has_router_gemm) {
-      const bf16 *ah = S.skip_bf16;
-      bf16 *lo_a = S.r_lo_a;
-      const float *sk = S.skip;
-      q.parallel_for(sycl::range<1>(size_t(rows) * kDim), [=](sycl::id<1> i) { lo_a[i] = bf16(sk[i] - float(ah[i])); });
-      const kernels::DenseWeights wh{b.router_hi.data, nullptr, kernels::DenseKind::bf16, kExperts, kDim};
-      const kernels::DenseWeights wl{b.router_lo.data, nullptr, kernels::DenseKind::bf16, kExperts, kDim};
-      kernels::dense_prompt_gemm(q, rows, ah, wh, S.r_logits);
-      kernels::dense_prompt_gemm(q, rows, ah, wl, S.r_tmp1);
-      kernels::dense_prompt_gemm(q, rows, lo_a, wh, S.r_tmp2);
-      float *lg = S.r_logits, *t1 = S.r_tmp1, *t2 = S.r_tmp2;
-      q.parallel_for(sycl::range<1>(size_t(rows) * kExperts), [=](sycl::id<1> i) { lg[i] += t1[i] + t2[i]; });
-    } else {
-      k_router_f32(q, S.skip, b.router_f32, S.r_logits, rows);
-    }
-    const bool use_small_verify = ep_verify_small_ && rows >= ep_verify_min_rows_ && rows <= 8 &&
-                                  b.exp_up.iq_fmt == 0 && b.exp_down.iq_fmt == 0 && b.exp_up.mxfp4 && b.exp_down.mxfp4;
-    if (use_small_verify)
-      k_route_top10_and_bin_small(q, S.r_logits, b.exp_bias, S.r_ids, S.r_weights, S.exp_bins, rows, e0, ne);
-    else
-      k_route_top10(q, S.r_logits, b.exp_bias, S.r_ids, S.r_weights, rows);
-    if (tp_prof) { q.wait_and_throw(); double t1 = prof_now_ms(); prof_acc_.moe_router += t1 - pt0; pt0 = t1; }
-    run_mat_bf16(S, b.ffn_latent_down, S.skip_bf16, S.z, rows, prefill);
-    if (tp_prof) { q.wait_and_throw(); double t1 = prof_now_ms(); prof_acc_.moe_lat_dn += t1 - pt0; pt0 = t1; }
-
-    if (use_small_verify) {
-      if (rows <= 4) {
-        k_ep_verify_small_mxfp4<true, 4>(q, b.exp_up, S.exp_bins, rows, ne, S.z, nullptr, S.exp_hid, nullptr);
-        if (tp_prof) { q.wait_and_throw(); double t1 = prof_now_ms(); prof_acc_.moe_exp_up += t1 - pt0; pt0 = t1; }
-        k_ep_verify_small_mxfp4<false, 4>(q, b.exp_down, S.exp_bins, rows, ne, nullptr, S.exp_hid, nullptr, S.exp_val);
-      } else {
-        k_ep_verify_small_mxfp4<true, 8>(q, b.exp_up, S.exp_bins, rows, ne, S.z, nullptr, S.exp_hid, nullptr);
-        if (tp_prof) { q.wait_and_throw(); double t1 = prof_now_ms(); prof_acc_.moe_exp_up += t1 - pt0; pt0 = t1; }
-        k_ep_verify_small_mxfp4<false, 8>(q, b.exp_down, S.exp_bins, rows, ne, nullptr, S.exp_hid, nullptr, S.exp_val);
-      }
-    } else if (rows <= ep_decode_max_rows_) {
-      if (b.exp_up.iq_fmt == 1) {
-        k_ep_decode_iq_up(q, b.exp_up.iq_blocks, S.iq2xxs_grid_d, S.iq_ksigns_d, S.r_ids, S.z, S.exp_hid, rows, e0, ne);
-      } else if (b.exp_up.iq_fmt == 3) {
-        k_ep_decode_iq2s_up(q, b.exp_up.iq_blocks, S.iq2s_grid_d, S.r_ids, S.z, S.exp_hid, rows, e0, ne);
-      } else if (b.exp_up.iq_fmt == 4) {
-        k_ep_decode_iq3s_up(q, b.exp_up.iq_blocks, S.iq3s_grid_d, S.r_ids, S.z, S.exp_hid, rows, e0, ne);
-      } else if (b.exp_up.mxfp4) {
-        k_ep_decode<true, true>(q, b.exp_up, S.r_ids, S.z, nullptr, S.exp_hid, nullptr, rows, e0, ne);
-      } else {
-        k_ep_decode<true, false>(q, b.exp_up, S.r_ids, S.z, nullptr, S.exp_hid, nullptr, rows, e0, ne);
-      }
-
-      if (b.exp_down.iq_fmt == 1) {
-        k_ep_decode_iq2xxs_down(q, b.exp_down.iq_blocks, S.iq2xxs_grid_d, S.iq_ksigns_d, S.r_ids, S.exp_hid, S.exp_val,
-                                rows, e0, ne);
-      } else if (b.exp_down.iq_fmt == 3) {
-        k_ep_decode_iq_down(q, b.exp_down.iq_blocks, S.iq2s_grid_d, S.r_ids, S.exp_hid, S.exp_val, rows, e0, ne);
-      } else if (b.exp_down.iq_fmt == 4) {
-        k_ep_decode_iq3s_down(q, b.exp_down.iq_blocks, S.iq3s_grid_d, S.r_ids, S.exp_hid, S.exp_val, rows, e0, ne);
-      } else if (b.exp_down.mxfp4) {
-        k_ep_decode<false, true>(q, b.exp_down, S.r_ids, nullptr, S.exp_hid, nullptr, S.exp_val, rows, e0, ne);
-      } else {
-        k_ep_decode<false, false>(q, b.exp_down, S.r_ids, nullptr, S.exp_hid, nullptr, S.exp_val, rows, e0, ne);
-      }
-    } else if (prefill && expert_a8_ && rows >= 32 && b.exp_up.iq_fmt == 0 && b.exp_down.iq_fmt == 0 &&
-               b.exp_up.mxfp4 && b.exp_down.mxfp4) {
-      k_quant_latent_g32(q, S.z, S.z_q8, S.z_sc, rows);
-      k_ep_bin_a8<64>(q, S.r_ids, S.exp_bins, S.exp_routes, rows, e0, ne);
-      k_gather_latent_a8(q, S.exp_bins, S.exp_routes, S.z_q8, S.z_sc, S.z_sorted_q8, S.z_sorted_sc, rows);
-      if (tp_prof) { q.wait_and_throw(); double t1 = prof_now_ms(); prof_acc_.moe_bin += t1 - pt0; pt0 = t1; }
-      auto *hid_q8 = reinterpret_cast<int8_t *>(S.exp_hid);
-      k_ep_mxfp4_prefill_a8_up(q, b.exp_up, S.exp_bins, rows, ne, S.z_sorted_q8, S.z_sorted_sc, hid_q8, S.exp_hid_sc);
-      if (tp_prof) { q.wait_and_throw(); double t1 = prof_now_ms(); prof_acc_.moe_exp_up += t1 - pt0; pt0 = t1; }
-      k_ep_mxfp4_prefill_a8_down(q, b.exp_down, S.exp_bins, S.exp_routes, rows, ne, hid_q8, S.exp_hid_sc, S.exp_val);
-    } else {
-      const bool up_iq_xmx = iq_xmx_on_ && rows >= 32 &&
-                             (b.exp_up.iq_fmt == 1 || b.exp_up.iq_fmt == 3 || b.exp_up.iq_fmt == 4);
-      const bool dn_iq_xmx = iq_xmx_on_ && rows >= 32 &&
-                             (b.exp_down.iq_fmt == 1 || b.exp_down.iq_fmt == 3 || b.exp_down.iq_fmt == 4);
-      if (up_iq_xmx) {
-        k_ep_bin_iq_csr(q, S.r_ids, S.exp_bins, rows, e0, ne);
-        if (tp_prof) { q.wait_and_throw(); double t1 = prof_now_ms(); prof_acc_.moe_bin += t1 - pt0; pt0 = t1; }
-        if (b.exp_up.iq_fmt == 1) {
-          k_ep_prefill_iq_xmx<true, 1>(q, b.exp_up.iq_blocks, nullptr, S.iq2xxs_grid_d, S.iq_ksigns_d, S.exp_bins, rows,
-                                       ne, S.z, nullptr, S.exp_hid, nullptr);
-        } else if (b.exp_up.iq_fmt == 3) {
-          k_ep_prefill_iq_xmx<true, 3>(q, b.exp_up.iq_blocks, nullptr, S.iq2s_grid_d, nullptr, S.exp_bins, rows, ne,
-                                       S.z, nullptr, S.exp_hid, nullptr);
-        } else {
-          k_ep_prefill_iq_xmx<true, 4>(q, b.exp_up.iq_blocks, S.iq3s_grid_d, nullptr, nullptr, S.exp_bins, rows, ne,
-                                       S.z, nullptr, S.exp_hid, nullptr);
-        }
-      } else {
-        k_ep_bin_local(q, S.r_ids, S.exp_bins, rows, e0, ne);
-        if (tp_prof) { q.wait_and_throw(); double t1 = prof_now_ms(); prof_acc_.moe_bin += t1 - pt0; pt0 = t1; }
-        if (b.exp_up.iq_fmt == 1) {
-          k_ep_call16_iq_up(q, b.exp_up.iq_blocks, S.iq2xxs_grid_d, S.iq_ksigns_d, S.r_ids, S.exp_bins, rows, e0, ne,
-                            S.z, S.exp_hid);
-        } else if (b.exp_up.iq_fmt == 3) {
-          k_ep_call16_iq2s_up(q, b.exp_up.iq_blocks, S.iq2s_grid_d, S.r_ids, S.exp_bins, rows, e0, ne, S.z, S.exp_hid);
-        } else if (b.exp_up.iq_fmt == 4) {
-          k_ep_call16_iq3s_up(q, b.exp_up.iq_blocks, S.iq3s_grid_d, S.r_ids, S.exp_bins, rows, e0, ne, S.z, S.exp_hid);
-        } else if (b.exp_up.mxfp4) {
-          k_ep_call16<true, true>(q, b.exp_up, S.r_ids, S.exp_bins, rows, e0, ne, S.z, nullptr, S.exp_hid, nullptr);
-        } else {
-          k_ep_call16<true, false>(q, b.exp_up, S.r_ids, S.exp_bins, rows, e0, ne, S.z, nullptr, S.exp_hid, nullptr);
-        }
-      }
-      if (tp_prof) { q.wait_and_throw(); double t1 = prof_now_ms(); prof_acc_.moe_exp_up += t1 - pt0; pt0 = t1; }
-
-      if (dn_iq_xmx) {
-        if (!up_iq_xmx)
-          k_ep_bin_iq_csr(q, S.r_ids, S.exp_bins, rows, e0, ne);
-        if (b.exp_down.iq_fmt == 1) {
-          k_ep_prefill_iq_xmx<false, 1>(q, b.exp_down.iq_blocks, nullptr, S.iq2xxs_grid_d, S.iq_ksigns_d, S.exp_bins,
-                                        rows, ne, nullptr, S.exp_hid, nullptr, S.exp_val);
-        } else if (b.exp_down.iq_fmt == 3) {
-          k_ep_prefill_iq_xmx<false, 3>(q, b.exp_down.iq_blocks, nullptr, S.iq2s_grid_d, nullptr, S.exp_bins, rows, ne,
-                                        nullptr, S.exp_hid, nullptr, S.exp_val);
-        } else {
-          k_ep_prefill_iq_xmx<false, 4>(q, b.exp_down.iq_blocks, S.iq3s_grid_d, nullptr, nullptr, S.exp_bins, rows, ne,
-                                        nullptr, S.exp_hid, nullptr, S.exp_val);
-        }
-      } else {
-        if (up_iq_xmx)
-          k_ep_bin_local(q, S.r_ids, S.exp_bins, rows, e0, ne);
-        if (b.exp_down.iq_fmt == 1) {
-          k_ep_call16_iq2xxs_down(q, b.exp_down.iq_blocks, S.iq2xxs_grid_d, S.iq_ksigns_d, S.r_ids, S.exp_bins, rows,
-                                  e0, ne, S.exp_hid, S.exp_val);
-        } else if (b.exp_down.iq_fmt == 3) {
-          k_ep_call16_iq_down(q, b.exp_down.iq_blocks, S.iq2s_grid_d, S.r_ids, S.exp_bins, rows, e0, ne, S.exp_hid,
-                              S.exp_val);
-        } else if (b.exp_down.iq_fmt == 4) {
-          k_ep_call16_iq3s_down(q, b.exp_down.iq_blocks, S.iq3s_grid_d, S.r_ids, S.exp_bins, rows, e0, ne, S.exp_hid,
-                                S.exp_val);
-        } else if (b.exp_down.mxfp4) {
-          k_ep_call16<false, true>(q, b.exp_down, S.r_ids, S.exp_bins, rows, e0, ne, nullptr, S.exp_hid, nullptr,
-                                   S.exp_val);
-        } else {
-          k_ep_call16<false, false>(q, b.exp_down, S.r_ids, S.exp_bins, rows, e0, ne, nullptr, S.exp_hid, nullptr,
-                                    S.exp_val);
-        }
-      }
-    }
-
-    if (tp_prof) { q.wait_and_throw(); double t1 = prof_now_ms(); prof_acc_.moe_exp_dn += t1 - pt0; pt0 = t1; }
+    run_routed_experts(S, b, rows, prefill);
+    if (tp_prof) pt0 = prof_now_ms();
     const int sh_n = kExpHidden / C_;
-    static const bool fuse_sqrelu_sh = env_flag("XEN_NEMO_FUSE_SQRELU", true);
-    if (fuse_sqrelu_sh && !prefill && rows <= 8 && (b.ffn_up.np % 16) == 0 && (b.ffn_up.k % 128) == 0) {
-      run_mat_bf16_sqrelu(S, b.ffn_up, S.x_bf16, S.ff_hid_bf16, rows);
-    } else {
-      run_mat_bf16(S, b.ffn_up, S.x_bf16, S.ff_hid, rows, prefill);
-      k_squared_relu_to_bf16(q, S.ff_hid, S.ff_hid_bf16, size_t(rows) * sh_n);
-    }
+    run_mat_bf16(S, b.ffn_up, S.x_bf16, S.ff_hid, rows, prefill);
+    k_squared_relu_to_bf16(q, S.ff_hid, S.ff_hid_bf16, size_t(rows) * sh_n);
 
     if (rows == 1) {
       run_mat_bf16(S, b.ffn_down, S.ff_hid_bf16, S.part, 1, false);
@@ -6896,125 +5245,45 @@ class TpModel final : public TpStepModel {
     }
   }
 
-  // Split MoE prefill helpers for 3-stage Async Compute-DMA Overlap (v1.4.4):
-  // Stage A: Routed experts read ONLY S.skip_bf16 (ready before ar_attn!) -> outputs S.reduced[rows, kLatent].
-  void submit_card_moe_routed(CardState &S, TpBlock &b, int rows, bool prefill) {
-    auto &q = *S.q;
-    const int ne = kExperts / C_;
-    const int e0 = S.rank * ne;
-    const bool tp_prof = prof_ && (prefill || dec_prof_) && !in_graph_ && (S.rank == 0);
-    double pt0 = tp_prof ? (q.wait_and_throw(), prof_now_ms()) : 0.0;
-
-    if (router_bf16_) {
-      run_mat_bf16(S, b.router_hi, S.skip_bf16, S.r_logits, rows, prefill);
-    } else if (prefill && rows >= 128 && b.has_router_gemm) {
-      const bf16 *ah = S.skip_bf16;
-      bf16 *lo_a = S.r_lo_a;
-      const float *sk = S.skip;
-      q.parallel_for(sycl::range<1>(size_t(rows) * kDim), [=](sycl::id<1> i) { lo_a[i] = bf16(sk[i] - float(ah[i])); });
-      const kernels::DenseWeights wh{b.router_hi.data, nullptr, kernels::DenseKind::bf16, kExperts, kDim};
-      const kernels::DenseWeights wl{b.router_lo.data, nullptr, kernels::DenseKind::bf16, kExperts, kDim};
-      kernels::dense_prompt_gemm(q, rows, ah, wh, S.r_logits);
-      kernels::dense_prompt_gemm(q, rows, ah, wl, S.r_tmp1);
-      kernels::dense_prompt_gemm(q, rows, lo_a, wh, S.r_tmp2);
-      float *lg = S.r_logits, *t1 = S.r_tmp1, *t2 = S.r_tmp2;
-      q.parallel_for(sycl::range<1>(size_t(rows) * kExperts), [=](sycl::id<1> i) { lg[i] += t1[i] + t2[i]; });
-    } else {
-      k_router_f32(q, S.skip, b.router_f32, S.r_logits, rows);
+  // The split sums' lines, table and side queue on every card, and each card's addresses of the others' buffers.
+  void connect_split_sums() {
+    const size_t C = static_cast<size_t>(C_);
+    for (size_t c = 0; c < C; ++c) {
+      auto &S = cs_[c];
+      S.split.flags = static_cast<uint32_t *>(fab_->alloc_mailbox(c, kernels::kPairSplitFlagBytes));
+      S.mailboxes.push_back(S.split.flags);
+      S.q->memset(S.split.flags, 0, kernels::kPairSplitFlagBytes);
+      auto *tab = S.alloc<uint32_t>(kernels::kPairSplitSeqTabBytes / sizeof(uint32_t));
+      kernels::pair_split_seq_tab_init(*S.q, tab);
+      S.split.seq_tab = tab;
+      S.split.error = S.wire_err;
+      S.split.rows_max = batch_, S.split.n_max = kMoeArN;
+      S.split.bf16 = true;
+      S.split.cards = C_, S.split.card = static_cast<int>(c);
+      S.side.emplace(fab_->card_context(c), fab_->device(c), Fabric::queue_props(false));
+      S.q->wait_and_throw();
     }
-    k_route_top10(q, S.r_logits, b.exp_bias, S.r_ids, S.r_weights, rows);
-    if (tp_prof) { q.wait_and_throw(); double t1 = prof_now_ms(); prof_acc_.moe_router += t1 - pt0; pt0 = t1; }
-    run_mat_bf16(S, b.ffn_latent_down, S.skip_bf16, S.z, rows, prefill);
-    if (tp_prof) { q.wait_and_throw(); double t1 = prof_now_ms(); prof_acc_.moe_lat_dn += t1 - pt0; pt0 = t1; }
-
-    if (prefill && expert_a8_ && rows >= 32 && b.exp_up.iq_fmt == 0 && b.exp_down.iq_fmt == 0 &&
-        b.exp_up.mxfp4 && b.exp_down.mxfp4) {
-      k_quant_latent_g32(q, S.z, S.z_q8, S.z_sc, rows);
-      k_ep_bin_a8<64>(q, S.r_ids, S.exp_bins, S.exp_routes, rows, e0, ne);
-      k_gather_latent_a8(q, S.exp_bins, S.exp_routes, S.z_q8, S.z_sc, S.z_sorted_q8, S.z_sorted_sc, rows);
-      if (tp_prof) { q.wait_and_throw(); double t1 = prof_now_ms(); prof_acc_.moe_bin += t1 - pt0; pt0 = t1; }
-      auto *hid_q8 = reinterpret_cast<int8_t *>(S.exp_hid);
-      k_ep_mxfp4_prefill_a8_up(q, b.exp_up, S.exp_bins, rows, ne, S.z_sorted_q8, S.z_sorted_sc, hid_q8, S.exp_hid_sc);
-      if (tp_prof) { q.wait_and_throw(); double t1 = prof_now_ms(); prof_acc_.moe_exp_up += t1 - pt0; pt0 = t1; }
-      k_ep_mxfp4_prefill_a8_down(q, b.exp_down, S.exp_bins, S.exp_routes, rows, ne, hid_q8, S.exp_hid_sc, S.exp_val);
-    } else {
-      const bool up_iq_xmx = iq_xmx_on_ && rows >= 32 && (b.exp_up.iq_fmt == 1 || b.exp_up.iq_fmt == 3 || b.exp_up.iq_fmt == 4);
-      const bool dn_iq_xmx = iq_xmx_on_ && rows >= 32 && (b.exp_down.iq_fmt == 1 || b.exp_down.iq_fmt == 3 || b.exp_down.iq_fmt == 4);
-      if (up_iq_xmx) {
-        k_ep_bin_iq_csr(q, S.r_ids, S.exp_bins, rows, e0, ne);
-        if (tp_prof) { q.wait_and_throw(); double t1 = prof_now_ms(); prof_acc_.moe_bin += t1 - pt0; pt0 = t1; }
-        if (b.exp_up.iq_fmt == 1)
-          k_ep_prefill_iq_xmx<true, 1>(q, b.exp_up.iq_blocks, nullptr, S.iq2xxs_grid_d, S.iq_ksigns_d, S.exp_bins, rows,
-                                       ne, S.z, nullptr, S.exp_hid, nullptr);
-        else if (b.exp_up.iq_fmt == 3)
-          k_ep_prefill_iq_xmx<true, 3>(q, b.exp_up.iq_blocks, nullptr, S.iq2s_grid_d, nullptr, S.exp_bins, rows, ne,
-                                       S.z, nullptr, S.exp_hid, nullptr);
-        else
-          k_ep_prefill_iq_xmx<true, 4>(q, b.exp_up.iq_blocks, S.iq3s_grid_d, nullptr, nullptr, S.exp_bins, rows, ne,
-                                       S.z, nullptr, S.exp_hid, nullptr);
+    for (size_t c = 0; c < C; ++c) {
+      auto &S = cs_[c];
+      if (C_ == 2) {
+        S.split.peer_recv = cs_[1 - c].split.recv;
+        S.split.peer_flags = cs_[1 - c].split.flags;
       } else {
-        k_ep_bin_local(q, S.r_ids, S.exp_bins, rows, e0, ne);
-        if (tp_prof) { q.wait_and_throw(); double t1 = prof_now_ms(); prof_acc_.moe_bin += t1 - pt0; pt0 = t1; }
-        if (b.exp_up.iq_fmt == 1)
-          k_ep_call16_iq_up(q, b.exp_up.iq_blocks, S.iq2xxs_grid_d, S.iq_ksigns_d, S.r_ids, S.exp_bins, rows, e0, ne,
-                            S.z, S.exp_hid);
-        else if (b.exp_up.iq_fmt == 3)
-          k_ep_call16_iq2s_up(q, b.exp_up.iq_blocks, S.iq2s_grid_d, S.r_ids, S.exp_bins, rows, e0, ne, S.z, S.exp_hid);
-        else if (b.exp_up.iq_fmt == 4)
-          k_ep_call16_iq3s_up(q, b.exp_up.iq_blocks, S.iq3s_grid_d, S.r_ids, S.exp_bins, rows, e0, ne, S.z, S.exp_hid);
-        else if (b.exp_up.mxfp4)
-          k_ep_call16<true, true>(q, b.exp_up, S.r_ids, S.exp_bins, rows, e0, ne, S.z, nullptr, S.exp_hid, nullptr);
-        else
-          k_ep_call16<true, false>(q, b.exp_up, S.r_ids, S.exp_bins, rows, e0, ne, S.z, nullptr, S.exp_hid, nullptr);
+        for (size_t d = 0; d < C; ++d) S.split.recv_of[d] = cs_[d].split.recv, S.split.flags_of[d] = cs_[d].split.flags;
       }
-      if (tp_prof) { q.wait_and_throw(); double t1 = prof_now_ms(); prof_acc_.moe_exp_up += t1 - pt0; pt0 = t1; }
-      if (dn_iq_xmx) {
-        if (!up_iq_xmx)
-          k_ep_bin_iq_csr(q, S.r_ids, S.exp_bins, rows, e0, ne);
-        if (b.exp_down.iq_fmt == 1)
-          k_ep_prefill_iq_xmx<false, 1>(q, b.exp_down.iq_blocks, nullptr, S.iq2xxs_grid_d, S.iq_ksigns_d, S.exp_bins,
-                                        rows, ne, nullptr, S.exp_hid, nullptr, S.exp_val);
-        else if (b.exp_down.iq_fmt == 3)
-          k_ep_prefill_iq_xmx<false, 3>(q, b.exp_down.iq_blocks, nullptr, S.iq2s_grid_d, nullptr, S.exp_bins, rows, ne,
-                                        nullptr, S.exp_hid, nullptr, S.exp_val);
-        else
-          k_ep_prefill_iq_xmx<false, 4>(q, b.exp_down.iq_blocks, S.iq3s_grid_d, nullptr, nullptr, S.exp_bins, rows, ne,
-                                        nullptr, S.exp_hid, nullptr, S.exp_val);
-      } else {
-        if (up_iq_xmx)
-          k_ep_bin_local(q, S.r_ids, S.exp_bins, rows, e0, ne);
-        if (b.exp_down.iq_fmt == 1)
-          k_ep_call16_iq2xxs_down(q, b.exp_down.iq_blocks, S.iq2xxs_grid_d, S.iq_ksigns_d, S.r_ids, S.exp_bins, rows,
-                                  e0, ne, S.exp_hid, S.exp_val);
-        else if (b.exp_down.iq_fmt == 3)
-          k_ep_call16_iq_down(q, b.exp_down.iq_blocks, S.iq2s_grid_d, S.r_ids, S.exp_bins, rows, e0, ne, S.exp_hid,
-                              S.exp_val);
-        else if (b.exp_down.iq_fmt == 4)
-          k_ep_call16_iq3s_down(q, b.exp_down.iq_blocks, S.iq3s_grid_d, S.r_ids, S.exp_bins, rows, e0, ne, S.exp_hid,
-                                S.exp_val);
-        else if (b.exp_down.mxfp4)
-          k_ep_call16<false, true>(q, b.exp_down, S.r_ids, S.exp_bins, rows, e0, ne, nullptr, S.exp_hid, nullptr,
-                                   S.exp_val);
-        else
-          k_ep_call16<false, false>(q, b.exp_down, S.r_ids, S.exp_bins, rows, e0, ne, nullptr, S.exp_hid, nullptr,
-                                    S.exp_val);
-      }
+      void *into[] = {S.split.recv, S.ar_out};
+      fab_->ready_for_peer_copies(c, into);
     }
-    if (tp_prof) { q.wait_and_throw(); double t1 = prof_now_ms(); prof_acc_.moe_exp_dn += t1 - pt0; pt0 = t1; }
-    k_ep_reduce_local(q, S.r_ids, S.r_weights, S.exp_val, S.reduced, kLatent, 0, rows, e0, ne);
-    if (tp_prof) { q.wait_and_throw(); prof_acc_.moe_red_pack += prof_now_ms() - pt0; }
+    split_rows_ = batch_;
   }
 
-  // Stage B: Shared expert reads ONLY S.x_bf16 (updated after ar_attn!) -> outputs S.y_shexp[rows, kDim].
-  void submit_card_moe_shared(CardState &S, TpBlock &b, int rows, bool prefill) {
-    auto &q = *S.q;
-    const bool tp_prof = prof_ && (prefill || dec_prof_) && !in_graph_ && (S.rank == 0);
-    double pt0 = tp_prof ? (q.wait_and_throw(), prof_now_ms()) : 0.0;
-    const int sh_n = kExpHidden / C_;
-    run_mat_bf16(S, b.ffn_up, S.x_bf16, S.ff_hid, rows, prefill);
-    k_squared_relu_to_bf16(q, S.ff_hid, S.ff_hid_bf16, size_t(rows) * sh_n);
-    run_mat_bf16(S, b.ffn_down, S.ff_hid_bf16, S.y_shexp, rows, prefill);
-    if (tp_prof) { q.wait_and_throw(); prof_acc_.moe_shared += prof_now_ms() - pt0; }
+  // Waits for the cards. A sum whose peer words did not arrive in time left its error word: the rows are then wrong.
+  void wait_cards() {
+    for (auto &S : cs_)
+      if (S.wire_err) S.q->memcpy(S.err_host, S.wire_err, sizeof(uint32_t));
+    for (auto &S : cs_) S.q->wait_and_throw();
+    for (auto &S : cs_)
+      ensure(!S.wire_err || *S.err_host == 0, "a sum between the cards timed out on card " + std::to_string(S.rank));
   }
 
   void run_all_blocks_core(int slot, int pos, int rows, bool prefill, bool graph_mode, int idx_bucket, bool run_head,
@@ -7042,108 +5311,59 @@ class TpModel final : public TpStepModel {
       const bool has_next = (i + 1 < 40);
       const bool next_is_moe = has_next && cs_[0].blocks[static_cast<size_t>(i + 1)].is_moe;
       const bool fuse_head_here = (!has_next && run_head && head_row_off < 0 && rows <= max_head_rows_);
-      const bool do_overlap_moe =
-          (has_ffn && is_moe && prefill && !graph_mode && bulk_ar_on_ && overlap_ar_on_ && C_ == 2 && wire_i8_ &&
-           rows >= 256 && rows <= bulk_max_rows_ && cs_[0].blocks[static_cast<size_t>(i)].exp_up.iq_fmt != 1 &&
-           cs_[0].blocks[static_cast<size_t>(i)].exp_down.iq_fmt != 1);
-
-      if (do_overlap_moe) {
-        // Stage A: Launch async PCIe DMA of ar_attn (3072 cols) || Routed MoE experts (reads ONLY S.skip_bf16!)
-        double t_ar = prof_ ? (prof_sync_all(), prof_now_ms()) : 0.0;
-        const BulkArHandle h_attn = bulk_ar_start_tp2(cs_[0].part, cs_[1].part, rows, kDim, kDim);
-        if (prof_) { prof_sync_all(); prof_acc_.ar_attn += prof_now_ms() - t_ar; }
-        for (int c = 0; c < 2; ++c)
-          submit_card_moe_routed(cs_[static_cast<size_t>(c)], cs_[static_cast<size_t>(c)].blocks[static_cast<size_t>(i)],
-                                 rows, prefill);
-        t_ar = prof_ ? (prof_sync_all(), prof_now_ms()) : 0.0;
-        bulk_ar_finish_tp2(h_attn, cs_[0].ar_out, cs_[1].ar_out, kDim, 0);
-        if (prof_) { prof_sync_all(); double t1 = prof_now_ms(); prof_acc_.ar_attn += t1 - t_ar; t_ar = t1; }
-        for (int c = 0; c < 2; ++c) {
-          auto &S = cs_[static_cast<size_t>(c)];
-          auto &b = S.blocks[static_cast<size_t>(i)];
+      double ar_t0 = (prof_ && (prefill || dec_prof_) && !graph_mode) ? (prof_sync_all(), prof_now_ms()) : 0.0;
+      allreduce(rows, kDim);
+      if (prof_ && (prefill || dec_prof_) && !graph_mode) { prof_sync_all(); double t1 = prof_now_ms(); prof_acc_.ar_attn += t1 - ar_t0; ar_t0 = t1; }
+      for (int c = 0; c < C_; ++c) {
+        auto &S = cs_[static_cast<size_t>(c)];
+        auto &b = S.blocks[static_cast<size_t>(i)];
+        float *hf32 = capture_mtp_h ? mtp_work_cur(S) : nullptr;
+        if (has_ffn) {
           k_write_streams_bf16_and_read_bf16(*S.q, S.streams, b.hc_attn_mix, b.hc_attn_write, S.ar_out, b.hc_ffn_read,
                                              b.ffn_norm, S.x_bf16, rows);
+        } else if (has_next) {
+          auto &nb = S.blocks[static_cast<size_t>(i + 1)];
+          float *nx_f32 = nb.is_dsa ? S.x : nullptr;
+          float *ns_f32 = nullptr;
+          if (next_is_moe)
+            k_write_streams_and_next<false, true>(*S.q, S.streams, b.hc_attn_mix, b.hc_attn_write, S.ar_out, nullptr,
+                                                  nb.hc_attn_read, nb.attn_norm, nx_f32, S.x_bf16, nb.hc_moe_read,
+                                                  nb.ffn_pre_exp_norm, ns_f32, S.skip_bf16, rows);
+          else
+            k_write_streams_and_next<false, false>(*S.q, S.streams, b.hc_attn_mix, b.hc_attn_write, S.ar_out, nullptr,
+                                                   nb.hc_attn_read, nb.attn_norm, nx_f32, S.x_bf16, nullptr, nullptr,
+                                                   nullptr, nullptr, rows);
+        } else if (fuse_head_here) {
+          k_write_streams_and_next<false, false>(*S.q, S.streams, b.hc_attn_mix, b.hc_attn_write, S.ar_out, nullptr,
+                                                 S.hc_head_read, S.output_norm, hf32, S.head_x_bf16, nullptr,
+                                                 nullptr, nullptr, nullptr, rows);
+        } else {
+          k_write_streams_bf16(*S.q, S.streams, b.hc_attn_mix, b.hc_attn_write, S.ar_out, rows);
+          if (capture_mtp_h)
+            k_read_streams_rms_bf16(*S.q, S.streams, S.hc_head_read, S.output_norm, hf32, nullptr, rows);
         }
-        if (prof_) { prof_sync_all(); double t1 = prof_now_ms(); prof_acc_.streams += t1 - t_ar; t_ar = t1; }
-
-        // Stage B: Launch async PCIe DMA of S.reduced (768 cols) || Shared Expert (reads ONLY S.x_bf16!)
-        const BulkArHandle h_red = bulk_ar_start_tp2(cs_[0].reduced, cs_[1].reduced, rows, kLatent, kLatent);
-        if (prof_) { prof_sync_all(); prof_acc_.ar_ffn += prof_now_ms() - t_ar; }
-        for (int c = 0; c < 2; ++c)
-          submit_card_moe_shared(cs_[static_cast<size_t>(c)], cs_[static_cast<size_t>(c)].blocks[static_cast<size_t>(i)],
-                                 rows, prefill);
-        t_ar = prof_ ? (prof_sync_all(), prof_now_ms()) : 0.0;
-        bulk_ar_finish_tp2(h_red, cs_[0].ar_out, cs_[1].ar_out, kMoeArN, kDim);
-        if (prof_) { prof_sync_all(); prof_acc_.ar_ffn += prof_now_ms() - t_ar; }
-
-        // Stage C: Launch async PCIe DMA of S.y_shexp (3072 cols) || k_rms_moe_reduced_bf16 + ffn_latent_up!
-        t_ar = prof_ ? (prof_sync_all(), prof_now_ms()) : 0.0;
-        const BulkArHandle h_sh = bulk_ar_start_tp2(cs_[0].y_shexp, cs_[1].y_shexp, rows, kDim, kDim, bulk_lanes_);
-        if (prof_) { prof_sync_all(); double t1 = prof_now_ms(); prof_acc_.ar_ffn += t1 - t_ar; t_ar = t1; }
-        for (int c = 0; c < 2; ++c) {
+      }
+      if (prof_ && (prefill || dec_prof_) && !graph_mode) { prof_sync_all(); prof_acc_.streams += prof_now_ms() - ar_t0; }
+      if (!has_ffn && fuse_head_here)
+        head_pre_read = true;
+      if (!has_ffn) {
+        capture_block_taps(i, rows, prefill);
+        continue;
+      }
+      for (int c = 0; c < C_; ++c)
+        submit_card_ffn_pre(cs_[static_cast<size_t>(c)], cs_[static_cast<size_t>(c)].blocks[static_cast<size_t>(i)], rows,
+                            prefill);
+      double ar2_t0 = (prof_ && (prefill || dec_prof_) && !graph_mode) ? (prof_sync_all(), prof_now_ms()) : 0.0;
+      allreduce(rows, is_moe ? (rows == 1 ? (kDim + kLatent) : kMoeArN) : kDim);
+      if (prof_ && (prefill || dec_prof_) && !graph_mode) { prof_sync_all(); double t1 = prof_now_ms(); prof_acc_.ar_ffn += t1 - ar2_t0; ar2_t0 = t1; }
+      if (is_moe) {
+        for (int c = 0; c < C_; ++c) {
           auto &S = cs_[static_cast<size_t>(c)];
           auto &b = S.blocks[static_cast<size_t>(i)];
           k_rms_moe_reduced_bf16(*S.q, S.ar_out, b.ffn_routed_norm, S.red_bf16, rows);
           run_mat_bf16(S, b.ffn_latent_up, S.red_bf16, S.routed, rows, prefill);
         }
-        if (prof_) { prof_sync_all(); double t1 = prof_now_ms(); prof_acc_.lat_up += t1 - t_ar; t_ar = t1; }
-        bulk_ar_finish_tp2(h_sh, cs_[0].ar_out, cs_[1].ar_out, kMoeArN, 0);
-        if (prof_) { prof_sync_all(); prof_acc_.ar_ffn += prof_now_ms() - t_ar; }
-      } else {
-        double ar_t0 = (prof_ && (prefill || dec_prof_) && !graph_mode) ? (prof_sync_all(), prof_now_ms()) : 0.0;
-        allreduce(rows, kDim);
-        if (prof_ && (prefill || dec_prof_) && !graph_mode) { prof_sync_all(); double t1 = prof_now_ms(); prof_acc_.ar_attn += t1 - ar_t0; ar_t0 = t1; }
-        for (int c = 0; c < C_; ++c) {
-          auto &S = cs_[static_cast<size_t>(c)];
-          auto &b = S.blocks[static_cast<size_t>(i)];
-          float *hf32 = capture_mtp_h ? mtp_work_cur(S) : nullptr;
-          if (has_ffn) {
-            k_write_streams_bf16_and_read_bf16(*S.q, S.streams, b.hc_attn_mix, b.hc_attn_write, S.ar_out, b.hc_ffn_read,
-                                               b.ffn_norm, S.x_bf16, rows);
-          } else if (has_next) {
-            auto &nb = S.blocks[static_cast<size_t>(i + 1)];
-            float *nx_f32 = nb.is_dsa ? S.x : nullptr;
-            float *ns_f32 = router_bf16_ ? nullptr : S.skip;
-            if (next_is_moe)
-              k_write_streams_and_next<false, true>(*S.q, S.streams, b.hc_attn_mix, b.hc_attn_write, S.ar_out, nullptr,
-                                                    nb.hc_attn_read, nb.attn_norm, nx_f32, S.x_bf16, nb.hc_moe_read,
-                                                    nb.ffn_pre_exp_norm, ns_f32, S.skip_bf16, rows);
-            else
-              k_write_streams_and_next<false, false>(*S.q, S.streams, b.hc_attn_mix, b.hc_attn_write, S.ar_out, nullptr,
-                                                     nb.hc_attn_read, nb.attn_norm, nx_f32, S.x_bf16, nullptr, nullptr,
-                                                     nullptr, nullptr, rows);
-          } else if (fuse_head_here) {
-            k_write_streams_and_next<false, false>(*S.q, S.streams, b.hc_attn_mix, b.hc_attn_write, S.ar_out, nullptr,
-                                                   S.hc_head_read, S.output_norm, hf32, S.head_x_bf16, nullptr,
-                                                   nullptr, nullptr, nullptr, rows);
-          } else {
-            k_write_streams_bf16(*S.q, S.streams, b.hc_attn_mix, b.hc_attn_write, S.ar_out, rows);
-            if (capture_mtp_h)
-              k_read_streams_rms_bf16(*S.q, S.streams, S.hc_head_read, S.output_norm, hf32, nullptr, rows);
-          }
-        }
-        if (prof_ && (prefill || dec_prof_) && !graph_mode) { prof_sync_all(); prof_acc_.streams += prof_now_ms() - ar_t0; }
-        if (!has_ffn && fuse_head_here)
-          head_pre_read = true;
-        if (!has_ffn) {
-          capture_block_taps(i, rows, prefill);
-          continue;
-        }
-        for (int c = 0; c < C_; ++c)
-          submit_card_ffn_pre(cs_[static_cast<size_t>(c)], cs_[static_cast<size_t>(c)].blocks[static_cast<size_t>(i)], rows,
-                              prefill);
-        double ar2_t0 = (prof_ && (prefill || dec_prof_) && !graph_mode) ? (prof_sync_all(), prof_now_ms()) : 0.0;
-        allreduce(rows, is_moe ? (rows == 1 ? (kDim + kLatent) : kMoeArN) : kDim);
-        if (prof_ && (prefill || dec_prof_) && !graph_mode) { prof_sync_all(); double t1 = prof_now_ms(); prof_acc_.ar_ffn += t1 - ar2_t0; ar2_t0 = t1; }
-        if (is_moe) {
-          for (int c = 0; c < C_; ++c) {
-            auto &S = cs_[static_cast<size_t>(c)];
-            auto &b = S.blocks[static_cast<size_t>(i)];
-            k_rms_moe_reduced_bf16(*S.q, S.ar_out, b.ffn_routed_norm, S.red_bf16, rows);
-            run_mat_bf16(S, b.ffn_latent_up, S.red_bf16, S.routed, rows, prefill);
-          }
-          if (prof_ && (prefill || dec_prof_) && !graph_mode) { prof_sync_all(); double t1 = prof_now_ms(); prof_acc_.lat_up += t1 - ar2_t0; ar2_t0 = t1; }
-        }
+        if (prof_ && (prefill || dec_prof_) && !graph_mode) { prof_sync_all(); double t1 = prof_now_ms(); prof_acc_.lat_up += t1 - ar2_t0; ar2_t0 = t1; }
       }
       double ar2_t0 = (prof_ && (prefill || dec_prof_) && !graph_mode) ? (prof_sync_all(), prof_now_ms()) : 0.0;
       for (int c = 0; c < C_; ++c) {
@@ -7153,7 +5373,7 @@ class TpModel final : public TpStepModel {
         if (has_next) {
           auto &nb = S.blocks[static_cast<size_t>(i + 1)];
           float *nx_f32 = nb.is_dsa ? S.x : nullptr;
-          float *ns_f32 = router_bf16_ ? nullptr : S.skip;
+          float *ns_f32 = nullptr;
           if (!is_moe && !next_is_moe)
             k_write_streams_and_next<false, false>(*S.q, S.streams, b.hc_ffn_mix, b.hc_ffn_write, S.ar_out, nullptr,
                                                    nb.hc_attn_read, nb.attn_norm, nx_f32, S.x_bf16, nullptr, nullptr,
@@ -7191,15 +5411,6 @@ class TpModel final : public TpStepModel {
       }
       if (prof_ && (prefill || dec_prof_) && !graph_mode) { prof_sync_all(); prof_acc_.streams += prof_now_ms() - ar2_t0; }
       capture_block_taps(i, rows, prefill);
-    }
-
-    // Mandatory Cookbook Phase 7.4 Guard: preserve post-final-norm xn for ALL rows whenever cap_on_ == true.
-    if (cap_on_) {
-      for (int c = 0; c < C_; ++c) {
-        auto &S = cs_[static_cast<size_t>(c)];
-        k_read_streams_rms_bf16(*S.q, S.streams, S.hc_head_read, S.output_norm, nullptr, S.cap_head_d, rows);
-      }
-      cap_rows_ = rows;
     }
 
     if (run_head) {
@@ -7255,14 +5466,14 @@ class TpModel final : public TpStepModel {
         auto &b = S.mtp_blk;
         run_mat_bf16(S, b.attn_k, S.x_bf16, S.dsa_k, nr, nr > 4);
         run_mat_bf16(S, b.attn_v, S.x_bf16, S.dsa_v, nr, nr > 4);
-        if (kv_mode_ == arch::nemochonk::KvMode::int4)
+        if (kv_mode_ == KvMode::int4)
           k_int4_kv_append_d(*S.q, b.int4_kv.slice(base_off), S.dsa_k, S.dsa_v, nullptr, start, nr);
-        else if (kv_mode_ == arch::nemochonk::KvMode::int8_v4)
+        else if (kv_mode_ == KvMode::int8_v4)
           k_packed_kv_append_d(*S.q, b.packed_kv.slice(base_off), S.dsa_k, S.dsa_v, nullptr, start, nr);
         else
           k_half_kv_append_d(*S.q, b.half_kv.slice(base_off), S.dsa_k, S.dsa_v, nullptr, start, nr);
         run_mat_bf16(S, b.idx_k, S.x_bf16, S.dsa_idx_k, nr, nr > 4);
-        if (kv_mode_ == arch::nemochonk::KvMode::int4)
+        if (kv_mode_ == KvMode::int4)
           k_layer_norm_fp8_d(*S.q, S.dsa_idx_k, b.idx_k_norm_w, b.idx_k_norm_b, b.index_keys_fp8, nullptr,
                              base_off + size_t(start), nr);
         else
@@ -7292,14 +5503,14 @@ class TpModel final : public TpStepModel {
         auto &b = S.mtp_blk;
         run_mat_bf16(S, b.attn_k, S.x_bf16, S.dsa_k, 1, false);
         run_mat_bf16(S, b.attn_v, S.x_bf16, S.dsa_v, 1, false);
-        if (kv_mode_ == arch::nemochonk::KvMode::int4)
+        if (kv_mode_ == KvMode::int4)
           k_int4_kv_append_d(*S.q, b.int4_kv.slice(base_off), S.dsa_k, S.dsa_v, nullptr, start, 1);
-        else if (kv_mode_ == arch::nemochonk::KvMode::int8_v4)
+        else if (kv_mode_ == KvMode::int8_v4)
           k_packed_kv_append_d(*S.q, b.packed_kv.slice(base_off), S.dsa_k, S.dsa_v, nullptr, start, 1);
         else
           k_half_kv_append_d(*S.q, b.half_kv.slice(base_off), S.dsa_k, S.dsa_v, nullptr, start, 1);
         run_mat_bf16(S, b.idx_k, S.x_bf16, S.dsa_idx_k, 1, false);
-        if (kv_mode_ == arch::nemochonk::KvMode::int4)
+        if (kv_mode_ == KvMode::int4)
           k_layer_norm_fp8_d(*S.q, S.dsa_idx_k, b.idx_k_norm_w, b.idx_k_norm_b, b.index_keys_fp8, nullptr,
                              base_off + size_t(start), 1);
         else
@@ -7352,15 +5563,11 @@ class TpModel final : public TpStepModel {
         run_mat_bf16(S, S.lm_head, S.head_x_bf16, S.logits_d, 1, false);
       }
       winners_ready_rows_ = 0;
-      cached_picks_rows_ = 0;
       merge_picks(1, &token);
       res.push_back(token);
     }
-    if (!res.empty())
-      draft_time_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     logits_ready_ = false;
     winners_ready_rows_ = 0;
-    cached_picks_rows_ = 0;
     return res;
   }
 
@@ -7378,10 +5585,9 @@ class TpModel final : public TpStepModel {
     last_rows_ = 1;
     logits_ready_ = true;
     winners_ready_rows_ = 1;
-    cached_picks_rows_ = 0;
   }
 
-  void merge_picks_with_max(int rows, int32_t *out, float *max_out) {
+  void merge_picks(int rows, int32_t *out) {
     if (winners_ready_rows_ < rows) {
       for (int c = 0; c < C_; ++c) {
         auto &S = cs_[static_cast<size_t>(c)];
@@ -7393,8 +5599,7 @@ class TpModel final : public TpStepModel {
       auto &S = cs_[static_cast<size_t>(c)];
       S.q->memcpy(S.winners_host, S.winners_d, size_t(rows) * sizeof(Winner));
     }
-    for (int c = 0; c < C_; ++c)
-      cs_[static_cast<size_t>(c)].q->wait_and_throw();
+    wait_cards();
     for (int r = 0; r < rows; ++r) {
       float best_v = -std::numeric_limits<float>::infinity();
       int32_t best_id = -1;
@@ -7408,21 +5613,18 @@ class TpModel final : public TpStepModel {
         }
       }
       out[r] = best_id;
-      if (max_out) max_out[r] = best_v;
     }
   }
 
-  void merge_picks(int rows, int32_t *out) { merge_picks_with_max(rows, out, nullptr); }
-
   void alloc_dsa_block_kv(CardState &S, TpBlock &B) {
     const size_t total_tok = size_t(num_slots_) * ctx_;
-    if (kv_mode_ == arch::nemochonk::KvMode::int4) {
+    if (kv_mode_ == KvMode::int4) {
       B.int4_kv.keys = S.alloc<uint8_t>(total_tok * 128);
       B.int4_kv.values = S.alloc<uint8_t>(total_tok * 128);
       B.int4_kv.ks = S.alloc<bf16>(total_tok * 4);
       B.int4_kv.vs = S.alloc<bf16>(total_tok * 4);
       B.index_keys_fp8 = S.alloc<uint8_t>(total_tok * kIdxDim);
-    } else if (kv_mode_ == arch::nemochonk::KvMode::int8_v4) {
+    } else if (kv_mode_ == KvMode::int8_v4) {
       B.packed_kv.keys = S.alloc<int8_t>(total_tok * kDsaDim);
       B.packed_kv.values = S.alloc<uint8_t>(total_tok * 128);
       B.packed_kv.ks = S.alloc<float>(total_tok);
@@ -7435,7 +5637,7 @@ class TpModel final : public TpStepModel {
     }
   }
 
-  // ---------- Load MTP Sidecar (nemochonk-mxfp4-v1 OR legacy mtp.bin/mtp.tsv) ----------
+  // ---------- The MTP layer (mtp/ of the pack) ----------
   void load_mtp_sidecar(const std::string &mtp_dir, bool use_int8, bool use_int8_full) {
     const int lh_dsa = kDsaHeadsTotal / C_;
     auto upload_f32 = [](CardState &S, const void *src, size_t count) -> float * {
@@ -7461,241 +5663,108 @@ class TpModel final : public TpStepModel {
     }
 
     const std::filesystem::path mp(mtp_dir);
-    if (std::filesystem::exists(mp / "mtp-dense.safetensors")) {
-      SafetensorsFile df((mp / "mtp-dense.safetensors").string());
-      SafetensorsFile ef((mp / "mtp-experts-mxfp4.safetensors").string());
-      auto get_f32 = [&](const std::string &k) -> const float * {
-        const auto &t = df.at(k);
-        ensure(t.dtype == "F32", "MTP expected F32: " + k);
-        return reinterpret_cast<const float *>(t.ptr);
-      };
-      auto get_mat_bf16 = [&](const std::string &k, int rows, int cols, std::vector<uint16_t> &out) {
-        if (df.has(k + ".q8_0")) {
-          const auto &t = df.at(k + ".q8_0");
-          decode_q8_0_to_bf16(t.ptr, rows, cols, out);
-        } else {
-          const auto &t = df.at(k);
-          ensure(t.dtype == "BF16" && t.nbytes == size_t(rows) * cols * 2, "MTP BF16 mismatch: " + k);
-          out.resize(size_t(rows) * cols);
-          std::memcpy(out.data(), t.ptr, t.nbytes);
-        }
-      };
+    const PackFile df((mp / "mtp-dense.safetensors").string());
+    const PackFile ef((mp / "mtp-experts-mxfp4.safetensors").string());
+    std::vector<uint16_t> m_eh, m_q, m_k, m_v, m_o, m_iqb, m_ik, m_ip, m_ld, m_lu, m_su, m_sd, m_rg;
+    df.dense("mtp_linear.weight", kDim, 2 * kDim, m_eh);
+    df.dense("mtp_layers.0.attention.wq.weight", kDsaHeadsTotal * kDsaDim, kDim, m_q);
+    df.dense("mtp_layers.0.attention.wk.weight", kDsaDim, kDim, m_k);
+    df.dense("mtp_layers.0.attention.wv.weight", kDsaDim, kDim, m_v);
+    df.dense("mtp_layers.0.attention.wo.weight", kDim, kDsaHeadsTotal * kDsaDim, m_o);
+    df.dense("mtp_layers.0.attention.indexer.wq_b.weight", kIdxHeads * kIdxDim, kDim, m_iqb);
+    df.dense("mtp_layers.0.attention.indexer.wk.weight", kIdxDim, kDim, m_ik);
+    df.dense("mtp_layers.0.attention.indexer.weights_proj.weight", kIdxHeads, kDim, m_ip);
+    df.dense("mtp_layers.0.routed_expert_down_proj.weight", kLatent, kDim, m_ld);
+    df.dense("mtp_layers.0.routed_expert_up_proj.weight", kDim, kLatent, m_lu);
+    df.dense("mtp_layers.0.shared_experts.w1.weight", kExpHidden, kDim, m_su);
+    df.dense("mtp_layers.0.shared_experts.w2.weight", kDim, kExpHidden, m_sd);
+    df.dense("mtp_layers.0.gate.weight", kExperts, kDim, m_rg);
 
-      std::vector<uint16_t> m_eh, m_q, m_k, m_v, m_o, m_iqb, m_ik, m_ip, m_ld, m_lu, m_su, m_sd, m_rg;
-      get_mat_bf16("mtp_linear.weight", kDim, 2 * kDim, m_eh);
-      get_mat_bf16("mtp_layers.0.attention.wq.weight", kDsaHeadsTotal * kDsaDim, kDim, m_q);
-      get_mat_bf16("mtp_layers.0.attention.wk.weight", kDsaDim, kDim, m_k);
-      get_mat_bf16("mtp_layers.0.attention.wv.weight", kDsaDim, kDim, m_v);
-      get_mat_bf16("mtp_layers.0.attention.wo.weight", kDim, kDsaHeadsTotal * kDsaDim, m_o);
-      get_mat_bf16("mtp_layers.0.attention.indexer.wq_b.weight", kIdxHeads * kIdxDim, kDim, m_iqb);
-      get_mat_bf16("mtp_layers.0.attention.indexer.wk.weight", kIdxDim, kDim, m_ik);
-      get_mat_bf16("mtp_layers.0.attention.indexer.weights_proj.weight", kIdxHeads, kDim, m_ip);
-      get_mat_bf16("mtp_layers.0.routed_expert_down_proj.weight", kLatent, kDim, m_ld);
-      get_mat_bf16("mtp_layers.0.routed_expert_up_proj.weight", kDim, kLatent, m_lu);
-      get_mat_bf16("mtp_layers.0.shared_experts.w1.weight", kExpHidden, kDim, m_su);
-      get_mat_bf16("mtp_layers.0.shared_experts.w2.weight", kDim, kExpHidden, m_sd);
-      get_mat_bf16("mtp_layers.0.gate.weight", kExperts, kDim, m_rg);
+    std::vector<uint16_t> tmp;
+    for (int c = 0; c < C_; ++c) {
+      auto &S = cs_[static_cast<size_t>(c)];
+      auto &B = S.mtp_blk;
+      S.mtp_enorm = upload_f32(S, df.f32("mtp_norm_e.weight", kDim), kDim);
+      S.mtp_hnorm = upload_f32(S, df.f32("mtp_norm_h.weight", kDim), kDim);
+      S.mtp_head_norm = upload_f32(S, df.f32("mtp_norm.weight", kDim), kDim);
+      pack_and_upload_mat(S, m_eh.data(), kDim, 2 * kDim, use_int8, S.mtp_eh_proj);
 
-      std::vector<float> rg_f32(size_t(kExperts) * kDim);
-      for (size_t i = 0; i < rg_f32.size(); ++i)
-        rg_f32[i] = kernels::bf16_value(m_rg[i]);
+      B.attn_norm = upload_f32(S, df.f32("mtp_layers.0.attention_norm.weight", kDim), kDim);
+      B.ffn_norm = upload_f32(S, df.f32("mtp_layers.0.ffn_norm.weight", kDim), kDim);
+      B.ffn_pre_exp_norm = upload_f32(S, df.f32("mtp_layers.0.shortcut_moe_pre_norm.weight", kDim), kDim);
+      B.ffn_routed_norm = upload_f32(S, df.f32("mtp_layers.0.routed_expert_norm.weight", kLatent), kLatent);
+      B.exp_bias = upload_f32(S, df.f32("mtp_layers.0.router_biases", kExperts), kExperts);
+      B.idx_k_norm_w = upload_f32(S, df.f32("mtp_layers.0.attention.indexer.k_norm.weight", kIdxDim), kIdxDim);
+      B.idx_k_norm_b = upload_f32(S, df.f32("mtp_layers.0.attention.indexer.k_norm.bias", kIdxDim), kIdxDim);
+      B.idx_q_norm_w = upload_f32(S, df.f32("mtp_layers.0.attention.indexer.q_input_norm.weight", kDim), kDim);
+      B.idx_q_norm_b = upload_f32(S, df.f32("mtp_layers.0.attention.indexer.q_input_norm.bias", kDim), kDim);
 
-      std::vector<uint16_t> tmp;
-      for (int c = 0; c < C_; ++c) {
-        auto &S = cs_[static_cast<size_t>(c)];
-        auto &B = S.mtp_blk;
-        S.mtp_enorm = upload_f32(S, get_f32("mtp_norm_e.weight"), kDim);
-        S.mtp_hnorm = upload_f32(S, get_f32("mtp_norm_h.weight"), kDim);
-        S.mtp_head_norm = upload_f32(S, get_f32("mtp_norm.weight"), kDim);
-        pack_and_upload_mat(S, m_eh.data(), kDim, 2 * kDim, use_int8, S.mtp_eh_proj);
+      pack_and_upload_mat(S, m_q.data() + size_t(c) * lh_dsa * kDsaDim * kDim, lh_dsa * kDsaDim, kDim, use_int8, B.attn_q);
+      pack_and_upload_mat(S, m_k.data(), kDsaDim, kDim, use_int8, B.attn_k);
+      pack_and_upload_mat(S, m_v.data(), kDsaDim, kDim, use_int8, B.attn_v);
+      slice_col_bf16(m_o.data(), kDim, kDsaHeadsTotal * kDsaDim, c * lh_dsa * kDsaDim, lh_dsa * kDsaDim, tmp);
+      pack_and_upload_mat(S, tmp.data(), kDim, lh_dsa * kDsaDim, use_int8, B.attn_output);
 
-        B.attn_norm = upload_f32(S, get_f32("mtp_layers.0.attention_norm.weight"), kDim);
-        B.ffn_norm = upload_f32(S, get_f32("mtp_layers.0.ffn_norm.weight"), kDim);
-        B.ffn_pre_exp_norm = upload_f32(S, get_f32("mtp_layers.0.shortcut_moe_pre_norm.weight"), kDim);
-        B.ffn_routed_norm = upload_f32(S, get_f32("mtp_layers.0.routed_expert_norm.weight"), kLatent);
-        B.exp_bias = upload_f32(S, get_f32("mtp_layers.0.router_biases"), kExperts);
-        B.idx_k_norm_w = upload_f32(S, get_f32("mtp_layers.0.attention.indexer.k_norm.weight"), kIdxDim);
-        B.idx_k_norm_b = upload_f32(S, get_f32("mtp_layers.0.attention.indexer.k_norm.bias"), kIdxDim);
-        B.idx_q_norm_w = upload_f32(S, get_f32("mtp_layers.0.attention.indexer.q_input_norm.weight"), kDim);
-        B.idx_q_norm_b = upload_f32(S, get_f32("mtp_layers.0.attention.indexer.q_input_norm.bias"), kDim);
+      pack_and_upload_mat(S, m_iqb.data(), kIdxHeads * kIdxDim, kDim, false, B.idx_q_b);
+      pack_and_upload_mat(S, m_ik.data(), kIdxDim, kDim, false, B.idx_k);
+      std::vector<float> ip_f32(size_t(kIdxHeads) * kDim);
+      for (size_t z = 0; z < ip_f32.size(); ++z) ip_f32[z] = kernels::bf16_value(m_ip[z]);
+      B.idx_proj = upload_f32(S, ip_f32.data(), ip_f32.size());
 
-        pack_and_upload_mat(S, m_q.data() + size_t(c) * lh_dsa * kDsaDim * kDim, lh_dsa * kDsaDim, kDim, use_int8, B.attn_q);
-        pack_and_upload_mat(S, m_k.data(), kDsaDim, kDim, use_int8, B.attn_k);
-        pack_and_upload_mat(S, m_v.data(), kDsaDim, kDim, use_int8, B.attn_v);
-        slice_col_bf16(m_o.data(), kDim, kDsaHeadsTotal * kDsaDim, c * lh_dsa * kDsaDim, lh_dsa * kDsaDim, tmp);
-        pack_and_upload_mat(S, tmp.data(), kDim, lh_dsa * kDsaDim, use_int8, B.attn_output);
+      pack_and_upload_mat(S, m_ld.data(), kLatent, kDim, use_int8, B.ffn_latent_down);
+      pack_and_upload_mat(S, m_lu.data(), kDim, kLatent, use_int8, B.ffn_latent_up);
+      const int ln = kExpHidden / C_;
+      pack_and_upload_mat(S, m_su.data() + size_t(c) * ln * kDim, ln, kDim, use_int8_full, B.ffn_up);
+      slice_col_bf16(m_sd.data(), kDim, kExpHidden, c * ln, ln, tmp);
+      pack_and_upload_mat(S, tmp.data(), kDim, ln, use_int8_full, B.ffn_down);
 
-        pack_and_upload_mat(S, m_iqb.data(), kIdxHeads * kIdxDim, kDim, false, B.idx_q_b);
-        pack_and_upload_mat(S, m_ik.data(), kIdxDim, kDim, false, B.idx_k);
-        std::vector<float> ip_f32(size_t(kIdxHeads) * kDim);
-        for (size_t z = 0; z < ip_f32.size(); ++z) ip_f32[z] = kernels::bf16_value(m_ip[z]);
-        B.idx_proj = upload_f32(S, ip_f32.data(), ip_f32.size());
-
-        pack_and_upload_mat(S, m_ld.data(), kLatent, kDim, use_int8, B.ffn_latent_down);
-        pack_and_upload_mat(S, m_lu.data(), kDim, kLatent, use_int8, B.ffn_latent_up);
-        const int ln = kExpHidden / C_;
-        pack_and_upload_mat(S, m_su.data() + size_t(c) * ln * kDim, ln, kDim, use_int8_full, B.ffn_up);
-        slice_col_bf16(m_sd.data(), kDim, kExpHidden, c * ln, ln, tmp);
-        pack_and_upload_mat(S, tmp.data(), kDim, ln, use_int8_full, B.ffn_down);
-
-        B.router_f32 = upload_f32(S, rg_f32.data(), rg_f32.size());
-        pack_and_upload_mat(S, m_rg.data(), kExperts, kDim, false, B.router_hi);
-      }
-
-      auto load_mtp_exp = [&](bool is_up) {
-        const int ne = kExperts / C_;
-        const int n = is_up ? kExpHidden : kLatent;
-        const int k = is_up ? kLatent : kExpHidden;
-        constexpr int batch = 8;
-        for (int c = 0; c < C_; ++c) {
-          auto &ew = is_up ? cs_[static_cast<size_t>(c)].mtp_blk.exp_up : cs_[static_cast<size_t>(c)].mtp_blk.exp_down;
-          ew.mxfp4 = true;
-          ew.codes = cs_[static_cast<size_t>(c)].alloc<uint8_t>(size_t(ne) * kW4Codes);
-          ew.scales_u8 = cs_[static_cast<size_t>(c)].alloc<uint8_t>(size_t(ne) * kXf4Scales);
-        }
-        std::vector<uint8_t> codes(batch * kW4Codes), scales(batch * kXf4Scales);
-        std::vector<uint32_t> words(kW4Codes / 4);
-        const std::string sfx = is_up ? ".w1" : ".w2";
-        for (int base = 0; base < kExperts; base += batch) {
-          const int owner = base / ne;
-          const int local_base = base % ne;
-          for (int i = 0; i < batch; ++i) {
-            const std::string stem = "mtp_layers.0.experts." + std::to_string(base + i) + sfx;
-            const auto &tw = ef.at(stem + ".weight");
-            const auto &ts = ef.at(stem + ".weight_scale");
-            ensure(tw.nbytes == kW4Codes && ts.nbytes == kXf4Scales, "bad MTP MXFP4: " + stem);
-            std::memcpy(words.data(), tw.ptr, kW4Codes);
-            for (int row = 0; row < n; ++row) {
-              const uint8_t *srow = ts.ptr + size_t(row) * (k / 32);
-              for (int blk = 0; blk < k / 32; ++blk)
-                scales[size_t(i) * kXf4Scales + size_t(blk) * n + row] = srow[blk];
-            }
-            kernels::pack_w4_ct_rows(words.data(), n, k, 0, n, codes.data() + size_t(i) * kW4Codes);
-          }
-          auto &cs = cs_[static_cast<size_t>(owner)];
-          auto &ew = is_up ? cs.mtp_blk.exp_up : cs.mtp_blk.exp_down;
-          std::lock_guard<std::mutex> lk(cs.upload_mtx);
-          cs.q->memcpy(ew.codes + size_t(local_base) * kW4Codes, codes.data(), codes.size());
-          cs.q->memcpy(ew.scales_u8 + size_t(local_base) * kXf4Scales, scales.data(), scales.size()).wait_and_throw();
-        }
-      };
-      load_mtp_exp(true);
-      load_mtp_exp(false);
-    } else {
-      // Legacy mtp.bin + mtp.tsv
-      MappedFile mbin((mp / "mtp.bin").string());
-      std::ifstream tf((mp / "mtp.tsv").string());
-      ensure(tf.is_open(), "cannot open " + (mp / "mtp.tsv").string());
-      std::unordered_map<std::string, Spec> ms;
-      Spec s;
-      while (tf >> s.key >> s.type >> s.k >> s.n >> s.e >> s.offset >> s.bytes)
-        ms[s.key] = s;
-      auto rptr = [&](const std::string &k) -> const uint8_t * {
-        auto it = ms.find(k);
-        ensure(it != ms.end(), "missing mtp.tsv key: " + k);
-        return mbin.data + it->second.offset;
-      };
-      std::vector<uint16_t> tmp;
-      for (int c = 0; c < C_; ++c) {
-        auto &S = cs_[static_cast<size_t>(c)];
-        auto &B = S.mtp_blk;
-        S.mtp_enorm = upload_f32(S, rptr("nextn.enorm.weight"), kDim);
-        S.mtp_hnorm = upload_f32(S, rptr("nextn.hnorm.weight"), kDim);
-        S.mtp_head_norm = upload_f32(S, rptr("nextn.shared_head_norm.weight"), kDim);
-        pack_and_upload_mat(S, reinterpret_cast<const uint16_t *>(rptr("nextn.eh_proj.weight")), kDim, 2 * kDim,
-                            use_int8, S.mtp_eh_proj);
-        B.attn_norm = upload_f32(S, rptr("attn_norm.weight"), kDim);
-        B.ffn_norm = upload_f32(S, rptr("ffn_norm.weight"), kDim);
-        B.ffn_pre_exp_norm = upload_f32(S, rptr("ffn_pre_exp_norm.weight"), kDim);
-        B.ffn_routed_norm = upload_f32(S, rptr("ffn_routed_norm.weight"), kLatent);
-        B.exp_bias = upload_f32(S, rptr("exp_probs_b.bias"), kExperts);
-        B.idx_k_norm_w = upload_f32(S, rptr("indexer.k_norm.weight"), kIdxDim);
-        B.idx_k_norm_b = upload_f32(S, rptr("indexer.k_norm.bias"), kIdxDim);
-        B.idx_q_norm_w = upload_f32(S, rptr("indexer.q_norm.weight"), kDim);
-        B.idx_q_norm_b = upload_f32(S, rptr("indexer.q_norm.bias"), kDim);
-
-        pack_and_upload_mat(S, reinterpret_cast<const uint16_t *>(rptr("attn_q.weight")) + size_t(c) * lh_dsa * kDsaDim * kDim,
-                            lh_dsa * kDsaDim, kDim, use_int8, B.attn_q);
-        pack_and_upload_mat(S, reinterpret_cast<const uint16_t *>(rptr("attn_k.weight")), kDsaDim, kDim, use_int8, B.attn_k);
-        pack_and_upload_mat(S, reinterpret_cast<const uint16_t *>(rptr("attn_v.weight")), kDsaDim, kDim, use_int8, B.attn_v);
-        slice_col_bf16(reinterpret_cast<const uint16_t *>(rptr("attn_output.weight")), kDim, kDsaHeadsTotal * kDsaDim,
-                       c * lh_dsa * kDsaDim, lh_dsa * kDsaDim, tmp);
-        pack_and_upload_mat(S, tmp.data(), kDim, lh_dsa * kDsaDim, use_int8, B.attn_output);
-
-        pack_and_upload_mat(S, reinterpret_cast<const uint16_t *>(rptr("indexer.attn_q_b.weight")), kIdxHeads * kIdxDim, kDim,
-                            false, B.idx_q_b);
-        pack_and_upload_mat(S, reinterpret_cast<const uint16_t *>(rptr("indexer.attn_k.weight")), kIdxDim, kDim, false, B.idx_k);
-        B.idx_proj = upload_f32(S, rptr("indexer.proj.weight"), size_t(kIdxHeads) * kDim);
-
-        pack_and_upload_mat(S, reinterpret_cast<const uint16_t *>(rptr("ffn_latent_down.weight")), kLatent, kDim, use_int8,
-                            B.ffn_latent_down);
-        pack_and_upload_mat(S, reinterpret_cast<const uint16_t *>(rptr("ffn_latent_up.weight")), kDim, kLatent, use_int8,
-                            B.ffn_latent_up);
-        const int ln = kExpHidden / C_;
-        pack_and_upload_mat(S, reinterpret_cast<const uint16_t *>(rptr("ffn_up_shexp.weight")) + size_t(c) * ln * kDim,
-                            ln, kDim, use_int8_full, B.ffn_up);
-        slice_col_bf16(reinterpret_cast<const uint16_t *>(rptr("ffn_down_shexp.weight")), kDim, kExpHidden, c * ln, ln, tmp);
-        pack_and_upload_mat(S, tmp.data(), kDim, ln, use_int8_full, B.ffn_down);
-
-        const float *rf = reinterpret_cast<const float *>(rptr("ffn_gate_inp.weight"));
-        B.router_f32 = upload_f32(S, rf, size_t(kExperts) * kDim);
-        std::vector<uint16_t> rhi(size_t(kExperts) * kDim);
-        for (size_t i = 0; i < rhi.size(); ++i) rhi[i] = kernels::bf16_bits(rf[i]);
-        pack_and_upload_mat(S, rhi.data(), kExperts, kDim, false, B.router_hi);
-      }
-      // Load legacy GGUF-layout MXFP4 experts for MTP
-      auto load_mtp_gguf_exp = [&](bool is_up, const uint8_t *gguf_stack) {
-        const int ne = kExperts / C_;
-        const int n = is_up ? kExpHidden : kLatent;
-        const int k = is_up ? kLatent : kExpHidden;
-        constexpr int batch = 8;
-        for (int c = 0; c < C_; ++c) {
-          auto &ew = is_up ? cs_[static_cast<size_t>(c)].mtp_blk.exp_up : cs_[static_cast<size_t>(c)].mtp_blk.exp_down;
-          ew.mxfp4 = true;
-          ew.codes = cs_[static_cast<size_t>(c)].alloc<uint8_t>(size_t(ne) * kW4Codes);
-          ew.scales_u8 = cs_[static_cast<size_t>(c)].alloc<uint8_t>(size_t(ne) * kXf4Scales);
-        }
-        std::vector<uint8_t> codes(batch * kW4Codes), scales(batch * kXf4Scales);
-        std::vector<uint32_t> words(kW4Codes / 4);
-        for (int base = 0; base < kExperts; base += batch) {
-          const int owner = base / ne;
-          const int local_base = base % ne;
-          for (int i = 0; i < batch; ++i) {
-            const uint8_t *ebase = gguf_stack + size_t(base + i) * kXf4GgufExpertBytes;
-            for (int row = 0; row < n; ++row) {
-              const uint8_t *rp = ebase + size_t(row) * (k / 32) * 17;
-              for (int blk = 0; blk < k / 32; ++blk) {
-                const uint8_t *p = rp + blk * 17;
-                scales[size_t(i) * kXf4Scales + size_t(blk) * n + row] = p[0];
-                uint32_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
-                for (int j = 0; j < 8; ++j) {
-                  w0 |= uint32_t(p[1 + j] & 15u) << (4 * j);
-                  w1 |= uint32_t(p[1 + 8 + j] & 15u) << (4 * j);
-                  w2 |= uint32_t(p[1 + j] >> 4) << (4 * j);
-                  w3 |= uint32_t(p[1 + 8 + j] >> 4) << (4 * j);
-                }
-                uint32_t *dst = words.data() + size_t(row) * (k / 8) + size_t(blk) * 4;
-                dst[0] = w0; dst[1] = w1; dst[2] = w2; dst[3] = w3;
-              }
-            }
-            kernels::pack_w4_ct_rows(words.data(), n, k, 0, n, codes.data() + size_t(i) * kW4Codes);
-          }
-          auto &cs = cs_[static_cast<size_t>(owner)];
-          auto &ew = is_up ? cs.mtp_blk.exp_up : cs.mtp_blk.exp_down;
-          std::lock_guard<std::mutex> lk(cs.upload_mtx);
-          cs.q->memcpy(ew.codes + size_t(local_base) * kW4Codes, codes.data(), codes.size());
-          cs.q->memcpy(ew.scales_u8 + size_t(local_base) * kXf4Scales, scales.data(), scales.size()).wait_and_throw();
-        }
-      };
-      load_mtp_gguf_exp(true, rptr("ffn_up_exps.weight"));
-      load_mtp_gguf_exp(false, rptr("ffn_down_exps.weight"));
+      pack_and_upload_mat(S, m_rg.data(), kExperts, kDim, false, B.router);
     }
+
+    auto load_mtp_exp = [&](bool is_up) {
+      const int ne = kExperts / C_;
+      const int n = is_up ? kExpHidden : kLatent;
+      const int k = is_up ? kLatent : kExpHidden;
+      constexpr int batch = 8;
+      for (int c = 0; c < C_; ++c) {
+        auto &ew = is_up ? cs_[static_cast<size_t>(c)].mtp_blk.exp_up : cs_[static_cast<size_t>(c)].mtp_blk.exp_down;
+        ew.mxfp4 = true;
+        ew.codes = cs_[static_cast<size_t>(c)].alloc<uint8_t>(size_t(ne) * kW4Codes);
+        ew.scales_u8 = cs_[static_cast<size_t>(c)].alloc<uint8_t>(size_t(ne) * kXf4Scales);
+      }
+      std::vector<uint8_t> codes(batch * kW4Codes), scales(batch * kXf4Scales);
+      std::vector<uint32_t> words(kW4Codes / 4);
+      const std::string sfx = is_up ? ".w1" : ".w2";
+      for (int base = 0; base < kExperts; base += batch) {
+        const int owner = base / ne;
+        const int local_base = base % ne;
+        for (int i = 0; i < batch; ++i) {
+          const std::string stem = "mtp_layers.0.experts." + std::to_string(base + i) + sfx;
+          const auto &tw = ef.at(stem + ".weight");
+          const auto &ts = ef.at(stem + ".weight_scale");
+          ensure(tw.nbytes == kW4Codes && ts.nbytes == kXf4Scales, "bad MTP MXFP4: " + stem);
+          std::memcpy(words.data(), tw.ptr, kW4Codes);
+          for (int row = 0; row < n; ++row) {
+            const uint8_t *srow = ts.ptr + size_t(row) * (k / 32);
+            for (int blk = 0; blk < k / 32; ++blk)
+              scales[size_t(i) * kXf4Scales + size_t(blk) * n + row] = srow[blk];
+          }
+          kernels::pack_w4_ct_rows(words.data(), n, k, 0, n, codes.data() + size_t(i) * kW4Codes);
+        }
+        auto &cs = cs_[static_cast<size_t>(owner)];
+        auto &ew = is_up ? cs.mtp_blk.exp_up : cs.mtp_blk.exp_down;
+        std::lock_guard<std::mutex> lk(cs.upload_mtx);
+        cs.q->memcpy(ew.codes + size_t(local_base) * kW4Codes, codes.data(), codes.size());
+        cs.q->memcpy(ew.scales_u8 + size_t(local_base) * kXf4Scales, scales.data(), scales.size()).wait_and_throw();
+      }
+    };
+    load_mtp_exp(true);
+    load_mtp_exp(false);
     has_mtp_ = true;
-    ensure_verify_tapes((num_slots_ > 1 && multi_draft_cap_ > 0) ? arch::nemochonk::kMaxMultiVerifyRows : 4);
+    ensure_verify_tapes((num_slots_ > 1 && multi_draft_cap_ > 0) ? kMaxMultiVerifyRows : 4);
   }
 
-  // ---------- Pack loader (nemochonk-{mxfp4,iq}-v1: trunk.safetensors + 28x experts-{mxfp4,iq}-L*.safetensors) ----------
-  // On-load INT4 g128 RTN lm_head for DBlaze-2 drafter only (target verify lm_head stays exact INT8!)
+  // The drafter's own copy of the lm_head in INT4 (the target keeps its INT8 one).
   void pack_and_upload_w4_head(CardState &S, const uint16_t *bf16_rows, int n, int k) {
     ensure((n % 16) == 0 && (k % kernels::kW4Group) == 0, "w4 draft lm_head shape must align to 16 x 128");
     const size_t words_per_row = static_cast<size_t>(k / 8);
@@ -7739,31 +5808,7 @@ class TpModel final : public TpStepModel {
   }
 
   void load_pack_weights(const std::string &dir, bool use_int8, bool use_int8_full) {
-    SafetensorsFile trunk((std::filesystem::path(dir) / "trunk.safetensors").string());
-    is_mixed_pack_ = false;
-    is_iq_pack_ = false;
-    for (int b_id = 0; b_id < 40; ++b_id) {
-      char fn_m[64], fn_i[64];
-      std::snprintf(fn_m, sizeof(fn_m), "experts-mixed-L%02d.safetensors", b_id);
-      std::snprintf(fn_i, sizeof(fn_i), "experts-iq-L%02d.safetensors", b_id);
-      if (std::filesystem::exists(std::filesystem::path(dir) / fn_m))
-        is_mixed_pack_ = true;
-      if (std::filesystem::exists(std::filesystem::path(dir) / fn_i))
-        is_iq_pack_ = true;
-    }
-    if (is_iq_pack_ || is_mixed_pack_) {
-      for (int c = 0; c < C_; ++c) {
-        auto &S = cs_[static_cast<size_t>(c)];
-        S.iq2xxs_grid_d = S.alloc<uint64_t>(256);
-        S.iq2s_grid_d = S.alloc<uint64_t>(1024);
-        S.iq3s_grid_d = S.alloc<uint32_t>(512);
-        S.iq_ksigns_d = S.alloc<uint8_t>(128);
-        S.q->memcpy(S.iq2xxs_grid_d, iq::kIq2xxsGrid, sizeof(iq::kIq2xxsGrid));
-        S.q->memcpy(S.iq2s_grid_d, iq::kIq2sGrid, sizeof(iq::kIq2sGrid));
-        S.q->memcpy(S.iq3s_grid_d, iq::kIq3sGrid, sizeof(iq::kIq3sGrid));
-        S.q->memcpy(S.iq_ksigns_d, iq::kSignsIq2xs, sizeof(iq::kSignsIq2xs)).wait_and_throw();
-      }
-    }
+    const PackFile trunk((std::filesystem::path(dir) / "trunk.safetensors").string());
     const int lh_gdp = kGdpHeadsTotal / C_;
     const int lh_dsa = kDsaHeadsTotal / C_;
     const size_t gdp_ch = size_t(lh_gdp) * (4 * kGdpKey + 3 * kGdpVal);
@@ -7776,31 +5821,6 @@ class TpModel final : public TpStepModel {
       return dst;
     };
 
-    auto read_dense_bf16 = [&](const std::string &key, int rows, int cols, std::vector<uint16_t> &out) {
-      if (trunk.has(key + ".q8_0")) {
-        const auto &t = trunk.at(key + ".q8_0");
-        decode_q8_0_to_bf16(t.ptr, rows, cols, out);
-      } else if (trunk.has(key + ".q6_k")) {
-        const auto &tq6 = trunk.at(key + ".q6_k");
-        ensure(cols % 256 == 0, "Q6_K cols must be multiple of 256: " + key);
-        const size_t rb = size_t(cols / 256) * 210;
-        ensure(tq6.nbytes == size_t(rows) * rb, "Q6_K byte size mismatch: " + key);
-        out.resize(size_t(rows) * cols);
-        std::vector<float> tmp(static_cast<size_t>(cols));
-        for (int r = 0; r < rows; ++r) {
-          iq::dequant_q6_k_row(tq6.ptr + size_t(r) * rb, tmp.data(), cols);
-          uint16_t *dst_r = out.data() + size_t(r) * cols;
-          for (int j = 0; j < cols; ++j)
-            dst_r[j] = kernels::bf16_bits(tmp[static_cast<size_t>(j)]);
-        }
-      } else {
-        const auto &t = trunk.at(key);
-        ensure(t.dtype == "BF16" && t.nbytes == size_t(rows) * cols * 2, "pack dense mismatch: " + key);
-        out.resize(size_t(rows) * cols);
-        std::memcpy(out.data(), t.ptr, t.nbytes);
-      }
-    };
-
     const int threads = env_int("XEN_NEMO_LOAD_THREADS", 12, 1, 40);
     std::atomic<int> next_blk{0};
     std::atomic<bool> failed{false};
@@ -7811,9 +5831,7 @@ class TpModel final : public TpStepModel {
       const std::string pfx = "blk." + std::to_string(b_id) + ".";
       const bool is_dsa = trunk.has(pfx + "indexer.attn_k.weight");
       const bool is_moe = trunk.has(pfx + "ffn_gate_inp.weight");
-      const bool has_ffn = trunk.has(pfx + "ffn_up.weight.q8_0") || trunk.has(pfx + "ffn_up_shexp.weight.q8_0") ||
-                           trunk.has(pfx + "ffn_up.weight.q6_k") || trunk.has(pfx + "ffn_up_shexp.weight.q6_k") ||
-                           trunk.has(pfx + "ffn_up.weight") || trunk.has(pfx + "ffn_up_shexp.weight");
+      const bool has_ffn = is_moe || trunk.has(pfx + "ffn_up.weight.q8_0");
 
       for (int c = 0; c < C_; ++c) {
         auto &S = cs_[static_cast<size_t>(c)];
@@ -7834,50 +5852,46 @@ class TpModel final : public TpStepModel {
       }
 
       // 1D / small params
-      auto upload_param_all = [&](const std::string &name, auto assign_fn) {
+      auto upload_param_all = [&](const std::string &name, size_t count, auto assign_fn) {
         if (!trunk.has(pfx + name)) return;
-        const auto &t = trunk.at(pfx + name);
-        if (t.dtype == "F16") {
-          std::vector<float> vf;
-          decode_f16_to_f32(reinterpret_cast<const uint16_t *>(t.ptr), t.nbytes / 2, vf);
-          for (int c = 0; c < C_; ++c)
-            assign_fn(cs_[static_cast<size_t>(c)].blocks[static_cast<size_t>(b_id)],
-                      upload_f32(cs_[static_cast<size_t>(c)], vf.data(), vf.size()));
+        std::vector<float> wide;
+        const float *src = nullptr;
+        if (trunk.at(pfx + name).dtype == model::DType::f16) {
+          decode_f16_to_f32(reinterpret_cast<const uint16_t *>(trunk.bytes(pfx + name, count * 2)), count, wide);
+          src = wide.data();
         } else {
-          ensure(t.dtype == "F32", "expected F32/F16: " + pfx + name);
-          for (int c = 0; c < C_; ++c)
-            assign_fn(cs_[static_cast<size_t>(c)].blocks[static_cast<size_t>(b_id)],
-                      upload_f32(cs_[static_cast<size_t>(c)], t.ptr, t.nbytes / 4));
+          src = trunk.f32(pfx + name, count);
         }
+        for (auto &S : cs_) assign_fn(S.blocks[static_cast<size_t>(b_id)], upload_f32(S, src, count));
       };
-      upload_param_all("attn_norm.weight", [](TpBlock &b, float *p) { b.attn_norm = p; });
-      upload_param_all("ffn_norm.weight", [](TpBlock &b, float *p) { b.ffn_norm = p; });
-      upload_param_all("ffn_pre_exp_norm.weight", [](TpBlock &b, float *p) { b.ffn_pre_exp_norm = p; });
-      upload_param_all("ffn_routed_norm.weight", [](TpBlock &b, float *p) { b.ffn_routed_norm = p; });
-      upload_param_all("hc_attn_read.weight", [](TpBlock &b, float *p) { b.hc_attn_read = p; });
-      upload_param_all("hc_attn_write.weight", [](TpBlock &b, float *p) { b.hc_attn_write = p; });
-      upload_param_all("hc_attn_mix.weight", [](TpBlock &b, float *p) { b.hc_attn_mix = p; });
-      upload_param_all("hc_ffn_read.weight", [](TpBlock &b, float *p) { b.hc_ffn_read = p; });
-      upload_param_all("hc_ffn_write.weight", [](TpBlock &b, float *p) { b.hc_ffn_write = p; });
-      upload_param_all("hc_ffn_mix.weight", [](TpBlock &b, float *p) { b.hc_ffn_mix = p; });
-      upload_param_all("hc_moe_read.weight", [](TpBlock &b, float *p) { b.hc_moe_read = p; });
-      upload_param_all("exp_probs_b.bias", [](TpBlock &b, float *p) { b.exp_bias = p; });
+      upload_param_all("attn_norm.weight", kDim, [](TpBlock &b, float *p) { b.attn_norm = p; });
+      upload_param_all("ffn_norm.weight", kDim, [](TpBlock &b, float *p) { b.ffn_norm = p; });
+      upload_param_all("ffn_pre_exp_norm.weight", kDim, [](TpBlock &b, float *p) { b.ffn_pre_exp_norm = p; });
+      upload_param_all("ffn_routed_norm.weight", kLatent, [](TpBlock &b, float *p) { b.ffn_routed_norm = p; });
+      upload_param_all("hc_attn_read.weight", 3, [](TpBlock &b, float *p) { b.hc_attn_read = p; });
+      upload_param_all("hc_attn_write.weight", 3, [](TpBlock &b, float *p) { b.hc_attn_write = p; });
+      upload_param_all("hc_attn_mix.weight", 9, [](TpBlock &b, float *p) { b.hc_attn_mix = p; });
+      upload_param_all("hc_ffn_read.weight", 3, [](TpBlock &b, float *p) { b.hc_ffn_read = p; });
+      upload_param_all("hc_ffn_write.weight", 3, [](TpBlock &b, float *p) { b.hc_ffn_write = p; });
+      upload_param_all("hc_ffn_mix.weight", 9, [](TpBlock &b, float *p) { b.hc_ffn_mix = p; });
+      upload_param_all("hc_moe_read.weight", 3, [](TpBlock &b, float *p) { b.hc_moe_read = p; });
+      upload_param_all("exp_probs_b.bias", kExperts, [](TpBlock &b, float *p) { b.exp_bias = p; });
 
       std::vector<uint16_t> tmp;
       if (!is_dsa) {
         std::vector<uint16_t> mq, mk, mv, mg, ma, mb, mo;
-        read_dense_bf16(pfx + "attn_q.weight", kGdpHeadsTotal * kGdpKey, kDim, mq);
-        read_dense_bf16(pfx + "attn_k.weight", kGdpUpdates * kGdpHeadsTotal * kGdpKey, kDim, mk);
-        read_dense_bf16(pfx + "attn_v.weight", kGdpUpdates * kGdpHeadsTotal * kGdpVal, kDim, mv);
-        read_dense_bf16(pfx + "attn_gate.weight", kGdpHeadsTotal * kGdpVal, kDim, mg);
-        read_dense_bf16(pfx + "ssm_alpha.weight", kGdpHeadsTotal, kDim, ma);
-        read_dense_bf16(pfx + "ssm_beta.weight", kGdpUpdates * kGdpHeadsTotal, kDim, mb);
-        read_dense_bf16(pfx + "attn_output.weight", kDim, kGdpHeadsTotal * kGdpVal, mo);
+        trunk.dense(pfx + "attn_q.weight", kGdpHeadsTotal * kGdpKey, kDim, mq);
+        trunk.dense(pfx + "attn_k.weight", kGdpUpdates * kGdpHeadsTotal * kGdpKey, kDim, mk);
+        trunk.dense(pfx + "attn_v.weight", kGdpUpdates * kGdpHeadsTotal * kGdpVal, kDim, mv);
+        trunk.dense(pfx + "attn_gate.weight", kGdpHeadsTotal * kGdpVal, kDim, mg);
+        trunk.dense(pfx + "ssm_alpha.weight", kGdpHeadsTotal, kDim, ma);
+        trunk.dense(pfx + "ssm_beta.weight", kGdpUpdates * kGdpHeadsTotal, kDim, mb);
+        trunk.dense(pfx + "attn_output.weight", kDim, kGdpHeadsTotal * kGdpVal, mo);
 
-        const float *pa = reinterpret_cast<const float *>(trunk.at(pfx + "ssm_a.weight").ptr);
-        const float *pdt = reinterpret_cast<const float *>(trunk.at(pfx + "ssm_dt.bias").ptr);
-        const float *pnorm = reinterpret_cast<const float *>(trunk.at(pfx + "ssm_norm.weight").ptr);
-        const float *pconv = reinterpret_cast<const float *>(trunk.at(pfx + "ssm_conv1d.weight").ptr);
+        const float *pa = trunk.f32(pfx + "ssm_a.weight", kGdpHeadsTotal);
+        const float *pdt = trunk.f32(pfx + "ssm_dt.bias", kGdpHeadsTotal);
+        const float *pnorm = trunk.f32(pfx + "ssm_norm.weight", kGdpHeadsTotal * kGdpVal);
+        const float *pconv = trunk.f32(pfx + "ssm_conv1d.weight", size_t(kGdpHeadsTotal) * (4 * kGdpKey + 3 * kGdpVal) * 4);
 
         std::vector<uint16_t> qkvg_buf(gdp_qkvg_n * kDim);
         std::vector<uint16_t> ab_buf(size_t(4 * lh_gdp) * kDim);
@@ -7929,19 +5943,19 @@ class TpModel final : public TpStepModel {
         }
       } else {
         std::vector<uint16_t> mq, mk, mv, mo, miqb, mik, mip;
-        read_dense_bf16(pfx + "attn_q.weight", kDsaHeadsTotal * kDsaDim, kDim, mq);
-        read_dense_bf16(pfx + "attn_k.weight", kDsaDim, kDim, mk);
-        read_dense_bf16(pfx + "attn_v.weight", kDsaDim, kDim, mv);
-        read_dense_bf16(pfx + "attn_output.weight", kDim, kDsaHeadsTotal * kDsaDim, mo);
-        read_dense_bf16(pfx + "indexer.attn_q_b.weight", kIdxHeads * kIdxDim, kDim, miqb);
-        read_dense_bf16(pfx + "indexer.attn_k.weight", kIdxDim, kDim, mik);
-        read_dense_bf16(pfx + "indexer.proj.weight", kIdxHeads, kDim, mip);
+        trunk.dense(pfx + "attn_q.weight", kDsaHeadsTotal * kDsaDim, kDim, mq);
+        trunk.dense(pfx + "attn_k.weight", kDsaDim, kDim, mk);
+        trunk.dense(pfx + "attn_v.weight", kDsaDim, kDim, mv);
+        trunk.dense(pfx + "attn_output.weight", kDim, kDsaHeadsTotal * kDsaDim, mo);
+        trunk.dense(pfx + "indexer.attn_q_b.weight", kIdxHeads * kIdxDim, kDim, miqb);
+        trunk.dense(pfx + "indexer.attn_k.weight", kIdxDim, kDim, mik);
+        trunk.dense(pfx + "indexer.proj.weight", kIdxHeads, kDim, mip);
         std::vector<float> ip_f32(size_t(kIdxHeads) * kDim);
         for (size_t z = 0; z < ip_f32.size(); ++z) ip_f32[z] = kernels::bf16_value(mip[z]);
-        upload_param_all("indexer.k_norm.weight", [](TpBlock &b, float *p) { b.idx_k_norm_w = p; });
-        upload_param_all("indexer.k_norm.bias", [](TpBlock &b, float *p) { b.idx_k_norm_b = p; });
-        upload_param_all("indexer.q_norm.weight", [](TpBlock &b, float *p) { b.idx_q_norm_w = p; });
-        upload_param_all("indexer.q_norm.bias", [](TpBlock &b, float *p) { b.idx_q_norm_b = p; });
+        upload_param_all("indexer.k_norm.weight", kIdxDim, [](TpBlock &b, float *p) { b.idx_k_norm_w = p; });
+        upload_param_all("indexer.k_norm.bias", kIdxDim, [](TpBlock &b, float *p) { b.idx_k_norm_b = p; });
+        upload_param_all("indexer.q_norm.weight", kDim, [](TpBlock &b, float *p) { b.idx_q_norm_w = p; });
+        upload_param_all("indexer.q_norm.bias", kDim, [](TpBlock &b, float *p) { b.idx_q_norm_b = p; });
         for (int c = 0; c < C_; ++c) {
           auto &S = cs_[static_cast<size_t>(c)];
           auto &B = S.blocks[static_cast<size_t>(b_id)];
@@ -7958,8 +5972,8 @@ class TpModel final : public TpStepModel {
 
       if (has_ffn && !is_moe) {
         std::vector<uint16_t> mup, mdn;
-        read_dense_bf16(pfx + "ffn_up.weight", kDenseHidden, kDim, mup);
-        read_dense_bf16(pfx + "ffn_down.weight", kDim, kDenseHidden, mdn);
+        trunk.dense(pfx + "ffn_up.weight", kDenseHidden, kDim, mup);
+        trunk.dense(pfx + "ffn_down.weight", kDim, kDenseHidden, mdn);
         const int ln = kDenseHidden / C_;
         for (int c = 0; c < C_; ++c) {
           auto &S = cs_[static_cast<size_t>(c)];
@@ -7970,14 +5984,11 @@ class TpModel final : public TpStepModel {
         }
       } else if (is_moe) {
         std::vector<uint16_t> msu, msd, mld, mlu, mrg;
-        read_dense_bf16(pfx + "ffn_up_shexp.weight", kExpHidden, kDim, msu);
-        read_dense_bf16(pfx + "ffn_down_shexp.weight", kDim, kExpHidden, msd);
-        read_dense_bf16(pfx + "ffn_latent_down.weight", kLatent, kDim, mld);
-        read_dense_bf16(pfx + "ffn_latent_up.weight", kDim, kLatent, mlu);
-        read_dense_bf16(pfx + "ffn_gate_inp.weight", kExperts, kDim, mrg);
-        std::vector<float> rg_f32(size_t(kExperts) * kDim);
-        for (size_t i = 0; i < rg_f32.size(); ++i)
-          rg_f32[i] = kernels::bf16_value(mrg[i]);
+        trunk.dense(pfx + "ffn_up_shexp.weight", kExpHidden, kDim, msu);
+        trunk.dense(pfx + "ffn_down_shexp.weight", kDim, kExpHidden, msd);
+        trunk.dense(pfx + "ffn_latent_down.weight", kLatent, kDim, mld);
+        trunk.dense(pfx + "ffn_latent_up.weight", kDim, kLatent, mlu);
+        trunk.dense(pfx + "ffn_gate_inp.weight", kExperts, kDim, mrg);
         const int ln = kExpHidden / C_;
         for (int c = 0; c < C_; ++c) {
           auto &S = cs_[static_cast<size_t>(c)];
@@ -7987,74 +5998,21 @@ class TpModel final : public TpStepModel {
           pack_and_upload_mat(S, tmp.data(), kDim, ln, use_int8_full, B.ffn_down);
           pack_and_upload_mat(S, mld.data(), kLatent, kDim, use_int8, B.ffn_latent_down);
           pack_and_upload_mat(S, mlu.data(), kDim, kLatent, use_int8, B.ffn_latent_up);
-          B.router_f32 = upload_f32(S, rg_f32.data(), rg_f32.size());
-          pack_and_upload_mat(S, mrg.data(), kExperts, kDim, false, B.router_hi);
+          pack_and_upload_mat(S, mrg.data(), kExperts, kDim, false, B.router);
         }
 
-        std::filesystem::path epath;
-        for (const char *pat : {"experts-mixed-L%02d.safetensors", "experts-iq-L%02d.safetensors",
-                                "experts-mxfp4-L%02d.safetensors"}) {
-          char efn[64];
-          std::snprintf(efn, sizeof(efn), pat, b_id);
-          auto cand = std::filesystem::path(dir) / efn;
-          if (std::filesystem::exists(cand)) {
-            epath = std::move(cand);
-            break;
-          }
-        }
-        ensure(!epath.empty(), "missing expert pack file for block " + std::to_string(b_id));
-        SafetensorsFile ef(epath.string());
+        char file[64];
+        std::snprintf(file, sizeof(file), "experts-mxfp4-L%02d.safetensors", b_id);
+        const PackFile ef((std::filesystem::path(dir) / file).string());
         auto load_exp = [&](bool is_up) {
           const int ne = kExperts / C_;
           const int n = is_up ? kExpHidden : kLatent;
           const int k = is_up ? kLatent : kExpHidden;
           constexpr int batch = 8;
           const std::string kind = is_up ? "ffn_up_exps." : "ffn_down_exps.";
-          const std::string probe_iq = pfx + kind + "0.iq_blocks";
-          if (ef.has(probe_iq)) {
-            const auto &ti0 = ef.at(probe_iq);
-            ensure(ti0.nbytes > 0 && (ti0.nbytes % size_t(n)) == 0, "bad IQ row bytes: " + probe_iq);
-            const size_t row_bytes = ti0.nbytes / size_t(n);
-            const uint8_t fmt = iq::iq_fmt_from_row_bytes(row_bytes, k);
-            ensure(fmt == 1 || fmt == 3 || fmt == 4, "unsupported IQ block width for " + probe_iq);
-            const size_t exp_bytes = size_t(n) * row_bytes;
-            for (int c = 0; c < C_; ++c) {
-              auto &ew = is_up ? cs_[static_cast<size_t>(c)].blocks[static_cast<size_t>(b_id)].exp_up
-                               : cs_[static_cast<size_t>(c)].blocks[static_cast<size_t>(b_id)].exp_down;
-              ew.mxfp4 = false;
-              ew.iq_fmt = fmt;
-              ew.iq_blocks = cs_[static_cast<size_t>(c)].alloc<uint8_t>(size_t(ne) * exp_bytes);
-            }
-            std::vector<uint8_t> staging(batch * exp_bytes);
-            for (int base = 0; base < kExperts; base += batch) {
-              const int owner = base / ne;
-              const int local_base = base % ne;
-              for (int i = 0; i < batch; ++i) {
-                const std::string stem = pfx + kind + std::to_string(base + i);
-                const auto &ti = ef.at(stem + ".iq_blocks");
-                ensure(ti.nbytes == exp_bytes, "bad IQ pack expert: " + stem);
-                std::memcpy(staging.data() + size_t(i) * exp_bytes, ti.ptr, exp_bytes);
-              }
-              auto &cs = cs_[static_cast<size_t>(owner)];
-              auto &ew = is_up ? cs.blocks[static_cast<size_t>(b_id)].exp_up
-                               : cs.blocks[static_cast<size_t>(b_id)].exp_down;
-              std::lock_guard<std::mutex> lk(cs.upload_mtx);
-              cs.q->memcpy(ew.iq_blocks + size_t(local_base) * exp_bytes, staging.data(), staging.size())
-                  .wait_and_throw();
-            }
-            ++iq_tensors_;
-            if (fmt == 1)
-              ++iq2xxs_tensors_;
-            else if (fmt == 3)
-              ++iq2s_tensors_;
-            else if (fmt == 4)
-              ++iq3s_tensors_;
-            return;
-          }
           for (int c = 0; c < C_; ++c) {
             auto &ew = is_up ? cs_[static_cast<size_t>(c)].blocks[static_cast<size_t>(b_id)].exp_up
                              : cs_[static_cast<size_t>(c)].blocks[static_cast<size_t>(b_id)].exp_down;
-            ew.iq_fmt = 0;
             ew.mxfp4 = true;
             ew.codes = cs_[static_cast<size_t>(c)].alloc<uint8_t>(size_t(ne) * kW4Codes);
             ew.scales_u8 = cs_[static_cast<size_t>(c)].alloc<uint8_t>(size_t(ne) * kXf4Scales);
@@ -8084,7 +6042,6 @@ class TpModel final : public TpStepModel {
             cs.q->memcpy(ew.codes + size_t(local_base) * kW4Codes, codes.data(), codes.size());
             cs.q->memcpy(ew.scales_u8 + size_t(local_base) * kXf4Scales, scales.data(), scales.size()).wait_and_throw();
           }
-          ++mxfp4_tensors_;
         };
         load_exp(true);
         load_exp(false);
@@ -8112,7 +6069,7 @@ class TpModel final : public TpStepModel {
 
     // Embeddings (dequantized in parallel into host RAM) + LM head + output_norm + hc_head_read
     {
-      const auto &et = trunk.at("token_embd.weight.q8_0");
+      const uint8_t *et = trunk.q8_0("token_embd.weight", kVocab, kDim);
       emb_table_owned_.resize(size_t(kVocab) * kDim);
       std::vector<std::future<void>> efuts;
       const int chunk_r = (kVocab + threads - 1) / threads;
@@ -8121,24 +6078,23 @@ class TpModel final : public TpStepModel {
         const int nr = std::min(chunk_r, kVocab - r0);
         if (nr <= 0) break;
         efuts.push_back(std::async(std::launch::async, [&, r0, nr]() {
-          decode_q8_0_rows_to_bf16(et.ptr, r0, nr, kDim, emb_table_owned_.data() + size_t(r0) * kDim);
+          decode_q8_0_rows_to_bf16(et, r0, nr, kDim, emb_table_owned_.data() + size_t(r0) * kDim);
         }));
       }
       for (auto &f : efuts) f.get();
       emb_table_ = emb_table_owned_.data();
     }
     {
-      const auto &on = trunk.at("output_norm.weight");
-      const auto &hr = trunk.at("hc_head_read.weight");
-      const auto &ow = trunk.at("output.weight.q8_0");
+      const float *on = trunk.f32("output_norm.weight", kDim), *hr = trunk.f32("hc_head_read.weight", 3);
+      const uint8_t *ow = trunk.q8_0("output.weight", kVocab, kDim);
       std::vector<std::future<void>> hfuts;
       for (int c = 0; c < C_; ++c) {
         hfuts.push_back(std::async(std::launch::async, [&, c]() {
           auto &S = cs_[static_cast<size_t>(c)];
-          S.output_norm = upload_f32(S, on.ptr, kDim);
-          S.hc_head_read = upload_f32(S, hr.ptr, 3);
+          S.output_norm = upload_f32(S, on, kDim);
+          S.hc_head_read = upload_f32(S, hr, 3);
           std::vector<uint16_t> shard(size_t(vpc_) * kDim);
-          decode_q8_0_rows_to_bf16(ow.ptr, c * vpc_, vpc_, kDim, shard.data());
+          decode_q8_0_rows_to_bf16(ow, c * vpc_, vpc_, kDim, shard.data());
           pack_and_upload_mat(S, shard.data(), vpc_, kDim, use_int8, S.lm_head);
           if (dflash_head_w4_) {
             pack_and_upload_w4_head(S, shard.data(), vpc_, kDim);
@@ -8149,279 +6105,19 @@ class TpModel final : public TpStepModel {
     }
   }
 
-  // ---------- Legacy GGUF + .i4 loader ----------
-  void load_gguf_weights(const std::string &dir, bool use_int8, bool use_int8_full, bool router_gemm) {
-    base_ = std::make_unique<MappedFile>((std::filesystem::path(dir) / "base.gguf").string());
-    const auto idx = read_index(dir);
-    const int lh_gdp = kGdpHeadsTotal / C_;
-    const int lh_dsa = kDsaHeadsTotal / C_;
-    const size_t gdp_ch = size_t(lh_gdp) * (4 * kGdpKey + 3 * kGdpVal);
-    const size_t gdp_qkvg_n = gdp_ch + size_t(lh_gdp) * kGdpVal;
-
-    auto upload_f32 = [](CardState &S, const void *src, size_t count) -> float * {
-      float *dst = S.alloc<float>(count);
-      std::lock_guard<std::mutex> lk(S.upload_mtx);
-      S.q->memcpy(dst, src, count * sizeof(float)).wait_and_throw();
-      return dst;
-    };
-
-    const int threads = env_int("XEN_NEMO_LOAD_THREADS", 12, 1, 40);
-    std::atomic<int> next_blk{0};
-    std::atomic<bool> failed{false};
-
-    auto load_block = [&](int b_id) {
-      const auto &specs = idx[static_cast<size_t>(b_id)];
-      bool is_dsa = false, has_ffn = false, is_moe = false;
-      const Spec *s_q = nullptr, *s_k = nullptr, *s_v = nullptr, *s_g = nullptr;
-      const Spec *s_alpha = nullptr, *s_beta = nullptr;
-      for (const auto &s : specs) {
-        if (s.key == "indexer.attn_k.weight") is_dsa = true;
-        if (s.key == "ffn_up.weight" || s.key == "ffn_up_shexp.weight") has_ffn = true;
-        if (s.key == "ffn_gate_inp.weight") is_moe = true;
-        if (s.key == "attn_q.weight") s_q = &s;
-        if (s.key == "attn_k.weight") s_k = &s;
-        if (s.key == "attn_v.weight") s_v = &s;
-        if (s.key == "attn_gate.weight") s_g = &s;
-        if (s.key == "ssm_alpha.weight") s_alpha = &s;
-        if (s.key == "ssm_beta.weight") s_beta = &s;
-      }
-
-      for (int c = 0; c < C_; ++c) {
-        auto &S = cs_[static_cast<size_t>(c)];
-        auto &B = S.blocks[static_cast<size_t>(b_id)];
-        B.id = b_id;
-        B.is_dsa = is_dsa;
-        B.has_ffn = has_ffn;
-        B.is_moe = is_moe;
-        if (!is_dsa) {
-          B.gdp_history = S.alloc<float>(size_t(num_slots_) * 3 * gdp_ch);
-          B.gdp_state = S.alloc<float>(size_t(num_slots_) * lh_gdp * kGdpVal * kGdpKey);
-          std::lock_guard<std::mutex> lk(S.upload_mtx);
-          S.q->memset(B.gdp_history, 0, size_t(num_slots_) * 3 * gdp_ch * sizeof(float));
-          S.q->memset(B.gdp_state, 0, size_t(num_slots_) * lh_gdp * kGdpVal * kGdpKey * sizeof(float)).wait_and_throw();
-        } else {
-          alloc_dsa_block_kv(S, B);
-        }
-      }
-
-      if (!is_dsa) {
-        ensure(s_q && s_k && s_v && s_g && s_alpha && s_beta, "missing GDP weights");
-        const auto *pq = reinterpret_cast<const uint16_t *>(base_->data + s_q->offset);
-        const auto *pk = reinterpret_cast<const uint16_t *>(base_->data + s_k->offset);
-        const auto *pv = reinterpret_cast<const uint16_t *>(base_->data + s_v->offset);
-        const auto *pg = reinterpret_cast<const uint16_t *>(base_->data + s_g->offset);
-        const auto *pa = reinterpret_cast<const uint16_t *>(base_->data + s_alpha->offset);
-        const auto *pb = reinterpret_cast<const uint16_t *>(base_->data + s_beta->offset);
-        std::vector<uint16_t> qkvg_buf(gdp_qkvg_n * kDim);
-        std::vector<uint16_t> ab_buf(size_t(4 * lh_gdp) * kDim);
-        const size_t lq_rows = size_t(lh_gdp) * kGdpKey;
-        const size_t lv_rows = size_t(lh_gdp) * kGdpVal;
-        for (int c = 0; c < C_; ++c) {
-          auto &S = cs_[static_cast<size_t>(c)];
-          auto &B = S.blocks[static_cast<size_t>(b_id)];
-          const int h0 = c * lh_gdp;
-          uint16_t *dst = qkvg_buf.data();
-          std::memcpy(dst, pq + size_t(c) * lq_rows * kDim, lq_rows * kDim * 2);
-          dst += lq_rows * kDim;
-          slice_update_major_bf16(pk, kGdpUpdates, kGdpHeadsTotal, kGdpKey, kDim, h0, lh_gdp, dst);
-          dst += size_t(kGdpUpdates) * lq_rows * kDim;
-          slice_update_major_bf16(pv, kGdpUpdates, kGdpHeadsTotal, kGdpVal, kDim, h0, lh_gdp, dst);
-          dst += size_t(kGdpUpdates) * lv_rows * kDim;
-          std::memcpy(dst, pg + size_t(c) * lv_rows * kDim, lv_rows * kDim * 2);
-          pack_and_upload_mat(S, qkvg_buf.data(), static_cast<int>(gdp_qkvg_n), kDim, use_int8, B.gdp_qkvg);
-
-          std::memcpy(ab_buf.data(), pa + size_t(h0) * kDim, size_t(lh_gdp) * kDim * 2);
-          slice_update_major_bf16(pb, kGdpUpdates, kGdpHeadsTotal, 1, kDim, h0, lh_gdp,
-                                  ab_buf.data() + size_t(lh_gdp) * kDim);
-          pack_and_upload_mat(S, ab_buf.data(), 4 * lh_gdp, kDim, false, B.ssm_ab);
-        }
-      }
-
-      std::vector<uint16_t> tmp_bf16;
-      for (const auto &s : specs) {
-        const uint8_t *raw = base_->data + s.offset;
-        const auto *bf_ptr = reinterpret_cast<const uint16_t *>(raw);
-        if (s.key == "ffn_up_exps.weight" || s.key == "ffn_down_exps.weight") {
-          const bool is_up = (s.key == "ffn_up_exps.weight");
-          const std::string i4_path =
-              (std::filesystem::path(dir) / "int4" / ("blk." + std::to_string(b_id) + "." + s.key + ".i4")).string();
-          const bool i4_exists = (s.digest != "-") && std::filesystem::exists(i4_path);
-          bool gguf_punched = false;
-          if (base_->data && s.bytes >= 4096 && s.offset + 4096 <= base_->size) {
-            gguf_punched = true;
-            for (int z = 0; z < 4096; ++z) {
-              if (raw[z] != 0) { gguf_punched = false; break; }
-            }
-          }
-          if ((use_mxfp4_ && !(gguf_punched && mxfp4_fallback_ && i4_exists)) || !i4_exists) {
-            load_ep_experts_mxfp4(cs_, b_id, is_up, raw);
-            ++mxfp4_tensors_;
-          } else {
-            load_ep_experts_i4(cs_, b_id, is_up, i4_path, s.digest);
-            ++i4_tensors_;
-          }
-          continue;
-        }
-        if (!is_dsa && (s.key == "attn_q.weight" || s.key == "attn_k.weight" || s.key == "attn_v.weight" ||
-                        s.key == "attn_gate.weight" || s.key == "ssm_alpha.weight" || s.key == "ssm_beta.weight"))
-          continue;
-
-        for (int c = 0; c < C_; ++c) {
-          auto &S = cs_[static_cast<size_t>(c)];
-          auto &B = S.blocks[static_cast<size_t>(b_id)];
-          if (s.key == "attn_norm.weight") B.attn_norm = upload_f32(S, raw, s.bytes / 4);
-          else if (s.key == "ffn_norm.weight") B.ffn_norm = upload_f32(S, raw, s.bytes / 4);
-          else if (s.key == "ffn_pre_exp_norm.weight") B.ffn_pre_exp_norm = upload_f32(S, raw, s.bytes / 4);
-          else if (s.key == "ffn_routed_norm.weight") B.ffn_routed_norm = upload_f32(S, raw, s.bytes / 4);
-          else if (s.key == "hc_attn_read.weight") B.hc_attn_read = upload_f32(S, raw, 3);
-          else if (s.key == "hc_attn_write.weight") B.hc_attn_write = upload_f32(S, raw, 3);
-          else if (s.key == "hc_attn_mix.weight") B.hc_attn_mix = upload_f32(S, raw, 9);
-          else if (s.key == "hc_ffn_read.weight") B.hc_ffn_read = upload_f32(S, raw, 3);
-          else if (s.key == "hc_ffn_write.weight") B.hc_ffn_write = upload_f32(S, raw, 3);
-          else if (s.key == "hc_ffn_mix.weight") B.hc_ffn_mix = upload_f32(S, raw, 9);
-          else if (s.key == "hc_moe_read.weight") B.hc_moe_read = upload_f32(S, raw, 3);
-          else if (s.key == "exp_probs_b.bias") B.exp_bias = upload_f32(S, raw, kExperts);
-          else if (s.key == "ffn_gate_inp.weight") {
-            const float *srcf = reinterpret_cast<const float *>(raw);
-            B.router_f32 = upload_f32(S, srcf, size_t(kExperts) * kDim);
-            if (router_bf16_ || router_gemm) {
-              std::vector<uint16_t> hi(size_t(kExperts) * kDim);
-              for (size_t i = 0; i < hi.size(); ++i) hi[i] = kernels::bf16_bits(srcf[i]);
-              pack_and_upload_mat(S, hi.data(), kExperts, kDim, false, B.router_hi);
-              if (!router_bf16_ && router_gemm) {
-                std::vector<uint16_t> lo(size_t(kExperts) * kDim);
-                for (size_t i = 0; i < lo.size(); ++i)
-                  lo[i] = kernels::bf16_bits(srcf[i] - kernels::bf16_value(hi[i]));
-                pack_and_upload_mat(S, lo.data(), kExperts, kDim, false, B.router_lo);
-                B.has_router_gemm = true;
-              }
-            }
-          } else if (s.key == "ffn_latent_down.weight") {
-            pack_and_upload_mat(S, bf_ptr, kLatent, kDim, use_int8, B.ffn_latent_down);
-          } else if (s.key == "ffn_latent_up.weight") {
-            pack_and_upload_mat(S, bf_ptr, kDim, kLatent, use_int8, B.ffn_latent_up);
-          } else if (s.key == "ffn_up.weight" || s.key == "ffn_up_shexp.weight") {
-            const int ln = s.n / C_;
-            const bool q8 = (s.key == "ffn_up_shexp.weight") ? use_int8_full : use_int8;
-            pack_and_upload_mat(S, bf_ptr + size_t(c) * ln * s.k, ln, s.k, q8, B.ffn_up);
-          } else if (s.key == "ffn_down.weight" || s.key == "ffn_down_shexp.weight") {
-            const int lk = s.k / C_;
-            const bool q8 = (s.key == "ffn_down_shexp.weight") ? use_int8_full : use_int8;
-            slice_col_bf16(bf_ptr, s.n, s.k, c * lk, lk, tmp_bf16);
-            pack_and_upload_mat(S, tmp_bf16.data(), s.n, lk, q8, B.ffn_down);
-          } else if (!is_dsa) {
-            const int h0 = c * lh_gdp;
-            if (s.key == "attn_output.weight") {
-              slice_col_bf16(bf_ptr, kDim, kGdpHeadsTotal * kGdpVal, c * lh_gdp * kGdpVal, lh_gdp * kGdpVal, tmp_bf16);
-              pack_and_upload_mat(S, tmp_bf16.data(), kDim, lh_gdp * kGdpVal, use_int8, B.attn_output);
-            } else if (s.key == "ssm_a.weight") {
-              B.ssm_a = upload_f32(S, reinterpret_cast<const float *>(raw) + h0, lh_gdp);
-            } else if (s.key == "ssm_dt.bias") {
-              B.ssm_dt = upload_f32(S, reinterpret_cast<const float *>(raw) + h0, lh_gdp);
-            } else if (s.key == "ssm_norm.weight") {
-              B.ssm_norm = upload_f32(S, reinterpret_cast<const float *>(raw) + h0 * kGdpVal, size_t(lh_gdp) * kGdpVal);
-            } else if (s.key == "ssm_conv1d.weight") {
-              const float *fc = reinterpret_cast<const float *>(raw);
-              std::vector<float> lc(gdp_ch * 4);
-              size_t d_off = 0;
-              std::memcpy(lc.data() + d_off, fc + size_t(h0 * kGdpKey) * 4, size_t(lh_gdp * kGdpKey) * 4 * sizeof(float));
-              d_off += size_t(lh_gdp * kGdpKey) * 4;
-              const size_t full_q = size_t(kGdpHeadsTotal * kGdpKey) * 4;
-              for (int u = 0; u < kGdpUpdates; ++u) {
-                std::memcpy(lc.data() + d_off, fc + full_q + size_t(u) * full_q + size_t(h0 * kGdpKey) * 4,
-                            size_t(lh_gdp * kGdpKey) * 4 * sizeof(float));
-                d_off += size_t(lh_gdp * kGdpKey) * 4;
-              }
-              const size_t full_k_end = full_q * (1 + kGdpUpdates);
-              const size_t full_v = size_t(kGdpHeadsTotal * kGdpVal) * 4;
-              for (int u = 0; u < kGdpUpdates; ++u) {
-                std::memcpy(lc.data() + d_off, fc + full_k_end + size_t(u) * full_v + size_t(h0 * kGdpVal) * 4,
-                            size_t(lh_gdp * kGdpVal) * 4 * sizeof(float));
-                d_off += size_t(lh_gdp * kGdpVal) * 4;
-              }
-              B.ssm_conv = upload_f32(S, lc.data(), lc.size());
-            }
-          } else {
-            if (s.key == "attn_q.weight") {
-              pack_and_upload_mat(S, bf_ptr + size_t(c) * lh_dsa * kDsaDim * kDim, lh_dsa * kDsaDim, kDim, use_int8, B.attn_q);
-            } else if (s.key == "attn_k.weight") {
-              pack_and_upload_mat(S, bf_ptr, kDsaDim, kDim, use_int8, B.attn_k);
-            } else if (s.key == "attn_v.weight") {
-              pack_and_upload_mat(S, bf_ptr, kDsaDim, kDim, use_int8, B.attn_v);
-            } else if (s.key == "attn_output.weight") {
-              slice_col_bf16(bf_ptr, kDim, kDsaHeadsTotal * kDsaDim, c * lh_dsa * kDsaDim, lh_dsa * kDsaDim, tmp_bf16);
-              pack_and_upload_mat(S, tmp_bf16.data(), kDim, lh_dsa * kDsaDim, use_int8, B.attn_output);
-            } else if (s.key == "indexer.attn_q_b.weight") {
-              pack_and_upload_mat(S, bf_ptr, kIdxHeads * kIdxDim, kDim, false, B.idx_q_b);
-            } else if (s.key == "indexer.attn_k.weight") {
-              pack_and_upload_mat(S, bf_ptr, kIdxDim, kDim, false, B.idx_k);
-            } else if (s.key == "indexer.proj.weight") {
-              B.idx_proj = upload_f32(S, raw, size_t(kIdxHeads) * kDim);
-            } else if (s.key == "indexer.k_norm.weight") B.idx_k_norm_w = upload_f32(S, raw, kIdxDim);
-            else if (s.key == "indexer.k_norm.bias") B.idx_k_norm_b = upload_f32(S, raw, kIdxDim);
-            else if (s.key == "indexer.q_norm.weight") B.idx_q_norm_w = upload_f32(S, raw, kDim);
-            else if (s.key == "indexer.q_norm.bias") B.idx_q_norm_b = upload_f32(S, raw, kDim);
-          }
-        }
-      }
-    };
-
-    std::vector<std::future<void>> futs;
-    for (int t = 0; t < threads; ++t) {
-      futs.push_back(std::async(std::launch::async, [&]() {
-        try {
-          while (!failed.load()) {
-            const int b_id = next_blk.fetch_add(1);
-            if (b_id >= 40) break;
-            load_block(b_id);
-          }
-        } catch (...) {
-          failed.store(true);
-          throw;
-        }
-      }));
-    }
-    for (auto &f : futs) f.get();
-
-    for (const auto &s : idx[40]) {
-      const uint8_t *raw = base_->data + s.offset;
-      if (s.key == "token_embd.weight") {
-        emb_table_ = reinterpret_cast<const uint16_t *>(raw);
-      } else if (s.key == "output_norm.weight") {
-        for (int c = 0; c < C_; ++c) cs_[static_cast<size_t>(c)].output_norm = upload_f32(cs_[static_cast<size_t>(c)], raw, kDim);
-      } else if (s.key == "hc_head_read.weight") {
-        for (int c = 0; c < C_; ++c) cs_[static_cast<size_t>(c)].hc_head_read = upload_f32(cs_[static_cast<size_t>(c)], raw, 3);
-      } else if (s.key == "output.weight") {
-        const auto *bf_ptr = reinterpret_cast<const uint16_t *>(raw);
-        std::vector<std::future<void>> hfuts;
-        for (int c = 0; c < C_; ++c) {
-          hfuts.push_back(std::async(std::launch::async, [&, c]() {
-            auto &S = cs_[static_cast<size_t>(c)];
-            const uint16_t *wptr = bf_ptr + size_t(c) * vpc_ * kDim;
-            pack_and_upload_mat(S, wptr, vpc_, kDim, use_int8, S.lm_head);
-            if (dflash_head_w4_) {
-              pack_and_upload_w4_head(S, wptr, vpc_, kDim);
-            }
-          }));
-        }
-        for (auto &f : hfuts) f.get();
-      }
-    }
-  }
-
 public:
-  explicit TpModel(const TpConfig &cfg)
-      : C_(cfg.tp),
+  ModelImpl(const l0::Loader &loader, Fabric &fab, const ModelOptions &cfg)
+      : C_(static_cast<int>(fab.size())),
+        loader_(&loader),
+        fab_(&fab),
         ctx_(cfg.context),
-        num_slots_(std::clamp(cfg.slots, 1, arch::nemochonk::kMaxSlots)),
+        num_slots_(std::clamp(cfg.slots, 1, kMaxSlots)),
         kv_mode_(cfg.kv),
         graphs_on_(cfg.graphs),
-        copy_lookup_(cfg.copy_lookup),
-        slot_pos_(static_cast<size_t>(std::clamp(cfg.slots, 1, arch::nemochonk::kMaxSlots)), 0),
-        tree_parents_(static_cast<size_t>(std::clamp(cfg.slots, 1, arch::nemochonk::kMaxSlots))) {
+        slot_pos_(static_cast<size_t>(std::clamp(cfg.slots, 1, kMaxSlots)), 0),
+        tree_parents_(static_cast<size_t>(std::clamp(cfg.slots, 1, kMaxSlots))) {
     ensure(C_ == 1 || C_ == 2 || C_ == 4, "TP width must be 1, 2, or 4");
-    ensure(arch::nemochonk::context_supported(ctx_, 128), "unsupported context");
-    is_pack_ = std::filesystem::exists(std::filesystem::path(cfg.dir) / "trunk.safetensors");
+    ensure(ctx_ >= 128 && ctx_ <= kMaxContext, "a context of " + std::to_string(ctx_) + " tokens (128 to " + std::to_string(kMaxContext) + ")");
     model_dir_ = cfg.dir;
     vpc_ = kVocab / C_;
     chunk_ = cfg.chunk > 0 ? cfg.chunk : env_int("XEN_NEMO_CHUNK", 4096, 128, 16384);
@@ -8430,35 +6126,23 @@ public:
     const bool use_int8 = env_flag("XEN_NEMO_INT8", true);
     const bool use_int8_full = env_flag("XEN_NEMO_INT8_FULL", true);
     const bool dense_a8 = env_flag("XEN_NEMO_DENSE_A8", true);
-    const bool router_gemm = env_flag("XEN_NEMO_ROUTER_GEMM", true);
-    router_bf16_ = env_flag("XEN_NEMO_ROUTER_BF16", is_pack_); // BF16 router is exact on pack!
     prof_ = env_flag("XEN_NEMO_TP_PROF", false);
     dec_prof_ = env_flag("XEN_NEMO_DEC_PROF", false);
     if (dec_prof_) prof_ = true;
-    const char *exp_env = std::getenv("XEN_NEMO_EXPERTS");
-    use_mxfp4_ = is_pack_ || (exp_env && std::string_view(exp_env) == "mxfp4");
-    mxfp4_fallback_ = env_flag("XEN_NEMO_MXFP4_FALLBACK", true);
-    wire_i8_ = (C_ == 2 || C_ == 4) && env_flag("XEN_NEMO_WIRE_I8", true);
+    wire_i8_ = C_ == 2 && env_flag("XEN_NEMO_WIRE_I8", true);
     wire_bf16_ = (C_ > 1) && (wire_i8_ || env_flag("XEN_NEMO_WIRE_BF16", true));
     expert_a8_ = env_flag("XEN_NEMO_EXPERT_A8", true);
-    gpu_sample_on_ = env_flag("XEN_NEMO_GPU_SAMPLE", true);
     dsa_xmx_ = env_flag("XEN_NEMO_DSA_XMX", true);
     gdp_xmx_ = env_flag("XEN_NEMO_GDP_XMX", true);
-    iq_xmx_on_ = env_flag("XEN_NEMO_IQ_XMX", true);
     dflash_head_w4_ = !cfg.dflash_dir.empty() && (cfg.dflash_dense_bytes == 4) &&
                       env_flag("XEN_NEMO_DRAFTER_HEAD_W4", true);
     ep_decode_max_rows_ = env_int("XEN_NEMO_EP_DECODE_MAX", 4, 1, 16);
     ep_verify_small_ = env_flag("XEN_NEMO_EP_VERIFY_SMALL", true);
     ep_verify_min_rows_ = env_int("XEN_NEMO_EP_VERIFY_MIN", 2, 2, 9);
 
-    loader_ = std::make_unique<l0::Loader>(l0::Loader::open());
-    std::vector<size_t> ranks(static_cast<size_t>(C_));
-    std::iota(ranks.begin(), ranks.end(), 0);
-    fab_ = std::make_unique<Fabric>(*loader_, ranks, /*profiling=*/false);
-
     const uint64_t card0_vram = fab_->device(0).get_info<sycl::info::device::global_mem_size>();
     const bool b70_b4096_ok = (card0_vram >= (28ull << 30)) &&
-                              (C_ >= 4 || (num_slots_ == 1 && ctx_ <= 262144 && kv_mode_ != arch::nemochonk::KvMode::fp16));
+                              (C_ >= 4 || (num_slots_ == 1 && ctx_ <= 262144 && kv_mode_ != KvMode::fp16));
     const int def_batch = (C_ == 1) ? 128 : (b70_b4096_ok ? 4096 : (card0_vram >= (28ull << 30) ? 2048 : (card0_vram >= (20ull << 30) ? 1024 : 512)));
     // The most rows this card class runs; fit_batch below lowers it to the memory that is really free.
     batch_ = env_int("XEN_NEMO_BATCH", def_batch, 1, 4096);
@@ -8478,7 +6162,6 @@ public:
     const size_t gdp_qkvg_n = gdp_ch + size_t(lh_gdp) * kGdpVal;
     const size_t gdp_ab_np = ((4 * lh_gdp + 15) / 16) * 16;
 
-    const bool pair_dir = (C_ == 4 && fab_->pair_direct_peer());
     for (int c = 0; c < C_; ++c) {
       auto &S = cs_[static_cast<size_t>(c)];
       S.rank = c;
@@ -8492,20 +6175,19 @@ public:
       S.dense_stream = env_flag("XEN_NEMO_DENSE_STREAM", true);
       S.dense_min_items = env_int("XEN_NEMO_DENSE_ITEMS", 0, 0, 8192);
       S.q = &fab_->compute(static_cast<size_t>(c));
+      S.fab = fab_;
 
       if (C_ > 1) {
         S.inbox = static_cast<uint32_t *>(
             fab_->alloc_mailbox(static_cast<size_t>(c), kernels::pair_wire_words(kMoeArN, C_) * sizeof(uint32_t)));
-        if (pair_dir) {
-          S.hop1_inbox = static_cast<uint32_t *>(fab_->alloc_pair_mailbox(
-              static_cast<size_t>(c), static_cast<size_t>(c ^ 1),
-              kernels::pair_wire_words(kMoeArN, 2) * sizeof(uint32_t)));
-        }
+        S.mailboxes.push_back(S.inbox);
+        S.err_host = static_cast<uint32_t *>(fab_->alloc_host(64));
+        S.mailboxes.push_back(S.err_host);
         S.wire_err = S.alloc<uint32_t>(64);
         S.q->memset(S.wire_err, 0, 64 * sizeof(uint32_t));
       }
 
-      S.pos_d = S.alloc<int32_t>(arch::nemochonk::kMaxSlots);
+      S.pos_d = S.alloc<int32_t>(kMaxSlots);
       S.tree_parent_d = S.alloc<int32_t>(kMaxTreeVerifyRows);
       S.tree_mask_d = S.alloc<uint32_t>(kMaxTreeVerifyRows);
       build_tree_masks(nullptr, kMaxTreeVerifyRows, tree_parent_h_.data(), tree_mask_h_.data(), tree_depth_h_.data());
@@ -8520,17 +6202,7 @@ public:
       ensure(S.winners_host != nullptr, "winners_host alloc_host failed");
     }
 
-    bulk_ar_on_ = (C_ == 2 && wire_i8_ && fab_->all_direct_peer() && env_flag("XEN_NEMO_BULK_AR", true));
-    bulk_bcs_on_ = bulk_ar_on_ && env_flag("XEN_NEMO_BULK_BCS", true);
-    overlap_ar_on_ = bulk_ar_on_ && env_flag("XEN_NEMO_OVERLAP_AR", true);
-    bulk_lanes_ = 4;
-    if (const char *bl = std::getenv("XEN_NEMO_BULK_LANES")) {
-      const int v = std::atoi(bl);
-      if (v >= 1 && v <= kBulkMaxLanes)
-        bulk_lanes_ = v;
-    }
-    const int bulk_vram_cap_rows = (card0_vram >= (26ull << 30)) ? kBulkMaxRows : 2048;
-
+    const bool split_on = C_ > 1 && env_flag("XEN_NEMO_SPLIT_SUMS", true);
     // Everything on a card that grows with batch_. Runs twice: counting (fit_batch), then for real.
     auto alloc_batch_scratch = [&](CardState &S) {
       const size_t gdp_gram_n = size_t((batch_ + 3) / 4) * lh_gdp * (12 + 4) * 12;
@@ -8557,11 +6229,6 @@ public:
       }
 
       S.r_logits = S.alloc<float>(size_t(batch_) * kExperts);
-      if (!router_bf16_ && router_gemm && !is_pack_) {
-        S.r_lo_a = S.alloc<bf16>(size_t(batch_) * kDim);
-        S.r_tmp1 = S.alloc<float>(size_t(batch_) * kExperts);
-        S.r_tmp2 = S.alloc<float>(size_t(batch_) * kExperts);
-      }
       S.r_ids = S.alloc<int>(size_t(batch_) * kRoutes);
       S.r_weights = S.alloc<float>(size_t(batch_) * kRoutes);
       S.z = S.alloc<float>(size_t(batch_) * kLatent);
@@ -8609,19 +6276,9 @@ public:
       S.dsa_sel = S.alloc<int32_t>(size_t(dsa_tile_) * (kDsaTop + 1));
       if (dflash_)
         S.df_ykv = S.alloc<float>(size_t(batch_) * 2 * size_t(dflash_->config().kv_heads / C_) * 128);
-      if (bulk_ar_on_) {
-        const int bmax = std::min(batch_, bulk_vram_cap_rows);
-        const size_t max_bytes = static_cast<size_t>(bmax) * bulk_i8_row_bytes(kBulkActiveMoeN);
-        S.bulk_send[0] = S.alloc<uint8_t>(max_bytes);
-        S.bulk_send[1] = S.alloc<uint8_t>(max_bytes);
-        if (S.count_only) {
-          S.counted += 2u * ((max_bytes + 65535u) / 65536u * 65536u);
-        } else {
-          bulk_max_rows_ = bmax;
-          S.bulk_recv[0] = static_cast<uint8_t *>(fab_->alloc_stage(static_cast<size_t>(S.rank), max_bytes));
-          S.bulk_recv[1] = static_cast<uint8_t *>(fab_->alloc_stage(static_cast<size_t>(S.rank), max_bytes));
-          ensure(S.bulk_recv[0] != nullptr && S.bulk_recv[1] != nullptr, "bulk_recv alloc_stage failed");
-        }
+      if (split_on) {
+        S.split.recv = S.alloc<float>(kernels::pair_split_recv_elems(batch_, kMoeArN, C_, S.rank));
+        S.split.stage = S.alloc<bf16>(kernels::pair_split_stage_elems(batch_, kMoeArN, C_, S.rank));
       }
     };
 
@@ -8640,10 +6297,10 @@ public:
       for (int c = 0; c < C_ && known; ++c) {
         const auto vs = l0::vram_state(loader_->info(fab_->rank_index(static_cast<size_t>(c))));
         known = vs.ok;
-        double later = cfg.vram_reserve_gib * 1024.0 + (c == 0 ? cfg.card0_later_gib * 1024.0 : 0.0);
+        double later = cfg.vram_reserve_gib * 1024.0;
         if (cfg.dflash_dir.empty() && !cfg.mtp.empty())  // the MTP sidecar: weights over the cards, its KV on each
           later += 1.72 * 1024.0 / C_ +
-                   double(num_slots_) * ctx_ * double(arch::nemochonk::cache_bytes(kv_mode_)) / kMiB;
+                   double(num_slots_) * ctx_ * double(kv_block_bytes(kv_mode_)) / kMiB;
         room[static_cast<size_t>(c)] = double(vs.free) / kMiB - later;
       }
       for (const int most = batch_; known;) {
@@ -8671,8 +6328,7 @@ public:
           char msg[256];
           std::snprintf(msg, sizeof msg,
                         "%d slots of %d tokens leave too little VRAM: the smallest prompt batch needs %.0f MiB a card, the "
-                        "tightest card has %.0f. Lower --slots or --context, or use --vision-cpu 1 (XEN_NEMO_BATCH=N skips "
-                        "this check)",
+                        "tightest card has %.0f. Lower --slots or --context (XEN_NEMO_BATCH=N skips this check)",
                         num_slots_, ctx_, need, std::max(0.0, *std::min_element(room.begin(), room.end())));
           ensure(false, msg);
         }
@@ -8680,13 +6336,7 @@ public:
       }
       for (auto &S : cs_)
         alloc_batch_scratch(S);
-      if (bulk_ar_on_) {
-        for (int c = 0; c < 2; ++c) {
-          auto &S = cs_[static_cast<size_t>(c)];
-          void *ps[2] = {S.bulk_recv[0], S.bulk_recv[1]};
-          fab_->ready_for_peer_copies(static_cast<size_t>(c), ps);
-        }
-      }
+      if (split_on) connect_split_sums();
       emb_host_pinned_ = static_cast<uint16_t *>(fab_->alloc_host(size_t(batch_) * kDim * sizeof(uint16_t)));
       ensure(emb_host_pinned_ != nullptr, "pinned host staging alloc_host failed");
     };
@@ -8700,87 +6350,15 @@ public:
           S.wire.quad.card = c;
           for (int k = 0; k < 4; ++k) {
             S.wire.quad.inbox[static_cast<size_t>(k)] = cs_[static_cast<size_t>(k)].inbox;
-            S.wire.quad.hop1_inbox[static_cast<size_t>(k)] = cs_[static_cast<size_t>(k)].hop1_inbox;
           }
         }
         S.wire.error = S.wire_err;
         S.wire.i8 = wire_i8_;
         S.wire.bf16 = wire_bf16_;
-        S.wire.spin_backoff = fab_->spin_backoff();
         kernels::pair_wire_init(*S.q, kMoeArN, S.inbox, C_).wait_and_throw();
-        if (S.hop1_inbox)
-          kernels::pair_wire_init(*S.q, kMoeArN, S.hop1_inbox, 2).wait_and_throw();
       }
     }
-    if (bulk_ar_on_) {
-      std::vector<uint32_t> tab(4096u * 4u);
-      for (uint32_t v = 0; v < 4096u; ++v)
-        for (int k = 0; k < 4; ++k)
-          tab[v * 4u + static_cast<uint32_t>(k)] = v;
-      for (int c = 0; c < 2; ++c) {
-        auto &S = cs_[static_cast<size_t>(c)];
-        S.bulk_flags = static_cast<uint32_t *>(fab_->alloc_mailbox(static_cast<size_t>(c), 2u * kBulkMaxLanes * 16u));
-        S.bulk_tab = S.alloc<uint32_t>(tab.size());
-        S.q->memcpy(S.bulk_tab, tab.data(), tab.size() * sizeof(uint32_t)).wait_and_throw();
-        S.q->memset(S.bulk_flags, 0, 2u * kBulkMaxLanes * 16u).wait_and_throw();
-        S.bulk_side = std::make_unique<sycl::queue>(fab_->card_context(static_cast<size_t>(c)),
-                                                    fab_->device(static_cast<size_t>(c)), Fabric::queue_props(false));
-        if (bulk_bcs_on_) {
-          ze_device_handle_t dev = fab_->ze_device(static_cast<size_t>(c));
-          ze_command_queue_desc_t qd{};
-          qd.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC;
-          qd.ordinal = fab_->copy(static_cast<size_t>(c)).ordinal();
-          qd.index = 0;
-          qd.flags = 0;
-          qd.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
-          qd.priority = ZE_COMMAND_QUEUE_PRIORITY_NORMAL;
-          if (zeCommandListCreateImmediate(fab_->ze_context(), dev, &qd, &S.bcs_list) == ZE_RESULT_SUCCESS) {
-            ze_event_pool_desc_t epd{};
-            epd.stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC;
-            epd.flags = 0;
-            epd.count = 4u * kBulkMaxLanes;
-            if (zeEventPoolCreate(fab_->ze_context(), &epd, 1, &dev, &S.bcs_epool) == ZE_RESULT_SUCCESS) {
-              bool ev_ok = true;
-              for (int p = 0; p < 2 && ev_ok; ++p) {
-                for (int t = 0; t < kBulkMaxLanes && ev_ok; ++t) {
-                  ze_event_desc_t ed{};
-                  ed.stype = ZE_STRUCTURE_TYPE_EVENT_DESC;
-                  ed.signal = ZE_EVENT_SCOPE_FLAG_DEVICE;
-                  ed.wait = ZE_EVENT_SCOPE_FLAG_DEVICE;
-                  ed.index = static_cast<uint32_t>((p * kBulkMaxLanes + t) * 2);
-                  if (zeEventCreate(S.bcs_epool, &ed, &S.bcs_mid_ev[p][t]) != ZE_RESULT_SUCCESS) ev_ok = false;
-                  ed.index = static_cast<uint32_t>((p * kBulkMaxLanes + t) * 2 + 1);
-                  if (ev_ok && zeEventCreate(S.bcs_epool, &ed, &S.bcs_done_ev[p][t]) != ZE_RESULT_SUCCESS) ev_ok = false;
-                }
-              }
-              if (!ev_ok) {
-                for (int p = 0; p < 2; ++p) {
-                  for (int t = 0; t < kBulkMaxLanes; ++t) {
-                    if (S.bcs_mid_ev[p][t]) { zeEventDestroy(S.bcs_mid_ev[p][t]); S.bcs_mid_ev[p][t] = nullptr; }
-                    if (S.bcs_done_ev[p][t]) { zeEventDestroy(S.bcs_done_ev[p][t]); S.bcs_done_ev[p][t] = nullptr; }
-                  }
-                }
-                zeEventPoolDestroy(S.bcs_epool); S.bcs_epool = nullptr;
-                zeCommandListDestroy(S.bcs_list); S.bcs_list = nullptr;
-                bulk_bcs_on_ = false;
-              }
-            } else {
-              zeCommandListDestroy(S.bcs_list);
-              S.bcs_list = nullptr;
-              bulk_bcs_on_ = false;
-            }
-          } else {
-            S.bcs_list = nullptr;
-            bulk_bcs_on_ = false;
-          }
-        }
-      }
-    }
-
-    if (is_pack_)
-      load_pack_weights(cfg.dir, use_int8, use_int8_full);
-    else
-      load_gguf_weights(cfg.dir, use_int8, use_int8_full, router_gemm);
+    load_pack_weights(cfg.dir, use_int8, use_int8_full);
 
     int n_dsa = 0, n_gdp = 0;
     for (int i = 0; i < 40; ++i) { if (cs_[0].blocks[static_cast<size_t>(i)].is_dsa) ++n_dsa; else ++n_gdp; }
@@ -8789,9 +6367,6 @@ public:
     pos_host_pinned_ = static_cast<int32_t *>(fab_->alloc_host(4 * sizeof(int32_t)));
     ensure(pos_host_pinned_ != nullptr, "pinned host staging alloc_host failed");
 
-    cap_tap_of_.fill(-1);
-    for (int j = 0; j < 5; ++j)
-      cap_tap_of_[static_cast<size_t>(kDefaultTapLayers[static_cast<size_t>(j)])] = j;
     dflash_feat_of_.fill(-1);
     {
       const char *md = std::getenv("XEN_NEMO_MULTI_DRAFT");
@@ -8799,8 +6374,8 @@ public:
         multi_draft_cap_ = 0;
       } else {
         multi_draft_cap_ =
-            env_int("XEN_NEMO_MULTI_DRAFT_CAP", arch::nemochonk::kMaxMultiVerifyRows, 0,
-                    arch::nemochonk::kMaxMultiVerifyRows);
+            env_int("XEN_NEMO_MULTI_DRAFT_CAP", kMaxMultiVerifyRows, 0,
+                    kMaxMultiVerifyRows);
       }
       multi_graphs_on_ = graphs_on_ && (env_int("XEN_NEMO_MULTI_GRAPHS", 1, 0, 1) != 0);
     }
@@ -8822,19 +6397,13 @@ public:
       dop.rows = 16;
       dop.prefill_rows = batch_; // the ceiling: fit_batch runs once the drafter is on the cards
       dop.ctx_defer = cfg.dflash_defer;
-      const bool has_iq_experts =
-          (iq3s_tensors_.load() + iq2s_tensors_.load() + iq2xxs_tensors_.load()) > 0;
       dflash_tree_on_ = (cfg.dflash_tree > 0);
-      const double eff_cut =
-          (!cfg.dflash_cut_explicit && has_iq_experts && dflash_tree_on_ && C_ <= 2)
-              ? 0.25
-              : cfg.dflash_cut;
-      dop.conf_cut = eff_cut;
+      dop.conf_cut = cfg.dflash_cut;
       dop.tree = dflash_tree_on_ ? std::clamp(cfg.dflash_tree, 1, kMaxTreeVerifyRows - 1) : 0;
-      dop.tree_cut = dflash_tree_on_ ? eff_cut : 0.0;
+      dop.tree_cut = dflash_tree_on_ ? cfg.dflash_cut : 0.0;
       dop.tree_seqs = 1;
-      if (dflash_tree_on_ && C_ <= 2 && !has_iq_experts)
-        dop.tree_temp = 1.5; // v1.4.4 TP2/TP1 MXFP4 wide-tree optimum (T=1.0 +6..9 tok/s; override via XEN_DFLASH_TREE_TEMP)
+      if (dflash_tree_on_ && C_ <= 2)
+        dop.tree_temp = 1.5; // TP2/TP1 MXFP4 wide-tree optimum (T=1.0 +6..9 tok/s; override via XEN_DFLASH_TREE_TEMP)
       if (const char *te = std::getenv("XEN_DFLASH_TREE_TEMP"); te && *te) {
         const double tv = std::atof(te);
         if (tv > 0.0 && tv <= 10.0) dop.tree_temp = tv;
@@ -8874,8 +6443,7 @@ public:
       dflash_ = std::make_unique<arch::DFlash>(*fab_, cfg.dflash_dir, cfg.dir, tg, ctx_, dop);
       fit_batch();
       if (C_ == 2) {
-        if (wire_i8_) dflash_->set_wire_i8(true);
-        else if (wire_bf16_) dflash_->set_wire_bf16(true);
+        if (wire_bf16_) dflash_->set_wire_bf16(true);
       } else if (C_ == 4 && wire_bf16_) {
         dflash_->set_wire_bf16(true);
       }
@@ -8894,17 +6462,11 @@ public:
       }
 
       // Allocate DFlash prefill_ctx scratch & PairRowsWire mailboxes
-      const bool pair_dir_df = (C_ == 4 && fab_->pair_direct_peer());
       for (int c = 0; c < C_; ++c) {
         auto &S = cs_[static_cast<size_t>(c)];
         if (C_ > 1) {
           S.df_pf_inbox = static_cast<uint32_t *>(
               fab_->alloc_mailbox(static_cast<size_t>(c), kernels::pair_rows_wire_words(batch_, kDim, C_) * 4));
-          if (pair_dir_df) {
-            S.df_pf_hop1_inbox = static_cast<uint32_t *>(fab_->alloc_pair_mailbox(
-                static_cast<size_t>(c), static_cast<size_t>(c ^ 1),
-                kernels::pair_rows_wire_words(batch_, kDim, 2) * 4));
-          }
         }
       }
       df_lend_.resize(static_cast<size_t>(C_));
@@ -8917,24 +6479,19 @@ public:
             S.df_pf_wire.quad.card = c;
             for (int k = 0; k < 4; ++k) {
               S.df_pf_wire.quad.inbox[static_cast<size_t>(k)] = cs_[static_cast<size_t>(k)].df_pf_inbox;
-              S.df_pf_wire.quad.hop1_inbox[static_cast<size_t>(k)] = cs_[static_cast<size_t>(k)].df_pf_hop1_inbox;
             }
           }
           S.df_pf_wire.error = S.wire_err;
           S.df_pf_wire.rows_max = batch_;
           S.df_pf_wire.n_max = kDim;
-          S.df_pf_wire.spin_backoff = fab_->spin_backoff();
-          S.df_pf_wire.i8 = (C_ == 2) && wire_i8_;
           S.df_pf_wire.bf16 = wire_bf16_;
           kernels::pair_rows_wire_init(*S.q, batch_, kDim, S.df_pf_inbox, C_).wait_and_throw();
-          if (S.df_pf_hop1_inbox)
-            kernels::pair_rows_wire_init(*S.q, batch_, kDim, S.df_pf_hop1_inbox, 2).wait_and_throw();
         }
         df_lend_[static_cast<size_t>(c)] =
-            arch::DFlash::Lend{S.x_bf16, S.skip_bf16, S.part, S.df_ykv, C_ > 1 ? &S.df_pf_wire : nullptr, nullptr, 0};
+            arch::DFlash::Lend{S.x_bf16, S.skip_bf16, S.part, S.df_ykv, C_ > 1 ? &S.df_pf_wire : nullptr};
       }
       std::fprintf(stderr,
-                   "NemoChonk TP%d DBlaze-2 drafter ready: dir=%s layers=%d block=%d depth=%d tree=%d(wide=%d,temp=%.2f) "
+                   "nemochonk TP%d DBlaze-2 drafter ready: dir=%s layers=%d block=%d depth=%d tree=%d(wide=%d,temp=%.2f) "
                    "taps=%d dense_bytes=%d head_w4=%d cut=%.3f card0_mib=%.1f\n",
                    C_, cfg.dflash_dir.c_str(), dflash_->config().layers, dflash_->config().block, dflash_depth_,
                    dop.tree, dop.tree_wide, dop.tree_temp > 0 ? dop.tree_temp : 1.0, nf, dop.dense_bytes,
@@ -8952,45 +6509,18 @@ public:
 
     snaps_.resize(static_cast<size_t>(std::max(0, cfg.snapshots)));
 
-    std::vector<sycl::queue *> cqs(static_cast<size_t>(C_));
-    for (int c = 0; c < C_; ++c)
-      cqs[static_cast<size_t>(c)] = cs_[static_cast<size_t>(c)].q;
     cands_ = std::make_unique<arch::HeadCands>(*fab_, vpc_, max_head_rows_);
-    if (gpu_sample_on_)
-      gpu_sampler_.init(cqs, std::min(max_head_rows_, GpuSampler::kMaxRows));
 
-    const char *kv_str = (kv_mode_ == arch::nemochonk::KvMode::int4)    ? "int4(WHT64+FP8idx)"
-                         : (kv_mode_ == arch::nemochonk::KvMode::int8_v4) ? "int8-v4"
+    const char *kv_str = (kv_mode_ == KvMode::int4)    ? "int4(WHT64+FP8idx)"
+                         : (kv_mode_ == KvMode::int8_v4) ? "int8-v4"
                                                                           : "fp16";
-    const char *fmt_str = is_mixed_pack_ ? "nemochonk-mixed-v1"
-                                         : (is_iq_pack_ ? "nemochonk-iq-v1"
-                                                        : (is_pack_ ? "nemochonk-mxfp4-v1" : "gguf"));
-    std::string exp_str;
-    auto add_exp_tag = [&](const char *tag, int cnt) {
-      if (cnt > 0) {
-        if (!exp_str.empty())
-          exp_str += '+';
-        exp_str += tag;
-      }
-    };
-    add_exp_tag("mxfp4", mxfp4_tensors_.load());
-    add_exp_tag("iq3s", iq3s_tensors_.load());
-    add_exp_tag("iq2s", iq2s_tensors_.load());
-    add_exp_tag("iq2xxs", iq2xxs_tensors_.load());
-    add_exp_tag("int4", i4_tensors_.load());
-    if (exp_str.empty())
-      exp_str = "int4";
     const char *wire_str = C_ == 1 ? "none" : (wire_i8_ ? "i8" : (wire_bf16_ ? "bf16" : "fp32"));
     std::fprintf(stderr,
-                 "NemoChonk TP%d/EP%d v1.4.4 ready: format=%s experts=%s(proj:mxfp4=%d,iq3s=%d,iq2s=%d,iq2xxs=%d,i4=%d) "
-                 "kv=%s ctx=%d slots=%d batch=%d exp_a8=%d iq_xmx=%d mtp=%d(depth=%d) copy=%d gpusample=%d graphs=%d router_bf16=%d wire=%s\n",
-                 C_, C_, fmt_str, exp_str.c_str(), mxfp4_tensors_.load(), iq3s_tensors_.load(), iq2s_tensors_.load(),
-                 iq2xxs_tensors_.load(), i4_tensors_.load(),
-                 kv_str, ctx_, num_slots_, batch_, expert_a8_ ? 1 : 0, iq_xmx_on_ ? 1 : 0, has_mtp_ ? 1 : 0, depth_,
-                 copy_lookup_ ? 1 : 0, gpu_sample_on_ ? 1 : 0, graphs_on_ ? 1 : 0, router_bf16_ ? 1 : 0, wire_str);
+                 "nemochonk: %d cards, kv %s, %d slots x %d tokens, prompt batch %d, MTP %s, step graphs %s, sums %s\n", C_,
+                 kv_str, num_slots_, ctx_, batch_, has_mtp_ ? "on" : "off", graphs_on_ ? "on" : "off", wire_str);
   }
 
-  ~TpModel() override {
+  ~ModelImpl() override {
     if (dflash_ && dflash_->stage_passes() > 0) {
       const int np = dflash_->stage_passes();
       const double *ms = dflash_->stage_ms();
@@ -9001,39 +6531,17 @@ public:
       for (int i = 0; i < arch::DFlash::kStages; ++i)
         std::fprintf(stderr, "  [%d] %-28s %.3f ms/pass (%.1f%%)\n", i, nm[i], ms[i] / np, tot > 0 ? 100.0 * ms[i] / tot : 0.0);
     }
-    if (vision_q_) { vision_q_->wait(); vision_q_.reset(); }
     graphs_.clear();
     multi_graphs_.clear();
     dflash_.reset();
     cands_.reset();
-    gpu_sampler_.free_all();
     for (auto &s : cs_) {
       if (s.q)
         s.q->wait();
-      if (s.bcs_list) {
-        zeCommandListHostSynchronize(s.bcs_list, UINT64_MAX);
-        zeCommandListDestroy(s.bcs_list);
-        s.bcs_list = nullptr;
-      }
-      for (int p = 0; p < 2; ++p)
-        for (int t = 0; t < kBulkMaxLanes; ++t) {
-          if (s.bcs_mid_ev[p][t]) { zeEventDestroy(s.bcs_mid_ev[p][t]); s.bcs_mid_ev[p][t] = nullptr; }
-          if (s.bcs_done_ev[p][t]) { zeEventDestroy(s.bcs_done_ev[p][t]); s.bcs_done_ev[p][t] = nullptr; }
-        }
-      if (s.bcs_epool) {
-        zeEventPoolDestroy(s.bcs_epool);
-        s.bcs_epool = nullptr;
-      }
-      if (s.bulk_side) {
-        s.bulk_side->wait();
-        s.bulk_side.reset();
-      }
+      if (s.side) s.side->wait();
       s.free_all();
       if (fab_) {
         if (s.winners_host) { fab_->release(s.winners_host); s.winners_host = nullptr; }
-        for (int p = 0; p < 2; ++p)
-          if (s.bulk_recv[p]) { fab_->release(s.bulk_recv[p]); s.bulk_recv[p] = nullptr; }
-        if (s.bulk_flags) { fab_->release(s.bulk_flags); s.bulk_flags = nullptr; }
       }
     }
     if (fab_) {
@@ -9042,21 +6550,14 @@ public:
     }
   }
 
-  // ---------- TpStepModel extensions ----------
-  void set_vision_store(const arch::nemochonk::PixtralVisionStore *store) override { vision_store_ = store; }
-  sycl::queue *card0_queue() override {
-    if (!vision_q_) {
-      const auto devs = sycl::device::get_devices(sycl::info::device_type::gpu);
-      ensure(!devs.empty(), "no GPU device for vision");
-      vision_q_ = std::make_unique<sycl::queue>(devs[0], sycl::property::queue::in_order{});
-    }
-    return vision_q_.get();
-  }
-  double draft_seconds() const override { return draft_time_; }
   bool has_dflash() const override { return dflash_ != nullptr; }
-  double dflash_draft_ms() const override { return dflash_ms_total_; }
-  int dflash_passes() const override { return dflash_passes_; }
-  void set_depth(int depth) override {
+  void drain() override {
+    for (auto &S : cs_) {
+      if (S.side) S.side->wait();
+      S.q->wait();
+    }
+  }
+  void set_depth(int depth) {
     if (dflash_) {
       ensure(depth >= 0 && depth <= dflash_->max_depth(), "invalid DBlaze-2 depth");
       dflash_depth_ = depth;
@@ -9069,77 +6570,6 @@ public:
     if (dflash_ && slot >= 0 && slot < num_slots_)
       dflash_->set_noise(slot, key, pos, inv_t);
   }
-  void capture_enable(bool on) override {
-    if (cap_on_ != on) {
-      for (int c = 0; c < C_; ++c)
-        cs_[static_cast<size_t>(c)].q->wait_and_throw();
-      graphs_.clear();
-      multi_graphs_.clear();
-    }
-    cap_on_ = on;
-    cap_rows_ = 0;
-    if (on) {
-      ensure_verify_tapes(16);
-      if (!cs_[0].cap_taps_d)
-        cs_[0].cap_taps_d = cs_[0].alloc<bf16>(size_t(batch_) * 5 * kDim);
-      for (int c = 0; c < C_; ++c) {
-        auto &S = cs_[static_cast<size_t>(c)];
-        if (!S.cap_head_d) S.cap_head_d = S.alloc<bf16>(size_t(batch_) * kDim);
-        if (!S.cap_top1_d) S.cap_top1_d = S.alloc<CardTop1>(static_cast<size_t>(max_head_rows_));
-      }
-    }
-  }
-  bool capture_enabled() const override { return cap_on_; }
-  int capture_chunk() const override { return batch_; }
-  void capture_take(int rows, std::vector<uint16_t> &taps, std::vector<uint16_t> &head_input,
-                    std::vector<int32_t> *picks_out, std::vector<float> *top1_logp_out) override {
-    ensure(cap_on_, "capture_take called when capture is disabled");
-    ensure(rows > 0 && rows == cap_rows_ && rows <= batch_, "capture_take: rows mismatch");
-    taps.resize(size_t(rows) * 5 * kDim);
-    head_input.resize(size_t(rows) * kDim);
-    // S.streams, S.hc_head_read, and S.output_norm are replicated across all C_ cards, so Card 0 cap_head_d holds full [rows][kDim].
-    auto ev_taps = cs_[0].q->memcpy(taps.data(), cs_[0].cap_taps_d, taps.size() * sizeof(uint16_t));
-    auto ev_head = cs_[0].q->memcpy(head_input.data(), cs_[0].cap_head_d, head_input.size() * sizeof(uint16_t));
-    ev_taps.wait_and_throw();
-    ev_head.wait_and_throw();
-    if (picks_out || top1_logp_out) {
-      if (picks_out) picks_out->resize(static_cast<size_t>(rows));
-      if (top1_logp_out) top1_logp_out->resize(static_cast<size_t>(rows));
-      std::vector<std::vector<CardTop1>> h_top1(static_cast<size_t>(C_));
-      for (int r0 = 0; r0 < rows; r0 += max_head_rows_) {
-        const int m = std::min(max_head_rows_, rows - r0);
-        for (int c = 0; c < C_; ++c) {
-          auto &S = cs_[static_cast<size_t>(c)];
-          h_top1[static_cast<size_t>(c)].resize(static_cast<size_t>(m));
-          run_mat_bf16(S, S.lm_head, S.cap_head_d + size_t(r0) * kDim, S.logits_d, m, false);
-          k_row_max_sumexp(*S.q, S.logits_d, m, vpc_, S.cap_top1_d);
-          S.q->memcpy(h_top1[static_cast<size_t>(c)].data(), S.cap_top1_d, size_t(m) * sizeof(CardTop1));
-        }
-        for (int c = 0; c < C_; ++c)
-          cs_[static_cast<size_t>(c)].q->wait_and_throw();
-        for (int r = 0; r < m; ++r) {
-          float gmax = -1e30f;
-          int32_t gidx = 0;
-          for (int c = 0; c < C_; ++c) {
-            const auto &ct = h_top1[static_cast<size_t>(c)][static_cast<size_t>(r)];
-            if (ct.max_val > gmax) {
-              gmax = ct.max_val;
-              gidx = c * vpc_ + ct.argmax;
-            }
-          }
-          double gse = 0.0;
-          for (int c = 0; c < C_; ++c) {
-            const auto &ct = h_top1[static_cast<size_t>(c)][static_cast<size_t>(r)];
-            gse += std::exp(double(ct.max_val) - double(gmax)) * double(ct.sumexp);
-          }
-          if (picks_out) (*picks_out)[static_cast<size_t>(r0 + r)] = gidx;
-          if (top1_logp_out)
-            (*top1_logp_out)[static_cast<size_t>(r0 + r)] = static_cast<float>(-std::log(std::max(gse, 1e-30)));
-        }
-      }
-    }
-  }
-
   // ---------- Core StepModel metadata ----------
   int slots() const override { return num_slots_; }
   int64_t capacity() const override { return ctx_; }
@@ -9149,31 +6579,24 @@ public:
                             ? multi_draft_cap_
                             : 1;
     return std::max({num_slots_, has_mtp_ && depth_ ? 4 : 1, dflash_ ? (1 + dflash_depth_) : 1,
-                     multi_r, cap_on_ ? 16 : 1, copy_lookup_ ? copy_max_rows_ : 1});
+                     multi_r, copy_lookup_ ? copy_max_rows_ : 1});
   }
   int step_rows_at(int sequences) const override {
     if (sequences <= 1)
       return std::max({1, has_mtp_ && depth_ ? 4 : 1, dflash_ ? (1 + dflash_depth_) : 1,
-                       cap_on_ ? 16 : 1, copy_lookup_ ? copy_max_rows_ : 1});
+                       copy_lookup_ ? copy_max_rows_ : 1});
     if (multi_draft_cap_ > 0 && (dflash_ || (has_mtp_ && depth_ > 0)))
       return std::min(max_rows(), multi_draft_cap_);
     return std::max(sequences, num_slots_);
   }
-  int lookup_seg_rows_max() const override { return copy_lookup_ ? copy_max_rows_ : 0; }
   int draft_depth(int sequences) const override {
     const int base_d = dflash_ ? dflash_depth_ : (has_mtp_ ? depth_ : 0);
-    return arch::nemochonk::multi_slot_draft_depth(base_d, sequences, num_slots_, multi_draft_cap_);
+    return multi_slot_draft_depth(base_d, sequences, num_slots_, multi_draft_cap_);
   }
   int prefill_chunk() const override { return chunk_; }
+  bool prefix_strict() const override { return false; }  // the drafters write no KV row of the target
   int cand_tiles() const override { return cands_ ? arch::HeadCands::max_tiles() : 0; }
-  bool device_sample() const override { return gpu_sample_on_; }
 
-  // ---------- PR #65 KV Metrics ----------
-  int64_t kv_fill_tokens() const override {
-    int64_t total = 0;
-    for (int p : slot_pos_) total += p;
-    return total;
-  }
   void kv_release(int slot) override {
     if (slot >= 0 && slot < num_slots_) {
       slot_pos_[static_cast<size_t>(slot)] = 0;
@@ -9215,16 +6638,13 @@ public:
     }
     logits_ready_ = false;
     winners_ready_rows_ = 0;
-    cached_picks_rows_ = 0;
   }
 
   void prefill(int slot, const int32_t *tokens, int n, int32_t) override {
     ensure(slot >= 0 && slot < num_slots_ && n > 0 && n <= ctx_ - slot_pos_[static_cast<size_t>(slot)],
            "invalid prefill range");
-    ensure(!cap_on_ || n <= batch_, "prefill under capture_enable requires n <= capture_chunk()");
     logits_ready_ = false;
     winners_ready_rows_ = 0;
-    cached_picks_rows_ = 0;
     const int p_start = slot_pos_[static_cast<size_t>(slot)];
     if (prof_) prof_reset();
     for (int off = 0; off < n; off += batch_) {
@@ -9243,8 +6663,7 @@ public:
         dflash_->prefill_ctx(m, p_start + off, slot, df_lend_, static_cast<int>(dflash_pf_par_++ & 1u), 0);
       if (has_mtp_ && depth_ > 0)
         mtp_prime(slot, p_start + off, tokens + off, m);
-      for (int c = 0; c < C_; ++c)
-        cs_[static_cast<size_t>(c)].q->wait_and_throw();
+      wait_cards();
       pending_slot_ = slot;
       pending_row_ = m - 1;
     }
@@ -9278,7 +6697,7 @@ public:
     }
 
     // Fast path: single active slot, no MTP/DBlaze/capture -> per-slot keyed full-model SYCL step graph!
-    if (n_seqs == 1 && !has_mtp_ && !dflash_ && !cap_on_) {
+    if (n_seqs == 1 && !has_mtp_ && !dflash_) {
       const int s0 = slots[0];
       stage_tokens_host(tokens, 1);
       const int32_t cur_pos = slot_pos_[static_cast<size_t>(s0)];
@@ -9320,7 +6739,7 @@ public:
             ok = true;
             if (!graphs_logged_) {
               graphs_logged_ = true;
-              std::fprintf(stderr, "NemoChonk TP%d v1.4.4: SYCL step graph recorded (slot=%d sparse=%d bucket=%d)\n",
+              std::fprintf(stderr, "nemochonk TP%d: SYCL step graph recorded (slot=%d sparse=%d bucket=%d)\n",
                            C_, s0, sparse, bucket);
             }
           } catch (const std::exception &ex) {
@@ -9329,7 +6748,7 @@ public:
             }
             parity_ = par0;
             graphs_on_ = false;
-            std::fprintf(stderr, "NemoChonk TP%d: SYCL step graph unavailable (%s), running eager\n", C_, ex.what());
+            std::fprintf(stderr, "nemochonk TP%d: SYCL step graph unavailable (%s), running eager\n", C_, ex.what());
           }
           if (ok) {
             for (int c = 0; c < C_; ++c)
@@ -9356,7 +6775,6 @@ public:
       last_rows_ = 1;
       logits_ready_ = true;
       winners_ready_rows_ = 1;
-      cached_picks_rows_ = 0;
       return;
     }
 
@@ -9405,7 +6823,6 @@ public:
     last_rows_ = n_seqs;
     logits_ready_ = true;
     winners_ready_rows_ = n_seqs;
-    cached_picks_rows_ = 0;
   }
 
   // ---------- Speculative Decoding (DBlaze-2 Chain/Tree + Native MTP + Copy Lookup) ----------
@@ -9443,9 +6860,6 @@ public:
       if (d <= 0) return {};
       auto res = dflash_->pass({arch::DFlash::Seg{slot, 0, slot_pos_[static_cast<size_t>(slot)], first}}, 0, 1 + d, 0,
                                sequences);
-      dflash_ms_total_ += dflash_->draft_ms();
-      ++dflash_passes_;
-      draft_time_ += dflash_->draft_ms() * 1e-3;
       if (res.empty()) return {};
       if (static_cast<int>(res[0].size()) > d) res[0].resize(static_cast<size_t>(d));
       if (sequences == 1) store_dflash_tree_parents(slot, res[0].size());
@@ -9458,17 +6872,17 @@ public:
   }
 
   void verify(const std::vector<SpecSeg> &segments) override {
-    ensure(!segments.empty() && (depth_ > 0 || dflash_ || copy_lookup_ || cap_on_) && !verifying_,
+    ensure(!segments.empty() && (depth_ > 0 || dflash_ || copy_lookup_) && !verifying_,
            "invalid verify state");
     if (segments.size() > 1) {
       const int n_seqs = static_cast<int>(segments.size());
-      ensure(n_seqs <= num_slots_ && n_seqs <= arch::nemochonk::kMaxSlots, "too many verify segments");
+      ensure(n_seqs <= num_slots_ && n_seqs <= kMaxSlots, "too many verify segments");
       uint32_t seen_slots = 0;
       std::vector<int> slots_v(static_cast<size_t>(n_seqs));
       std::vector<int> row0_v(static_cast<size_t>(n_seqs));
       std::vector<int> rows_v(static_cast<size_t>(n_seqs));
       std::vector<int32_t> toks_v;
-      toks_v.reserve(arch::nemochonk::kMaxMultiVerifyRows);
+      toks_v.reserve(kMaxMultiVerifyRows);
       TpSlotMap smap{};
       smap.n_segs = n_seqs;
       int total_rows = 0;
@@ -9479,8 +6893,8 @@ public:
         ensure(!(seen_slots & (1u << s.slot)), "duplicate slot in multi-slot verify");
         seen_slots |= (1u << s.slot);
         const int p0 = slot_pos_[static_cast<size_t>(s.slot)];
-        ensure(p0 >= (cap_on_ ? 0 : 1) && s.rows <= ctx_ - p0, "invalid multi-slot verify range");
-        ensure(total_rows + s.rows <= arch::nemochonk::kMaxMultiVerifyRows &&
+        ensure(p0 >= 1 && s.rows <= ctx_ - p0, "invalid multi-slot verify range");
+        ensure(total_rows + s.rows <= kMaxMultiVerifyRows &&
                    total_rows + s.rows <= max_head_rows_ &&
                    total_rows + s.rows <= batch_,
                "multi-slot verify row budget exceeded");
@@ -9518,7 +6932,7 @@ public:
           bucket = std::max(bucket, idx_bucket_for(p0 + sr - 1, ctx_));
         }
       }
-      const bool try_graph = multi_graphs_on_ && !boundary_any && !cap_on_;
+      const bool try_graph = multi_graphs_on_ && !boundary_any;
 
       stage_tokens_host(toks_v.data(), total_rows);
       for (int c = 0; c < C_; ++c) {
@@ -9533,7 +6947,7 @@ public:
 
       bool replayed = false;
       if (try_graph) {
-        const uint64_t sig = arch::nemochonk::pack_slot_rows_sig(smap.seg_slot, smap.seg_rows, n_seqs);
+        const uint64_t sig = pack_slot_rows_sig(smap.seg_slot, smap.seg_rows, n_seqs);
         const uint8_t flags = static_cast<uint8_t>((need_tape ? 2u : 0u) | (parity_ & 1u));
         const MultiGraphKey mkey{sig, sparse_mask, bucket, flags};
         auto git = multi_graphs_.find(mkey);
@@ -9569,7 +6983,7 @@ public:
             }
             parity_ = par0;
             multi_graphs_on_ = false;
-            std::fprintf(stderr, "NemoChonk TP%d: multi-slot verify graph unavailable (%s), running eager\n",
+            std::fprintf(stderr, "nemochonk TP%d: multi-slot verify graph unavailable (%s), running eager\n",
                          C_, ex.what());
           }
           if (ok) {
@@ -9591,7 +7005,6 @@ public:
                        cs_[static_cast<size_t>(c)].streams, total_rows);
         run_all_blocks_core(0, 0, total_rows, false, false, 0, true, -1, need_tape, &smap, 0);
       }
-      if (cap_on_) cap_rows_ = total_rows;
       verify_slots_ = std::move(slots_v);
       verify_seg_row0_ = std::move(row0_v);
       verify_seg_rows_ = std::move(rows_v);
@@ -9602,13 +7015,12 @@ public:
       last_rows_ = total_rows;
       logits_ready_ = true;
       winners_ready_rows_ = total_rows;
-      cached_picks_rows_ = 0;
       return;
     }
     const auto &s = segments.front();
     ensure(s.slot >= 0 && s.slot < num_slots_ && s.tokens && s.rows >= 1, "invalid verify segment");
     const int p0 = slot_pos_[static_cast<size_t>(s.slot)];
-    ensure(p0 >= (cap_on_ ? 0 : 1) && s.rows <= ctx_ - p0 && s.rows <= max_head_rows_, "invalid verify range");
+    ensure(p0 >= 1 && s.rows <= ctx_ - p0 && s.rows <= max_head_rows_, "invalid verify range");
 
     verify_multi_ = false;
     verify_slots_.clear();
@@ -9706,7 +7118,7 @@ public:
           }
           git = graphs_.emplace(gkey, std::move(ent)).first;
           ok = true;
-          std::fprintf(stderr, "NemoChonk TP%d v1.4.4: verify SYCL graph recorded (slot=%d rows=%d sparse=%d bucket=%d)\n",
+          std::fprintf(stderr, "nemochonk TP%d: verify SYCL graph recorded (slot=%d rows=%d sparse=%d bucket=%d)\n",
                        C_, s.slot, s.rows, sparse, bucket);
         } catch (const std::exception &ex) {
           for (int c = 0; c < C_; ++c) {
@@ -9714,7 +7126,7 @@ public:
           }
           parity_ = par0;
           graphs_on_ = false;
-          std::fprintf(stderr, "NemoChonk TP%d: MTP verify graph unavailable (%s), running eager\n", C_, ex.what());
+          std::fprintf(stderr, "nemochonk TP%d: MTP verify graph unavailable (%s), running eager\n", C_, ex.what());
         }
         if (ok) {
           for (int c = 0; c < C_; ++c)
@@ -9738,11 +7150,9 @@ public:
                           /*gdp_verify_tape=*/(s.rows > 1) && !verify_used_host_tape_, nullptr);
       if (dec_prof_) { ++prof_acc_.steps; prof_print("verify", s.rows); }
     }
-    if (cap_on_) cap_rows_ = s.rows;
     last_rows_ = s.rows;
     logits_ready_ = true;
     winners_ready_rows_ = s.rows;
-    cached_picks_rows_ = 0;
   }
 
   std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &accepted) override {
@@ -9816,7 +7226,6 @@ public:
       verify_used_host_tape_ = false;
       logits_ready_ = false;
       winners_ready_rows_ = 0;
-      cached_picks_rows_ = 0;
 
       std::vector<std::vector<int32_t>> out(static_cast<size_t>(n_seqs));
       if (dflash_) {
@@ -9833,8 +7242,8 @@ public:
         }
         dflash_->save_step_features(total_done);
         for (const auto &[blk, grp] : groups) {
-          const auto chunks = arch::nemochonk::plan_dflash_chunks(
-              grp, p0_done, keep_done, blk, ctx_, arch::nemochonk::kMaxMultiVerifyRows, kernels::kMaxSegs);
+          const auto chunks = plan_dflash_chunks(
+              grp, p0_done, keep_done, blk, ctx_, kMaxMultiVerifyRows, kernels::kMaxSegs);
           for (const auto &ch : chunks) {
             const int cn = static_cast<int>(ch.seg_idx.size());
             int map[arch::DFlash::kRows] = {};
@@ -9852,9 +7261,6 @@ public:
             dflash_->stage_step_features(map, cn * ch.ctx_rows);
             // step_seqs = n_seqs (total sequences in this engine step, matching qwen38/model.cpp)
             auto res = dflash_->pass(dsegs, ch.ctx_rows, blk, 0, n_seqs);
-            dflash_ms_total_ += dflash_->draft_ms();
-            if (blk > 0) ++dflash_passes_;
-            draft_time_ += dflash_->draft_ms() * 1e-3;
             if (blk > 0) {
               for (int idx = 0; idx < cn && idx < static_cast<int>(res.size()); ++idx) {
                 const int s = ch.seg_idx[static_cast<size_t>(idx)];
@@ -9954,9 +7360,9 @@ public:
           for (int i = 0; i < 40; ++i) {
             auto &b = S.blocks[static_cast<size_t>(i)];
             if (!b.is_dsa) continue;
-            if (kv_mode_ == arch::nemochonk::KvMode::int4)
+            if (kv_mode_ == KvMode::int4)
               k_compact_int4_kv(*S.q, b.int4_kv, b.index_keys_fp8, base_off, p0, cmap);
-            else if (kv_mode_ == arch::nemochonk::KvMode::int8_v4)
+            else if (kv_mode_ == KvMode::int8_v4)
               k_compact_packed_kv(*S.q, b.packed_kv, b.index_keys, base_off, p0, cmap);
             else
               k_compact_half_kv(*S.q, b.half_kv, b.index_keys, base_off, p0, cmap);
@@ -9973,7 +7379,6 @@ public:
     verify_used_host_tape_ = false;
     logits_ready_ = false;
     winners_ready_rows_ = 0;
-    cached_picks_rows_ = 0;
     tree_parents_[static_cast<size_t>(slot)].clear();
     if (dflash_) {
       if (need_compact) {
@@ -9987,9 +7392,6 @@ public:
       const int block_rows = (d >= 1) ? (1 + d) : 0;
       ensure(a.n <= 16 && block_rows <= 16, "dflash pass row budget exceeded");
       auto res = dflash_->pass({arch::DFlash::Seg{slot, p0, p0 + a.n, a.next[a.n - 1]}}, a.n, block_rows, 0, 1);
-      dflash_ms_total_ += dflash_->draft_ms();
-      ++dflash_passes_;
-      draft_time_ += dflash_->draft_ms() * 1e-3;
       // Submit 1-kernel batched GDP rollback asynchronously AFTER dflash_->pass() returns!
       // Same in-order SYCL queue guarantees strict ordering before any next verify/step/snap/spill.
       submit_single_rollback();
@@ -10004,17 +7406,10 @@ public:
     return {{}};
   }
 
-  // ---------- Picks, Logits, HeadCands, On-Device GPU Sampling ----------
+  // ---------- Picks and logits ----------
   void picks(int rows, int32_t *out) override {
     ensure(logits_ready_ && rows >= 1 && rows <= last_rows_, "picks without logits");
-    if (rows <= GpuSampler::kMaxRows) {
-      merge_picks_with_max(rows, out, cached_rmax_.data());
-      for (int r = 0; r < rows; ++r) cached_picks_[static_cast<size_t>(r)] = out[r];
-      cached_picks_rows_ = rows;
-    } else {
-      merge_picks(rows, out);
-      cached_picks_rows_ = 0;
-    }
+    merge_picks(rows, out);
   }
 
   void logits(int rows, std::vector<float> &out) override {
@@ -10039,26 +7434,6 @@ public:
     return cands_->run(lptrs, rows, T, ids, vals);
   }
 
-  bool sample_gpu(int rows, const GpuSampleReq *reqs, int32_t *out) override {
-    if (!gpu_sample_on_ || !logits_ready_ || rows < 1 || rows > last_rows_ || rows > GpuSampler::kMaxRows)
-      return false;
-    if (cached_picks_rows_ != rows) {
-      merge_picks_with_max(rows, cached_picks_.data(), cached_rmax_.data());
-      cached_picks_rows_ = rows;
-    }
-    std::vector<const float *> lptrs(static_cast<size_t>(C_));
-    for (int c = 0; c < C_; ++c)
-      lptrs[static_cast<size_t>(c)] = cs_[static_cast<size_t>(c)].logits_d;
-    return gpu_sampler_.sample(lptrs, vpc_, rows, reqs, cached_rmax_.data(), cached_picks_.data(), out);
-  }
-
-  bool prefill_sample_gpu(const GpuSampleReq &req, int32_t &out) override {
-    if (!gpu_sample_on_)
-      return false;
-    ensure_logits_ready();
-    return sample_gpu(1, &req, &out);
-  }
-
   // ---------- Full KV + GDP Prefix Cache + snap_fork ----------
   int snap_capacity() const override { return static_cast<int>(snaps_.size()); }
   bool snap_live(int slot) const override {
@@ -10067,12 +7442,10 @@ public:
   void resume(int slot) override {
     ensure(snap_live(slot), "no live prefix");
     tree_parents_[static_cast<size_t>(slot)].clear();
-    draft_time_ = 0.0;
     pending_slot_ = -1;
     pending_row_ = -1;
     logits_ready_ = false;
     winners_ready_rows_ = 0;
-    cached_picks_rows_ = 0;
   }
 
   int snap_save(int slot) override {
@@ -10178,7 +7551,6 @@ public:
     pending_row_ = -1;
     logits_ready_ = false;
     winners_ready_rows_ = 0;
-    cached_picks_rows_ = 0;
   }
 
   void snap_fork(int dst, int src, int id) override {
@@ -10220,7 +7592,6 @@ public:
     pending_row_ = -1;
     logits_ready_ = false;
     winners_ready_rows_ = 0;
-    cached_picks_rows_ = 0;
   }
 
   void snap_free(int id) override {
@@ -10235,388 +7606,13 @@ public:
     }
   }
 
-  // ---------- Tier-2 Host-RAM & NVMe CRC32 Spill / Restore ----------
-  size_t spill_record_bytes(int64_t tokens) const override {
-    const int64_t t = std::max<int64_t>(0, tokens);
-    const size_t hdr = 64;
-    const size_t gdp = size_t(C_) * gdp_snap_floats_per_card() * sizeof(float);
-    const size_t kv = 8 * size_t(t) * kv_bytes_per_layer_per_tok();
-    const size_t mtp = has_mtp_ ? (size_t(kDim) * sizeof(float) + size_t(std::max<int64_t>(0, t - 1)) * kv_bytes_per_layer_per_tok()) : 0;
-    return hdr + gdp + kv + mtp;
-  }
 
-  bool spill_init(const std::string &dir, uint64_t cap_bytes, std::string *err) override {
-    spill_clear();
-    spill_dir_ = dir;
-    spill_cap_ = cap_bytes > 0 ? cap_bytes : (32ull << 30);
-    spill_ram_on_ = (dir == "ram" || dir == "memory" || dir == "host");
-    if (!spill_ram_on_) {
-      std::error_code ec;
-      std::filesystem::create_directories(dir, ec);
-      if (ec) {
-        if (err) *err = ec.message();
-        return false;
-      }
-    }
-    // Records outlive the process, so the tag also names the pack: another pack's record must not match (PR #82).
-    // By its canonical path: ./pack and /abs/pack are the same one.
-    std::error_code path_ec;
-    const auto canonical = std::filesystem::weakly_canonical(model_dir_, path_ec);
-    uint64_t h = 0xCBF29CE484222325ull; // FNV-1a
-    for (const unsigned char ch : path_ec ? model_dir_ : canonical.string())
-      h = (h ^ ch) * 0x100000001B3ull;
-    spill_tag_ = h ^ (uint64_t(C_) << 12) ^ (uint64_t(kv_mode_) << 8) ^ (has_mtp_ ? 1ull : 0ull);
-    if (!spill_ram_on_)
-      spill_scan();
-    spill_on_ = true;
-    return true;
-  }
-
-  // Takes over the records an earlier run left in spill_dir_, oldest first so the newest is evicted last. A file of
-  // another pack or layout, or one cut short, is left alone and never restored. The CRC is checked on restore.
-  void spill_scan() {
-    ensure(spill_map_.empty(), "spill_scan needs an empty store");
-    namespace fs = std::filesystem;
-    std::vector<std::pair<fs::file_time_type, SpillEntry>> found;
-    int skipped = 0;
-    std::error_code ec;
-    for (fs::directory_iterator it(spill_dir_, ec), end; !ec && it != end; it.increment(ec)) {
-      const std::string name = it->path().filename().string();
-      unsigned long long key = 0;
-      if (std::sscanf(name.c_str(), "tp_spill_%llu.bin", &key) != 1 || key == 0 || key == UINT64_MAX ||
-          name != "tp_spill_" + std::to_string(key) + ".bin")
-        continue;
-      spill_next_key_ = std::max<uint64_t>(spill_next_key_, key + 1);
-      std::array<char, 64> hdr{};
-      std::ifstream f(it->path(), std::ios::binary);
-      const bool read = bool(f.read(hdr.data(), hdr.size()));
-      uint64_t magic = 0, tag = 0;
-      uint32_t pos = 0;
-      std::memcpy(&magic, hdr.data() + 0, 8);
-      std::memcpy(&tag, hdr.data() + 8, 8);
-      std::memcpy(&pos, hdr.data() + 16, 4);
-      std::error_code size_ec, time_ec;
-      const uint64_t bytes = fs::file_size(it->path(), size_ec);
-      const auto time = fs::last_write_time(it->path(), time_ec);
-      if (!read || size_ec || time_ec || magic != 0x505350544F4D454Eull || tag != spill_tag_ || pos == 0 ||
-          pos > static_cast<uint32_t>(ctx_) || bytes != spill_record_bytes(pos)) {
-        ++skipped;
-        continue;
-      }
-      SpillEntry ent;
-      ent.key = key;
-      ent.bytes = bytes;
-      ent.pos = static_cast<int>(pos);
-      ent.path = it->path().string();
-      found.emplace_back(time, std::move(ent));
-    }
-    std::sort(found.begin(), found.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
-    for (auto &record : found) {
-      SpillEntry &ent = record.second;
-      const uint64_t key = ent.key;
-      spill_used_ += ent.bytes;
-      spill_lru_.push_front(key);
-      spill_map_.emplace(key, std::make_pair(std::move(ent), spill_lru_.begin()));
-    }
-    while (spill_used_ > spill_cap_ && !spill_lru_.empty())
-      spill_erase_entry(spill_lru_.back());
-    if (!found.empty() || skipped > 0)
-      std::fprintf(stderr, "NemoChonk Tier-2 spill: %zu record(s) of an earlier run found in %s, %d unusable file(s) skipped\n",
-                   spill_map_.size(), spill_dir_.c_str(), skipped);
-  }
-
-  bool spill_on() const override { return spill_on_; }
-  bool spill_ephemeral() const override { return spill_ram_on_; }
-  uint64_t spill_model_tag() const override { return spill_tag_; }
-  uint64_t spill_cap_bytes() const override { return spill_cap_; }
-  uint64_t spill_disk_bytes() const override { return spill_used_; }
-  uint64_t spill_evictions() const override { return spill_evict_; }
-
-  void spill_erase_entry(uint64_t key) {
-    auto it = spill_map_.find(key);
-    if (it == spill_map_.end()) return;
-    const auto &ent = it->second.first;
-    if (!ent.path.empty()) {
-      std::error_code ec;
-      std::filesystem::remove(ent.path, ec);
-    }
-    spill_used_ = (spill_used_ >= ent.bytes) ? (spill_used_ - ent.bytes) : 0;
-    spill_lru_.erase(it->second.second);
-    spill_map_.erase(it);
-  }
-
-  void spill_clear() override {
-    for (auto &kv : spill_map_) {
-      if (!kv.second.first.path.empty()) {
-        std::error_code ec;
-        std::filesystem::remove(kv.second.first.path, ec);
-      }
-    }
-    spill_map_.clear();
-    spill_lru_.clear();
-    spill_used_ = 0;
-  }
-
-  bool spill_has(uint64_t key) const override { return spill_map_.find(key) != spill_map_.end(); }
-  void spill_drop(uint64_t kv_key, uint64_t snap_key) override {
-    if (kv_key) spill_erase_entry(kv_key);
-    if (snap_key && snap_key != kv_key) spill_erase_entry(snap_key);
-  }
-
-  uint64_t spill_write_slot(int slot, int pos) {
-    if (!spill_on_ || slot < 0 || slot >= num_slots_ || pos <= 0)
-      return 0;
-    const size_t total_bytes = spill_record_bytes(pos);
-    if (total_bytes > spill_cap_)
-      return 0;
-    while (spill_used_ + total_bytes > spill_cap_ && !spill_lru_.empty()) {
-      spill_erase_entry(spill_lru_.back());
-      ++spill_evict_;
-    }
-
-    std::vector<uint8_t> buf(total_bytes, 0);
-    // 64-byte header: [0..7] magic, [8..15] tag, [16..19] pos, [20..23] C, [24..27] kv_mode, [28..31] has_mtp, [32..35] crc32
-    const uint64_t magic = 0x505350544F4D454Eull; // "NEMOTPSP"
-    const uint32_t u_pos = static_cast<uint32_t>(pos);
-    const uint32_t u_c = static_cast<uint32_t>(C_);
-    const uint32_t u_kv = static_cast<uint32_t>(kv_mode_);
-    const uint32_t u_mtp = has_mtp_ ? 1u : 0u;
-    std::memcpy(buf.data() + 0, &magic, 8);
-    std::memcpy(buf.data() + 8, &spill_tag_, 8);
-    std::memcpy(buf.data() + 16, &u_pos, 4);
-    std::memcpy(buf.data() + 20, &u_c, 4);
-    std::memcpy(buf.data() + 24, &u_kv, 4);
-    std::memcpy(buf.data() + 28, &u_mtp, 4);
-
-    size_t off = 64;
-    const size_t hsz = gdp_hist_floats_per_card(), ssz = gdp_state_floats_per_card();
-    for (int c = 0; c < C_; ++c) {
-      auto &S = cs_[static_cast<size_t>(c)];
-      for (int i = 0; i < 40; ++i) {
-        auto &b = S.blocks[static_cast<size_t>(i)];
-        if (b.is_dsa) continue;
-        S.q->memcpy(buf.data() + off, b.gdp_history + size_t(slot) * hsz, hsz * sizeof(float));
-        off += hsz * sizeof(float);
-        S.q->memcpy(buf.data() + off, b.gdp_state + size_t(slot) * ssz, ssz * sizeof(float));
-        off += ssz * sizeof(float);
-      }
-      S.q->wait_and_throw();
-    }
-    for (int i = 0; i < 40; ++i) {
-      const auto &b = cs_[0].blocks[static_cast<size_t>(i)];
-      if (b.is_dsa)
-        dsa_kv_read_block(b, *cs_[0].q, slot, pos, buf, off);
-    }
-    if (has_mtp_) {
-      cs_[0].q->memcpy(buf.data() + off, mtp_slot_hist(cs_[0], slot), kDim * sizeof(float));
-      off += kDim * sizeof(float);
-      if (pos > 1)
-        dsa_kv_read_block(cs_[0].mtp_blk, *cs_[0].q, slot, pos - 1, buf, off);
-    }
-    cs_[0].q->wait_and_throw();
-    ensure(off == total_bytes, "spill write size mismatch");
-
-    const uint64_t key = spill_next_key_++;
-    SpillEntry ent;
-    ent.key = key;
-    ent.bytes = total_bytes;
-    ent.pos = pos;
-    if (spill_ram_on_) {
-      ent.ram = std::move(buf);
-    } else {
-      const uint32_t crc = tp_crc32(buf.data() + 64, total_bytes - 64);
-      std::memcpy(buf.data() + 32, &crc, 4);
-      const std::string final_p = (std::filesystem::path(spill_dir_) / ("tp_spill_" + std::to_string(key) + ".bin")).string();
-      const std::string tmp_p = final_p + ".tmp";
-      std::ofstream f(tmp_p, std::ios::binary | std::ios::trunc);
-      if (!f || !f.write(reinterpret_cast<const char *>(buf.data()), static_cast<std::streamsize>(total_bytes)))
-        return 0;
-      f.close();
-      std::error_code ec;
-      std::filesystem::rename(tmp_p, final_p, ec);
-      if (ec) {
-        std::filesystem::remove(tmp_p, ec);
-        return 0;
-      }
-      ent.path = final_p;
-    }
-    spill_lru_.push_front(key);
-    spill_map_.emplace(key, std::make_pair(std::move(ent), spill_lru_.begin()));
-    spill_used_ += total_bytes;
-    return key;
-  }
-
-  bool spill_read_slot(int slot, uint64_t key, int64_t expected_tokens) {
-    if (!spill_on_ || slot < 0 || slot >= num_slots_) return false;
-    auto it = spill_map_.find(key);
-    if (it == spill_map_.end()) return false;
-    spill_lru_.splice(spill_lru_.begin(), spill_lru_, it->second.second);
-    const auto &ent = it->second.first;
-    std::vector<uint8_t> disk_buf;
-    const uint8_t *raw = nullptr;
-    size_t len = 0;
-    if (spill_ram_on_) {
-      raw = ent.ram.data();
-      len = ent.ram.size();
-    } else {
-      std::ifstream f(ent.path, std::ios::binary | std::ios::ate);
-      if (!f) return false;
-      len = static_cast<size_t>(f.tellg());
-      if (len < 64) return false;
-      disk_buf.resize(len);
-      f.seekg(0);
-      if (!f.read(reinterpret_cast<char *>(disk_buf.data()), static_cast<std::streamsize>(len)))
-        return false;
-      raw = disk_buf.data();
-    }
-    uint64_t magic = 0, tag = 0;
-    uint32_t u_pos = 0, u_c = 0, u_kv = 0, u_mtp = 0, u_crc = 0;
-    std::memcpy(&magic, raw + 0, 8);
-    std::memcpy(&tag, raw + 8, 8);
-    std::memcpy(&u_pos, raw + 16, 4);
-    std::memcpy(&u_c, raw + 20, 4);
-    std::memcpy(&u_kv, raw + 24, 4);
-    std::memcpy(&u_mtp, raw + 28, 4);
-    std::memcpy(&u_crc, raw + 32, 4);
-    if (magic != 0x505350544F4D454Eull || tag != spill_tag_ || int(u_c) != C_ ||
-        u_kv != static_cast<uint32_t>(kv_mode_) || u_mtp != (has_mtp_ ? 1u : 0u))
-      return false;
-    if (expected_tokens > 0 && static_cast<int64_t>(u_pos) != expected_tokens)
-      return false;
-    if (len != spill_record_bytes(u_pos))
-      return false;
-    if (!spill_ram_on_ && tp_crc32(raw + 64, len - 64) != u_crc)
-      return false;
-
-    const int pos = static_cast<int>(u_pos);
-    const size_t hsz = gdp_hist_floats_per_card(), ssz = gdp_state_floats_per_card();
-    const size_t gdp_card_bytes = gdp_snap_floats_per_card() * sizeof(float);
-    const size_t kv_base_off = 64 + size_t(C_) * gdp_card_bytes;
-    for (int c = 0; c < C_; ++c) {
-      auto &S = cs_[static_cast<size_t>(c)];
-      size_t goff = 64 + size_t(c) * gdp_card_bytes;
-      size_t koff = kv_base_off;
-      for (int i = 0; i < 40; ++i) {
-        auto &b = S.blocks[static_cast<size_t>(i)];
-        if (!b.is_dsa) {
-          S.q->memcpy(b.gdp_history + size_t(slot) * hsz, raw + goff, hsz * sizeof(float));
-          goff += hsz * sizeof(float);
-          S.q->memcpy(b.gdp_state + size_t(slot) * ssz, raw + goff, ssz * sizeof(float));
-          goff += ssz * sizeof(float);
-        } else {
-          dsa_kv_write_block(b, *S.q, slot, pos, raw, koff);
-        }
-      }
-      if (has_mtp_) {
-        S.q->memcpy(mtp_slot_hist(S, slot), raw + koff, kDim * sizeof(float));
-        koff += kDim * sizeof(float);
-        if (pos > 1)
-          dsa_kv_write_block(S.mtp_blk, *S.q, slot, pos - 1, raw, koff);
-      }
-      ensure(koff == len, "spill_read_slot size mismatch");
-      S.q->wait_and_throw();
-    }
-    slot_pos_[static_cast<size_t>(slot)] = pos;
-    verifying_ = 0;
-    verify_multi_ = false;
-    verify_slots_.clear();
-    verify_seg_row0_.clear();
-    verify_seg_rows_.clear();
-    verify_used_host_tape_ = false;
-    pending_slot_ = -1;
-    pending_row_ = -1;
-    logits_ready_ = false;
-    winners_ready_rows_ = 0;
-    cached_picks_rows_ = 0;
-    return true;
-  }
-
-  uint64_t snap_spill(int slot, int id) override {
-    if (id >= 0) {
-      if (id >= snap_capacity() || !snaps_[static_cast<size_t>(id)].live) return 0;
-      // Spill from an existing RAM snapshot into Tier-2
-      if (!spill_on_) return 0;
-      const auto &sn = snaps_[static_cast<size_t>(id)];
-      const size_t total_bytes = spill_record_bytes(sn.pos);
-      if (total_bytes > spill_cap_) return 0;
-      while (spill_used_ + total_bytes > spill_cap_ && !spill_lru_.empty()) {
-        spill_erase_entry(spill_lru_.back());
-        ++spill_evict_;
-      }
-      std::vector<uint8_t> buf(total_bytes, 0);
-      const uint64_t magic = 0x505350544F4D454Eull;
-      const uint32_t u_pos = static_cast<uint32_t>(sn.pos);
-      const uint32_t u_c = static_cast<uint32_t>(C_);
-      const uint32_t u_kv = static_cast<uint32_t>(kv_mode_);
-      const uint32_t u_mtp = has_mtp_ ? 1u : 0u;
-      std::memcpy(buf.data() + 0, &magic, 8);
-      std::memcpy(buf.data() + 8, &spill_tag_, 8);
-      std::memcpy(buf.data() + 16, &u_pos, 4);
-      std::memcpy(buf.data() + 20, &u_c, 4);
-      std::memcpy(buf.data() + 24, &u_kv, 4);
-      std::memcpy(buf.data() + 28, &u_mtp, 4);
-      size_t off = 64;
-      for (int c = 0; c < C_; ++c) {
-        const size_t nb = sn.card_gdp[static_cast<size_t>(c)].size() * sizeof(float);
-        std::memcpy(buf.data() + off, sn.card_gdp[static_cast<size_t>(c)].data(), nb);
-        off += nb;
-      }
-      std::memcpy(buf.data() + off, sn.dsa_kv.data(), sn.dsa_kv.size());
-      off += sn.dsa_kv.size();
-      if (has_mtp_) {
-        std::memcpy(buf.data() + off, sn.mtp_hist.data(), sn.mtp_hist.size() * sizeof(float));
-        off += sn.mtp_hist.size() * sizeof(float);
-        if (!sn.mtp_kv.empty()) {
-          std::memcpy(buf.data() + off, sn.mtp_kv.data(), sn.mtp_kv.size());
-          off += sn.mtp_kv.size();
-        }
-      }
-      ensure(off == total_bytes, "snap_spill size mismatch");
-      const uint64_t key = spill_next_key_++;
-      SpillEntry ent;
-      ent.key = key; ent.bytes = total_bytes; ent.pos = sn.pos;
-      if (spill_ram_on_) {
-        ent.ram = std::move(buf);
-      } else {
-        const uint32_t crc = tp_crc32(buf.data() + 64, total_bytes - 64);
-        std::memcpy(buf.data() + 32, &crc, 4);
-        const std::string final_p = (std::filesystem::path(spill_dir_) / ("tp_spill_" + std::to_string(key) + ".bin")).string();
-        const std::string tmp_p = final_p + ".tmp";
-        std::ofstream f(tmp_p, std::ios::binary | std::ios::trunc);
-        if (!f || !f.write(reinterpret_cast<const char *>(buf.data()), static_cast<std::streamsize>(total_bytes)))
-          return 0;
-        f.close();
-        std::error_code ec;
-        std::filesystem::rename(tmp_p, final_p, ec);
-        if (ec) { std::filesystem::remove(tmp_p, ec); return 0; }
-        ent.path = final_p;
-      }
-      spill_lru_.push_front(key);
-      spill_map_.emplace(key, std::make_pair(std::move(ent), spill_lru_.begin()));
-      spill_used_ += total_bytes;
-      return key;
-    }
-    return spill_write_slot(slot, slot >= 0 && slot < num_slots_ ? slot_pos_[static_cast<size_t>(slot)] : 0);
-  }
-
-  uint64_t kv_spill(int slot, int64_t tokens) override {
-    const int p = (slot >= 0 && slot < num_slots_) ? slot_pos_[static_cast<size_t>(slot)] : 0;
-    return spill_write_slot(slot, tokens > 0 ? static_cast<int>(tokens) : p);
-  }
-  bool kv_restore(int slot, uint64_t key, int64_t tokens) override {
-    if (slot >= 0 && slot < num_slots_) tree_parents_[static_cast<size_t>(slot)].clear();
-    return spill_read_slot(slot, key, tokens);
-  }
-  bool snap_restore_disk(int slot, uint64_t key) override {
-    if (slot >= 0 && slot < num_slots_) tree_parents_[static_cast<size_t>(slot)].clear();
-    return spill_read_slot(slot, key, 0);
-  }
 };
 
 } // namespace
 
-std::unique_ptr<TpStepModel> make_tp_model(const TpConfig &cfg) {
-  return std::make_unique<TpModel>(cfg);
+std::unique_ptr<Model> Model::open(const l0::Loader &loader, Fabric &fab, const ModelOptions &opt) {
+  return std::make_unique<ModelImpl>(loader, fab, opt);
 }
 
-} // namespace xenithium::nemochonk
+} // namespace xenithium::arch::nemochonk
