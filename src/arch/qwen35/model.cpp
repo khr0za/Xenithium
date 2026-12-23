@@ -2870,8 +2870,8 @@ bool Model::pf_codes_only(int m) const {
   return k::w4a16_pf_a8() && opt_.prefill_a8_keep.empty() && m / 2 > std::max(opt_.prefill_short, 0) + 4 && (cards() == 1 || (m / 2) % 4 == 0);
 }
 
-void Model::out_norm(sycl::queue &q, int rows, const bf16 *w, bf16 *out) const {
-  k::rms_norm(q, rows, cfg_.hidden, out, nullptr, nullptr, w, static_cast<float>(cfg_.post_eps), out);
+sycl::event Model::out_norm(sycl::queue &q, int rows, const bf16 *w, bf16 *out) const {
+  return k::rms_norm(q, rows, cfg_.hidden, out, nullptr, nullptr, w, static_cast<float>(cfg_.post_eps), out);
 }
 
 int Model::call_align() const { return k::gqa_attn_fa_tail() == 0 && k::w4a16_pf_onednn() == 0 ? 64 : prefill_chunk(); }
@@ -3320,8 +3320,7 @@ bool Model::pf_step(int layers) {
   std::vector<const bf16 *> xs(C);
   k::GqaEvents ae;
   k::GdnEvents ge;
-  // (arch muse_glimmer norms a sum before its add: whole sums only)
-  const bool split = rows_mode && opt_.prefill_split && C == 2 && m >= kPfSplitMinRows && !cfg_.muse;
+  const bool split = rows_mode && opt_.prefill_split && C == 2 && m >= kPfSplitMinRows;
   // diagnostics (lhash_on): a summed [m][H] bf16 buffer's rows that are valid on card c (its own rows when split), and
   // a norm's outputs (xn unless the norm wrote only its W4A8 codes; the codes and row-major scales with W4A8 on)
   const int lh = lh_.level;
@@ -3348,7 +3347,8 @@ bool Model::pf_step(int layers) {
   // the split two-card sum of a many-row producer's fp32 partials (both cards' partial on their queues); sent: the
   // producers already sent the peer's rows (pair_split_send). With defer the sum's peer rows stay pending (pend_seq_);
   // owner: its consumer norms each card's own rows (PfNorm owner / restore) and nothing is copied back.
-  auto split_sum = [&](auto part_of, bf16 *Card::*out, bool sent, bool owner = false) {
+  // norms (arch muse_glimmer): the sum's own norm before its add, each card's rows normed by their owner before the back copy.
+  auto split_sum = [&](auto part_of, bf16 *Card::*out, bool sent, bool owner, const std::vector<const bf16 *> Card::*norms, int l) {
     sycl::queue *qq[2] = {&fab_.compute(0), &fab_.compute(1)};
     sycl::queue *side[2] = {&*cards_[0]->side, &*cards_[1]->side};
     const float *part[2] = {part_of(0), part_of(1)};
@@ -3358,11 +3358,26 @@ bool Model::pf_step(int layers) {
     if (pr)
       for (size_t c = 0; c < C; ++c) fab_.compute(c).wait();  // the producers done: time the sum alone
     const auto t_split = std::chrono::steady_clock::now();
-    if (sent) {
+    if (sent && cfg_.muse) {
+      k::pair_split_finish(qq, side, m, H, part, o, sp, pf_seq_, nullptr, k::SplitRows::owner);
+      void *const dst[2] = {o[0], o[1]};
+      const k::SplitShare back[1] = {{dst, static_cast<size_t>(H) * 2}};
+      for (int c = 0; c < 2; ++c) {
+        int lo = 0, hi = 0;
+        k::pair_split_owner_rows(c, m, &lo, &hi);
+        const sycl::event own = out_norm(*qq[c], hi - lo, (cards_[static_cast<size_t>(c)].get()->*norms)[static_cast<size_t>(l)], o[c] + static_cast<size_t>(lo) * H);
+        k::pair_split_share(*qq[c], side[c], c, m, back, sp[c], pf_seq_, &own);
+      }
+      if (defer) pend_seq_ = pf_seq_;
+      else
+        for (int c = 0; c < 2; ++c) k::pair_split_wait(*qq[c], sp[c], pf_seq_);
+    } else if (sent) {
       k::pair_split_finish(qq, side, m, H, part, o, sp, pf_seq_, nullptr, owner ? k::SplitRows::owner : defer ? k::SplitRows::deferred : k::SplitRows::all);
       if (defer) pend_seq_ = pf_seq_;
     } else {
       k::pair_split_rows(qq, m, H, part, o, sp, pf_seq_);
+      if (cfg_.muse)
+        for (size_t c = 0; c < C; ++c) out_norm(*qq[c], m, (cards_[c].get()->*norms)[static_cast<size_t>(l)], o[c]);
     }
     if (pr) {
       pf_wait_pending();
@@ -3525,7 +3540,7 @@ bool Model::pf_step(int layers) {
         }
         if (c == 0) ae = e;
       }
-      if (split) split_sum([&](int c) { return static_cast<const float *>(cards_[c]->pf_gqa.partial); }, &Card::pf_mix, send, post_mode != PfNorm::both);
+      if (split) split_sum([&](int c) { return static_cast<const float *>(cards_[c]->pf_gqa.partial); }, &Card::pf_mix, send, post_mode != PfNorm::both, &Card::mix_out_norm, l);
       if (lh)
         for (size_t c = 0; c < C; ++c) {
           Card &cd = *cards_[c];
@@ -3630,7 +3645,7 @@ bool Model::pf_step(int layers) {
         const auto e = k::gdn_rows(fab_.compute(c), gdn_.shape_of(static_cast<int>(c)), m, cd.pf_xn, gdn_.w[c][l], rs, sc, C > 1 ? &pw : nullptr, pf_parity_, cd.pf_mix);
         if (c == 0) ge = e;
       }
-      if (split) split_sum([&](int c) { return static_cast<const float *>(cards_[c]->pf_gdn.partial); }, &Card::pf_mix, send, post_mode != PfNorm::both);
+      if (split) split_sum([&](int c) { return static_cast<const float *>(cards_[c]->pf_gdn.partial); }, &Card::pf_mix, send, post_mode != PfNorm::both, &Card::mix_out_norm, l);
       if (lh)
         for (size_t c = 0; c < C; ++c) {
           Card &cd = *cards_[c];
@@ -3656,7 +3671,7 @@ bool Model::pf_step(int layers) {
       }
       pf_parity_ ^= 1;
     }
-    if (cfg_.muse)
+    if (cfg_.muse && !split)  // (split_sum normed its rows)
       for (size_t c = 0; c < C; ++c) out_norm(fab_.compute(c), m, cards_[c]->mix_out_norm[l], cards_[c]->pf_mix);
     mark(full ? pf_prof_.attn : pf_prof_.gdn);
     // with the mixer sum pending, the MLP's gate|up runs on the card's own rows before the wait
@@ -3701,7 +3716,7 @@ bool Model::pf_step(int layers) {
         for (int i = 0; i < 5; ++i) pf_prof_.moe_parts[i] += ev_us(ev[i]) / 1e3;
       }
       pf_parity_ ^= 1;
-      if (split) split_sum([&](int c) { return moe_->rows_part(c); }, &Card::pf_mlp, send, next_own);
+      if (split) split_sum([&](int c) { return moe_->rows_part(c); }, &Card::pf_mlp, send, next_own, &Card::mlp_out_norm, l);
     } else if (!opt_.prefill_slices) {
       std::vector<bf16 *> outs(C);
       for (size_t c = 0; c < C; ++c) xs[c] = cards_[c]->pf_xn, outs[c] = cards_[c]->pf_mlp;
@@ -3717,7 +3732,7 @@ bool Model::pf_step(int layers) {
         for (int i = 0; i < (split ? 3 : 4); ++i) pf_prof_.mlp_parts[i] += ev_us(ev[i]) / 1e3;
         if (opt_.prefill_fused_swiglu) pf_prof_.mlp_parts[1] = 0;  // gate|up carries it
       }
-      if (split) split_sum([&](int c) { return mlp_->rows_part(c); }, &Card::pf_mlp, send, next_own);
+      if (split) split_sum([&](int c) { return mlp_->rows_part(c); }, &Card::pf_mlp, send, next_own, &Card::mlp_out_norm, l);
     } else {
       for (int s = 0; s < S; ++s) {
         for (size_t c = 0; c < C; ++c) xs[c] = cards_[c]->pf_xn + s * sl;
@@ -3735,7 +3750,7 @@ bool Model::pf_step(int layers) {
                   static_cast<size_t>(m) * H * 4, static_cast<size_t>(H) * 4);
         lh_rows(c, l, "mlp.out", cards_[c]->pf_mlp);
       }
-    if (cfg_.muse)
+    if (cfg_.muse && !split)
       for (size_t c = 0; c < C; ++c) out_norm(fab_.compute(c), m, cards_[c]->mlp_out_norm[l], cards_[c]->pf_mlp);
     mark(pf_prof_.mlp);
   }

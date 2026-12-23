@@ -806,7 +806,7 @@ class Model {
   // arch llama / flint: opt_ as arch_options gives it, their W4 GEMMs without W4A8 (model.cpp)
   void apply_arch_options();
   // arch muse_glimmer: a mixer's or MLP's whole output through its own norm, in place, before the residual add
-  void out_norm(sycl::queue &q, int rows, const sycl::ext::oneapi::bfloat16 *w, sycl::ext::oneapi::bfloat16 *out) const;
+  sycl::event out_norm(sycl::queue &q, int rows, const sycl::ext::oneapi::bfloat16 *w, sycl::ext::oneapi::bfloat16 *out) const;
   // the decoder norms (kernels::rms_norm plain): 0 = (1 + w), 1 = arch llama's bf16(w x bf16(y)), 2 = arch flint's bf16(w x y)
   int plain_norm() const { return cfg_.flint ? 2 : !cfg_.norm_offset ? 1 : 0; }
   struct DSeg {  // a segment the drafter runs: its slot, the position of its pass-1 row 0, its kept rows
