@@ -53,6 +53,7 @@
 #include "xenithium/arch/qwen35/model.hpp"
 #include "xenithium/eval/logprobs.hpp"
 #include "xenithium/kernels/gemm/w4a16_gemm.hpp"  // w4a16_pf_set_a8_shape (--pf-ab key a8s)
+#include "xenithium/kernels/gemm/w8g32.hpp"  // w8g32_pf_set_a8 (--pf-ab key wa8)
 #include "xenithium/rt/fabric.hpp"
 #include "xenithium/text/tokenizer.hpp"
 
@@ -637,6 +638,7 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
   struct PfCase {
     std::string name;
     q35::ModelOptions o;
+    xenithium::kernels::W8PfA8 wa8 = xenithium::kernels::w8g32_pf_a8();  // key wa8: XEN_W8_PF_A8 for the case (0 off, 2 group)
     int a8s = -1;  // key a8s: the W4A8 GEMM shape (w4a16_pf_set_a8_shape: -1 by m, 0 = 32 x 2, 5 = 24 x 4 HALF...)
   };
   std::vector<PfCase> pf_cases;
@@ -657,6 +659,10 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
           const std::string key = t.substr(0, eq);
           if (key == "a8s") {  // a kernel-wide bench setting, set before each of the case's calls
             c.a8s = std::stoi(t.substr(eq + 1));
+            continue;
+          }
+          if (key == "wa8") {
+            c.wa8 = static_cast<xenithium::kernels::W8PfA8>(std::stoi(t.substr(eq + 1)));
             continue;
           }
 
@@ -754,7 +760,7 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
           const size_t eq = t.find('=');
           if (eq == std::string::npos) continue;
           const std::string key = t.substr(0, eq);
-          if (key == "a8s") continue;  // set per case below
+          if (key == "a8s" || key == "wa8") continue;  // set per case below
           if (!pf_key(key, t.substr(eq + 1), c.o)) {
             std::fprintf(stderr, "model35: --pf-ab key %s unknown\n", key.c_str());
             return 2;
@@ -780,6 +786,7 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
         for (size_t ci = 0; ci < cases.size(); ++ci) {
           m.set_prefill_options(cases[ci].o);
           xenithium::kernels::w4a16_pf_set_a8_shape(pf_cases[ci].a8s);
+          xenithium::kernels::w8g32_pf_set_a8(pf_cases[ci].wa8);
           m.reset();
           const auto ts = std::chrono::steady_clock::now();
           m.prefill(tk.data(), len);
@@ -813,6 +820,7 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
         for (size_t ci = 0; ci < cases.size(); ++ci) {
           m.set_prefill_options(cases[ci].o);
           xenithium::kernels::w4a16_pf_set_a8_shape(pf_cases[ci].a8s);
+          xenithium::kernels::w8g32_pf_set_a8(pf_cases[ci].wa8);
           m.set_profile(true);
           m.reset();
           m.prefill(tk.data(), len);
@@ -821,6 +829,21 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
           std::printf("  %s profiled (synced per stage) %.1f ms: embed %.1f norms %.1f GDN %.1f attention %.1f MLP %.1f head %.1f ms\n", cases[ci].name.c_str(),
                       pp.total, pp.embed, pp.norms, pp.gdn, pp.attn, pp.mlp, pp.head);
           print_pf_parts(pp);
+          if (m.cards() != 2) continue;
+          q35::ModelOptions so = cases[ci].o;  // the same call with nothing synced, cut at the two-card waits
+          so.prefill_sections = true;
+          m.set_prefill_options(so);
+          m.reset();
+          m.prefill(tk.data(), len);
+          const auto &ps = m.pf_profile();
+          for (int c = 0; c < 2; ++c) {
+            double sum = 0;
+            for (double v : ps.sections[c]) sum += v;
+            const double *a = ps.sections[c], *b = a + q35::PfProfile::kSections / 2;
+            std::printf("    sections card %d, not synced, %.1f of %.1f ms: attention own %.1f wait %.1f peer %.1f rest %.1f wait %.1f sum %.1f | MLP own %.1f wait %.1f "
+                        "peer %.1f rest %.1f wait %.1f sum %.1f | MLP copies %.1f\n", c, sum, ps.total, a[0], a[1], a[2], a[3], a[4], a[5], b[0], b[1], b[2], b[3], b[4],
+                        b[5], ps.sent[c]);
+          }
         }
     }
     m.set_prefill_options(keep);

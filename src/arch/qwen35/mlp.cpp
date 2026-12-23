@@ -153,6 +153,11 @@ void Mlp::gate_up_unfused(int c, int lo, int rows, const bf16 *x, const MlpWeigh
   Rows &r = rows_[static_cast<size_t>(c)];
   Events &ev = ev_[static_cast<size_t>(c)];
   auto &q = fab_.compute(static_cast<size_t>(c));
+  if (w.dense() && !w.lora && kernels::w8g32_pf_swiglu_fits(rows, w.gate_up_d, x + static_cast<size_t>(lo) * hidden_, hidden_)) {
+    ev.gu = ev.silu = kernels::w8g32_pf_swiglu(q, rows, w.gate_up_d, x + static_cast<size_t>(lo) * hidden_, hidden_, cards_[static_cast<size_t>(c)].silu,
+                                               r.h + static_cast<size_t>(lo) * ipc_, ipc_);
+    return;
+  }
   if (!r.gu) r.gu = static_cast<float *>(fab_.alloc(static_cast<size_t>(c), card_alloc_bytes(gate_up_bytes(rows_max_, ipc_))));
   const bf16 *xr = x + static_cast<size_t>(lo) * hidden_;
   float *gu = r.gu + static_cast<size_t>(lo) * 2 * ipc_;
@@ -263,7 +268,9 @@ void Mlp::run(int rows, const std::vector<const bf16 *> &x, const std::vector<Ml
     auto &q = fab_.compute(c);
     const MlpLora *lora = w[c].lora;
     if (w[c].dense()) {
-      if (fused_ && w[c].gate_up_d.kind == kernels::DenseKind::i8g32) {  // swiglu in the gate|up epilogue (same bits)
+      // swiglu in the gate|up epilogue (same bits). Not at 17-32 rows: there w8g32_gemm reads each weight tile once for both
+      // 16-row halves of a step, the fused launch once per half (Muse at 8 and 16 streams: 7-9 % slower, measured).
+      if (fused_ && rows <= 16 && w[c].gate_up_d.kind == kernels::DenseKind::i8g32) {
         ev_[c].gu = ev_[c].silu = kernels::w8g32_gemm_swiglu(q, rows, x[c], w[c].gate_up_d, k.silu, k.h, gu_ksplit);
       } else {
         ev_[c].gu = kernels::dense_gemm(q, rows, x[c], w[c].gate_up_d, k.gu, gu_ksplit);

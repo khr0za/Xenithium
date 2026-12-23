@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <vector>
@@ -93,6 +94,7 @@ void run(sycl::queue &q, int n, int kk) {
   auto *tab = sycl::aligned_alloc_device<float>(64, k::kSiluTabSize, q);
   k::swiglu_table(q, tab).wait();
   for (int ks : {1, 2, 4, 8, 16, 0}) {
+    if (n % 32) break;  // no two halves of whole tiles
     bool same = true, kept = true;
     std::vector<uint16_t> h(mn), f(mn);
     for (int rows : {1, 2, 4, 7, 8, 9, 16, 17, 27, 32, 50}) {
@@ -109,12 +111,29 @@ void run(sycl::queue &q, int n, int kk) {
     expect(same, "w8g32_gemm_swiglu == dense_gemm + swiglu, bit for bit", n, kk);
     expect(kept, "the fused launch writes the live rows only", n, kk);
   }
+  for (const auto a8 : {k::W8PfA8::off, k::W8PfA8::group})
+    for (int m : {256, M})
+      if (k::w8g32_pf_swiglu_fits(m, W, dx, kk)) {
+        const size_t live = static_cast<size_t>(m) * (n / 2);
+        std::vector<uint16_t> h(mn), f(mn);
+        k::w8g32_pf_set_a8(a8);
+        k::pf_dense(q, m, W, dx, kk, k::PfOut{dy, nullptr, 0});
+        k::swiglu(q, m, n / 2, dy, db).wait();
+        q.memcpy(h.data(), db, live * 2).wait();
+        q.memset(db, 0xff, mn * 2).wait();
+        k::w8g32_pf_swiglu(q, m, W, dx, kk, tab, db, n / 2).wait();
+        k::w8g32_pf_set_a8(k::W8PfA8::off);
+        q.memcpy(f.data(), db, mn * 2).wait();
+        bool kept = true;
+        for (size_t i = live; i < mn; ++i) kept &= f[i] == 0xffff;
+        expect(kept && std::memcmp(h.data(), f.data(), live * 2) == 0, "w8g32_pf_swiglu == pf_dense + swiglu, bit for bit", n, kk);
+      }
   sycl::free(tab, q);
   // W8A8 prefill against the host's sums over the same activation codes and scales
   auto *aq = sycl::aligned_alloc_device<int8_t>(4096, mk, q);
   auto *as = sycl::aligned_alloc_device<float>(4096, k::pf_a8_scales(M, kk), q);
   std::vector<int8_t> hq(mk);
-  std::vector<float> hs(k::pf_a8_scales(M, kk)), own(mn);
+  std::vector<float> hs(k::pf_a8_scales(M, kk)), own(mn), few;  // few: the rows of the 33-row call, another body
   for (const bool row : {true, false})
     for (int m : {33, 256, M}) {
       const k::PfA8 a8{.q = aq, .s = as, .row = row};
@@ -143,6 +162,8 @@ void run(sycl::queue &q, int n, int kk) {
       bool kept = true;
       for (size_t i = live; i < mn; ++i) kept &= std::isnan(y[i]);
       expect(kept, "W8A8 rows past the call's are not written", n, kk);
+      if (m == 33) few.assign(y.begin(), y.begin() + static_cast<std::ptrdiff_t>(live));
+      expect(std::memcmp(few.data(), y.data(), few.size() * 4) == 0, "a W8A8 row's bits do not depend on the rows of the call", n, kk);
       k::w8g32_pf_set_a8(row ? k::W8PfA8::row : k::W8PfA8::group);
       k::pf_dense(q, m, W, dx, kk, k::PfOut{dy, nullptr, 0}).wait();
       k::w8g32_pf_set_a8(k::W8PfA8::off);
@@ -153,12 +174,19 @@ void run(sycl::queue &q, int n, int kk) {
   for (void *p : {static_cast<void *>(dw), static_cast<void *>(ds), static_cast<void *>(dx), static_cast<void *>(dy), static_cast<void *>(db)}) sycl::free(p, q);
 }
 
-int main() {
+// [n k]: one case alone
+int main(int argc, char **argv) {
+  std::setvbuf(stdout, nullptr, _IOLBF, 0);
   sycl::queue q{sycl::gpu_selector_v, sycl::property::queue::in_order{}};
-  run(q, 64, 96);       // a tail alone
-  run(q, 272, 2048);    // the auto split is 16
-  run(q, 416, 1120);    // 8 full 128-k groups and a tail of 3
-  run(q, 4352, 512);    // two tiles per prefill work-group, weights past L2 at 1-8 rows
+  if (argc == 3) {
+    run(q, std::atoi(argv[1]), std::atoi(argv[2]));
+  } else {
+    run(q, 64, 96);       // a tail alone
+    run(q, 272, 2048);    // the auto split is 16
+    run(q, 416, 1120);    // 8 full 128-k groups and a tail of 3
+    run(q, 416, 1024);    // whole groups: the 256-register prefill bodies, the last column block part empty
+    run(q, 4352, 512);    // two tiles per prefill work-group, weights past L2 at 1-8 rows
+  }
   std::printf("%s\n", g_failures ? "FAILED" : "all passed");
   return g_failures != 0;
 }
