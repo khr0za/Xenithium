@@ -136,9 +136,9 @@ def main():
         if not ok or b[0]["cached"] < 0.9 * n: out.write_text(json.dumps([a, b])); print("RESULT shared STOP: the second prompt did not use the cache"); sys.exit(1)
         ev, rs = threading.Event(), []
         ts = [threading.Thread(target=stream, args=(doc, private(i), 1200, tmo, ev, rs)) for i in range(S)]
-        # A new prompt of about 10,000 tokens keeps the engine busy until all streams wait. The engine then reads all their
+        # A new prompt of about 20,000 tokens (10 s) keeps the engine busy until all streams wait. The engine then reads all their
         # private parts before it writes (XEN_PREFILL_COHORT). Else they start one after the other.
-        gate = threading.Thread(target=stream, args=("\n".join(lines[-16000:])[:32000], "\nSay OK.", 1, tmo))
+        gate = threading.Thread(target=stream, args=("\n".join(lines[-16000:])[:64000], "\nSay OK.", 1, tmo))
         [t.start() for t in ts]; gate.start(); time.sleep(0.5); ev.set(); [t.join() for t in ts]; gate.join()
         out.write_text(json.dumps({"a": a, "b": b, "s": rs})); good = [r for r in rs if r["ok"]]
         print(f"SHARED ok={len(good)}/{S} cached_min={min((r['cached'] for r in good), default=0)} prompt_max={max((r['prompt'] for r in good), default=0)}")
