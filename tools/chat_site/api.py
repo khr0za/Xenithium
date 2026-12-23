@@ -7,7 +7,7 @@ import threading
 import time
 import urllib.parse
 
-DOWN = "The inference computer does not answer. Your chats are safe here, and the site tries again."
+DOWN = "The model server is not running now. Your chats are safe here, and the page connects when the server runs again."
 MESSAGES = {  # The API's own message follows where it helps.
     "authentication_error": "The site's API key is wrong. Put the correct key in the site's key file.",
     "queue_full": "Too many requests wait for this model. Try again in a minute.",
@@ -154,8 +154,8 @@ class Api:
     def state(self):
         try:
             state = self.fresh("/manager/state", 1.5)
-        except ApiError as e:
-            return {"ok": False, "message": str(e), "models": [], "cards": []}
+        except ApiError as e:  # `not_found`: a model server without these calls runs on the port.
+            return {"ok": False, "message": DOWN if e.kind in ("error", "not_found") else str(e), "models": [], "cards": []}
         slots = state["slots"]
         models = [self.model(m, [s for s in slots if s["model"] == m["id"]]) for m in state["models"]]
         self.names = {m["id"]: m["name"] for m in models}
@@ -257,6 +257,8 @@ class Api:
 
     def chat_body(self, chat, history, image):
         """The request for the next answer. `history` ends with the user's message, and `image` gives an image by its id."""
+        if not chat["model"]:  # The page had no list of models when the chat began.
+            raise ApiError("Select a model first.")
         scopes = {o["key"]: o["scope"] for o in self.fresh("/manager/options?model=" + urllib.parse.quote(chat["model"], safe=""), 60)["options"]}
         sees = any(m["id"] == chat["model"] and m.get("images") for m in self.fresh("/manager/state", 1.5)["models"])
         options = chat["options"]

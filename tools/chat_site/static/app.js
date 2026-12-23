@@ -261,7 +261,7 @@ const mayLoad = async model => model.state !== 'unloaded' || startLoad(model, aw
 async function send(text, images, parent) {
   if (!text.trim() && !images.length) return false;
   const model = chosen();
-  if (!model) throw new Error('No model is available now. See Models.');
+  if (!model) throw new Error(state.message || 'No model is available now. See Models.');
   if (!await mayLoad(model)) return false;
   let id = chat?.id;
   if (!id) id = (await call('chats', { model: model.id, options: draft.options })).id;
@@ -360,7 +360,7 @@ function progressText(p) {
 }
 
 function showBar() {
-  const shown = state.models.filter(m => m.state !== 'unloaded');
+  const shown = state.ok ? state.models.filter(m => m.state !== 'unloaded') : [];
   $('bar').replaceChildren(...shown.map(m => {
     const { vram, watts } = facts(m);
     return el('div', { class: 'loaded' }, el('b', {}, m.title), el('span', { class: 'kind' }, `${m.quant}, ${m.kv} cache`),
@@ -370,7 +370,7 @@ function showBar() {
       watts === null ? null : el('span', {}, `${number(watts)} W`),
       m.live_speed ? el('span', {}, `${number(m.live_speed)} tokens/s now`) : m.state === 'ready' && m.speed ? el('span', {}, `${number(m.speed)} tokens/s`) : null);
   }));
-  if (!shown.length) $('bar').append(el('span', { class: 'soft' }, state.ok ? 'No model is loaded' : 'No connection to the models'));
+  if (!shown.length) $('bar').append(el('span', { class: 'soft' }, state.ok ? 'No model is loaded' : 'The model server is not running'));
 }
 
 const cell = (name, value) => value === null || value === undefined ? el('td', { class: 'none' }, '–') : el('td', { 'data-name': name }, value);
@@ -396,9 +396,11 @@ function modelRow(m) {
 }
 
 function showModels() {
+  const back = el('div', { class: 'row' }, el('h1', {}, 'Models'), el('span', { class: 'gap' }), el('button', { type: 'button', onclick: () => { location.hash = chat ? '#chat/' + chat.id : ''; } }, 'Back to the chat'));
+  if (!state.ok) return $('models').replaceChildren(back, el('p', {}, 'The list of models comes from the model server, and it is not running now.'));
   const head = names => el('thead', {}, el('tr', {}, names.map(n => el('th', {}, n))));
   $('models').replaceChildren(
-    el('div', { class: 'row' }, el('h1', {}, 'Models'), el('span', { class: 'gap' }), el('button', { type: 'button', onclick: () => { location.hash = chat ? '#chat/' + chat.id : ''; } }, 'Back to the chat')),
+    back,
     el('div', { class: 'wide' }, el('table', {}, head(COLUMNS), el('tbody', {}, [true, false].flatMap(loaded => state.models.filter(m => (m.state !== 'unloaded') === loaded)).map(modelRow)))),
     el('p', { class: 'soft' }, 'KLD is the difference from the original model. Lower is better, and 0 is equal.'),
     el('p', { class: 'soft' }, 'Long chats at once: this many long chats can answer at the same time. More chats wait in the queue. Tokens per second is for one chat.'),
@@ -489,7 +491,7 @@ function option(o, values, changed) {
 
 async function showOptions() {
   const model = chosen(), values = settings().options;
-  if (!model) return $('options').replaceChildren(el('p', {}, 'No model is available now.'));
+  if (!model) return $('options').replaceChildren(el('p', {}, 'The options come from the model server, and it is not running now.'), el('button', { type: 'button', onclick: () => { $('options').hidden = true; } }, 'Close'));
   const shown = await optionsOf(model);
   const save = () => act(async () => { if (chat) await call('chats/' + chat.id, { options: values }); });
   const draw = o => VARIANT[o.key] ? variantOption(o, model) : option(o, values, save);
@@ -532,7 +534,7 @@ async function poll() {
     if (!next.ok) say(next.message, true);
     else if (!state.ok || $('notice').textContent.startsWith('The site does not answer')) say('');
     const first = !last;
-    if (next.ok || !state.models.length) state = next; else state = { ...state, ok: false };
+    if (next.ok || !state.models.length) state = next; else state = { ...state, ok: false, message: next.message };
     if (now !== last) {
       last = now;
       showBar();

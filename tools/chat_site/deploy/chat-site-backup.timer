@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily copy of the chats to core2
+
+[Timer]
+OnCalendar=*-*-* 04:20
+Persistent=yes
+RandomizedDelaySec=10m
+
+[Install]
+WantedBy=timers.target

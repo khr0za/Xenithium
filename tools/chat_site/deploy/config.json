@@ -1,5 +1,4 @@
 {
-  "listen": "0.0.0.0", "port": 443, "http_port": 80,
   "hosts": ["local.khromem.com"],
   "allowed": ["100.64.0.0/10", "192.168.1.0/24"],
   "cert": "/etc/chat-site/cert.pem", "key": "/etc/chat-site/key.pem",

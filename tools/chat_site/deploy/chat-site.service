@@ -1,0 +1,45 @@
+[Unit]
+Description=Chat site for the local models (local.khromem.com)
+Requires=chat-site.socket
+After=chat-site.socket
+
+[Service]
+ExecStart=/usr/bin/python3 -B /opt/chat-site/server.py /etc/chat-site/config.json
+User=chat-site
+Group=chat-site
+StateDirectory=chat-site
+StateDirectoryMode=0700
+UMask=0077
+Restart=always
+RestartSec=2
+MemoryMax=512M
+CPUQuota=50%
+TasksMax=200
+# Its own connections reach only the inference API's computer: not Coordinator, the home network or the tailnet.
+IPAddressDeny=any
+IPAddressAllow=192.168.1.48
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+
+[Install]
+WantedBy=multi-user.target

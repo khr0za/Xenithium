@@ -1,0 +1,12 @@
+[Unit]
+Description=Ports of the chat site (local.khromem.com), on core4's tailnet address only
+
+[Socket]
+ListenStream=100.91.252.25:443
+ListenStream=100.91.252.25:80
+FreeBind=yes
+# install.sh writes the drop-in allowed.conf from `allowed` in config.json. The kernel then drops all other packets.
+IPAddressDeny=any
+
+[Install]
+WantedBy=sockets.target

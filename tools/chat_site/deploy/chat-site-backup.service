@@ -1,0 +1,12 @@
+[Unit]
+Description=Copy the newest daily copy of the chats to core2
+
+[Service]
+Type=oneshot
+ExecStart=/opt/chat-site/deploy/send-backup.sh
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+IPAddressDeny=any
+IPAddressAllow=100.87.167.123

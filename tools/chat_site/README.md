@@ -19,13 +19,29 @@ browser --https--> server.py --http--> the inference API on core5 (tools/slot_ma
 
 ## Settings
 
-`python3 server.py config.json`. See `config.example.json`.
+`python3 server.py config.json`. The live one is `deploy/config.json`.
 
 - `allowed`: the networks that get an answer. The check uses the socket's address. All other connections are closed before TLS starts.
 - `hosts`: the names of the site. The first one is the target of the redirect from `http_port`. A request for another name gets 403.
 - `data`: the folder of the chats, mode 700, files 600. `backups/` gets one copy each day, and the newest 14 stay.
 - `api_key_file`: the key of the inference API, mode 600.
+- `listen`, `port` and `http_port`: for a run by hand. The live site gets its open ports from systemd.
 - Without `cert` the site speaks plain HTTP, for a test only. The site reads a renewed certificate again within an hour.
+
+## The live site, on core4
+
+`https://local.khromem.com` has a DNS record to core4's tailnet address, so only a device in the tailnet can open it. To install or update it,
+copy this folder to core4 and run `sudo deploy/install.sh` there. After a change of `allowed`, run it again: it also gives the list to the kernel.
+
+| part | what it does |
+|---|---|
+| `chat-site.socket` | ports 443 and 80 on the tailnet address. The kernel drops packets from other networks |
+| `chat-site.service` | the site, as the user `chat-site`. It can connect to core5 only |
+| `chat-site-backup.timer` | each day, the newest copy of the chats goes to `/data/chat-site-backups` on core2. The key can only store a copy |
+| `certbot.timer` | renews the certificate with a DNS check. `renewed.sh` gives the new one to the site |
+
+To get the chats back: stop `chat-site.socket` and `chat-site.service`, put a copy at `/var/lib/chat-site/chats.db` with owner `chat-site` and mode 600,
+delete `chats.db-wal` and `chats.db-shm`, and start both.
 
 ## Test it with the mock
 

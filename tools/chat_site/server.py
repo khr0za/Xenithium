@@ -41,13 +41,18 @@ class Problem(Exception):
 
 
 class Gate(ThreadingHTTPServer):
-    """Accepts only the allowed networks. `tls` is the SSL context, or None for plain HTTP."""
+    """Accepts only the allowed networks. `address` is an address, or a listening socket from systemd. Without `tls`, plain HTTP."""
     daemon_threads = True
     request_queue_size = 64
 
     def __init__(self, address, handler, allowed, tls=None):
         self.allowed, self.tls = [ipaddress.ip_network(n) for n in allowed], tls
-        super().__init__(address, handler)
+        if isinstance(address, socket.socket):
+            super().__init__(address.getsockname(), handler, bind_and_activate=False)
+            self.socket.close()
+            self.socket = address
+        else:
+            super().__init__(address, handler)
 
     def verify_request(self, request, client_address):
         if any(ipaddress.ip_address(client_address[0]) in n for n in self.allowed):
@@ -318,24 +323,27 @@ def daily(store, tls, config):
         time.sleep(3600)
 
 
-def make(config):
-    """The site's server, and the one that sends http:// to https:// (None without `http_port`)."""
+def make(config, listening=()):
+    """The site's server, and the one that sends http:// to https:// (None without `http_port`).
+
+    `listening`: the open sockets for the two, if systemd opened them."""
+    addresses = listening or [(config.get("listen"), config.get("port")), (config.get("listen"), config.get("http_port"))]
     store = Store(config["data"])
     with open(config["api_key_file"]) as f:
         api = Api(config["api_url"], f.read().strip())
     tls = tls_context(config) if "cert" in config else None
     handler = type("SiteHandler", (Handler,), {"store": store, "api": api, "runs": Runs(store, api), "hosts": config["hosts"]})
-    site = Gate((config["listen"], config["port"]), handler, config["allowed"], tls)
+    site = Gate(addresses[0], handler, config["allowed"], tls)
     plain = None
-    if "http_port" in config:
-        plain = Gate((config["listen"], config["http_port"]), type("Plain", (ToHttps,), {"host": config["hosts"][0]}), config["allowed"])
+    if len(listening) > 1 or "http_port" in config:
+        plain = Gate(addresses[1], type("Plain", (ToHttps,), {"host": config["hosts"][0]}), config["allowed"])
     threading.Thread(target=daily, args=(store, tls, config), daemon=True).start()
     return site, plain
 
 
 if __name__ == "__main__":
     with open(sys.argv[1]) as config_file:
-        servers = make(json.load(config_file))
+        servers = make(json.load(config_file), [socket.socket(fileno=3 + n) for n in range(int(os.environ.get("LISTEN_FDS", 0)))])
     if servers[1]:
         threading.Thread(target=servers[1].serve_forever, daemon=True).start()
     print("chat_site: ready", flush=True)
