@@ -9,7 +9,7 @@ export const span = s => s < 90 ? `${Math.round(s)} s` : s < 5400 ? `${Math.roun
 export const cardsText = cards => cards.length === 8 ? 'all 8 cards' : (cards.length === 1 ? 'card ' : 'cards ') + (cards.length > 2 && cards.at(-1) - cards[0] === cards.length - 1
   ? `${cards[0]} to ${cards.at(-1)}` : cards.join(' and '));
 const short = (title, room = 10) => title.length > room ? title.split(/[-_ ]/)[0] : title;
-const breaks = title => title.replace(/[-_.]/g, '$&\u200b');  // A long name breaks after these characters.
+const breaks = title => title.split(/(?<=[-_.])/).flatMap((part, i) => i ? [el('wbr'), part] : [part]);  // A long name breaks after these characters.
 
 /** The colour of a block or a card: each tone has one meaning on the whole site. */
 const tone = (block, card) => block.kind === 'free' ? 'free' : block.kind !== 'model' ? 'other' : { working: 'work', loading: 'load', asleep: 'sleep' }[(card || block).state] || 'ready';
@@ -17,6 +17,7 @@ const tone = (block, card) => block.kind === 'free' ? 'free' : block.kind !== 'm
 export function blockText(b) {
   if (b.kind === 'free') return 'Free';
   if (b.state === 'still_in_use') return 'Hold is over, still in use';
+  if (b.taken) return `Gives the cards back by ${clock(b.handoff)}`;
   if (b.kind !== 'model') return KINDS[b.kind] + (b.ends ? ` until ${clock(b.ends)}` : '');
   if (b.running) return b.running === 1 ? '1 answer' : `${b.running} answers`;
   return STATES[b.state];

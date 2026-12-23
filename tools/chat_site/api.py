@@ -91,8 +91,14 @@ class ChatStream:
     def __iter__(self):
         try:
             yield from self.read()
-        except ApiError as e:  # The API refuses a limit that is larger than the rest of the context. Without a limit it uses the rest.
-            if "maximum context length" not in str(e) or not self.body.pop("max_tokens", None) or self.closed:
+        except ApiError as e:
+            was = e.kind == "model_changed" and (e.body.get("was") or e.body["error"].get("was"))
+            if was:  # The name means another model now. The chat stays on the model that it began with.
+                self.body["model"] = was
+            # The API refuses a limit that is larger than the rest of the context. Without a limit it uses the rest.
+            elif "maximum context length" not in str(e) or not self.body.pop("max_tokens", None):
+                raise
+            if self.closed:
                 raise
             yield from self.read()
 
@@ -227,7 +233,7 @@ class Api:
         words = {"waiting": "It waits for running requests", "unloading": "Another model unloads", "loading": "It loads"}
         ends = [s["unload_in_s"] for s in slots if s.get("unload_in_s") is not None]
         return {
-            "id": m["id"], "root": m.get("root", m["id"]), "title": m["name"], "name": names[m["id"]],
+            "id": m["id"], "aliases": m.get("aliases") or [], "root": m.get("root", m["id"]), "title": m["name"], "name": names[m["id"]],
             "quant": m["weight_quant"], "kv": m["kv_format"], "default": m.get("default", False),
             "context": m["context"], "drafter": m.get("drafter"), "images": m.get("images") is True,
             "uncensored": m.get("abliterated") is True,
@@ -261,7 +267,7 @@ class Api:
         except ApiError:
             return [None] * len(sessions)
         return [{"state": known[s]["cache"], "model": known[s]["model"], "until": known[s]["expires_at_ms"] / 1000}
-                if s in known else {"state": "none"} for s in sessions]
+                if s in known and known[s].get("expires_at_ms") else {"state": "none"} for s in sessions]  # No time yet: the first answer of the session just ended.
 
     def forget(self, session):
         """Delete the KV cache of a deleted chat. If the API is down, the cache ends by itself after 14 days."""
@@ -335,7 +341,7 @@ class Api:
             raise ApiError("Select a model first.")
         known = self.fresh("/manager/options?model=" + urllib.parse.quote(chat["model"], safe=""), 60)["options"]
         scopes = {o["key"]: o["scope"] for o in known}
-        sees = any(m["id"] == chat["model"] and m.get("images") is True for m in self.fresh("/manager/state", 2)["models"])
+        sees = any(chat["model"] in (m["id"], *(m.get("aliases") or [])) and m.get("images") is True for m in self.fresh("/manager/state", 2)["models"])
         options = {"max_tokens": MAX_TOKENS, **chat["options"], **(self.less_thinking(known) if less else {})}
         messages = [{"role": "system", "content": options["system"]}] if options.get("system") else []
         for m in history:

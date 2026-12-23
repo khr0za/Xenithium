@@ -43,9 +43,9 @@ def machine(state, models):
             block = {"kind": "free", "key": f"free {slot['slot']}", "title": "Free", "slot": slot["slot"]}
         else:
             name = re.split(r" \(|, ", re.sub(r"^cards (?:of|for) ", "", by.get("name") or ""))[0]
-            block = {"kind": by["kind"], "key": f"{c['state']} {by.get('hold_id') or by.get('name')} {'' if by['kind'] == 'reserved' else by.get('pids')}", "title": name or "Held", "who": by.get("who"), "note": slot.get("note"),
+            block = {"kind": by["kind"], "key": f"{c['state']} {by.get('hold_id') or str(by.get('name')) + ('' if by['kind'] == 'reserved' else str(by.get('pids')))}", "title": name or "Held", "who": by.get("who"), "note": slot.get("note"),
                      "hold": by.get("hold_id"), "ends": seconds(c.get("ends_at_ms")), "handoff": seconds((hold.get("handoff") or {}).get("release_by_ms")),
-                     "renewals": hold.get("renewals")}
+                     "taken": (hold.get("handoff") or {}).get("why") == "taken_back"}
         block["state"] = c["state"]
         if blocks and blocks[-1]["key"] == block["key"]:
             blocks[-1]["cards"].append(c["card"])

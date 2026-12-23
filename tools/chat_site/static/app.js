@@ -20,7 +20,7 @@ async function call(path, body) {
     throw new Error('The site does not answer. Check your connection and Tailscale.');
   }
   const data = await answer.json().catch(() => ({}));
-  if (!answer.ok) throw Object.assign(new Error(data.error || 'The site had an error. Try again.'), { kind: data.kind });
+  if (!answer.ok) throw Object.assign(new Error(data.error || 'The site had an error. Try again.'), { kind: data.kind, status: answer.status });
   return data;
 }
 
@@ -57,7 +57,7 @@ const day = seconds => new Date(seconds * 1000).toLocaleDateString('en-US', { mo
 const SOURCES = { cards: ' on the cards', ram: ' in the computer’s memory', disk: ' on the disk' };
 const STATES = { ready: 'Ready', loading: 'Loading', stopping: 'Unloading', unloaded: 'Not loaded' };
 const stateText = m => m.progress?.waits_for_cards && m.state !== 'ready' ? 'Waits for cards' : STATES[m.state];
-const modelOf = id => state.models.find(m => m.id === id);
+const modelOf = id => state.models.find(m => m.id === id) || state.models.find(m => m.aliases?.includes(id));
 const settings = () => chat || draft;
 const chosen = () => modelOf(settings().model) || state.models.find(m => m.state === 'ready') || state.models.find(m => m.available);
 
@@ -74,7 +74,7 @@ async function showChats() {
 function cacheText(c) {
   const at = day(c.updated), cache = c.cache;
   if (!cache || cache.state === 'unknown') return at;
-  if (cache.state === 'none' || c.model && cache.model !== c.model) return `${at} · no cache, slower start`;
+  if (cache.state === 'none' || c.model && cache.model !== (modelOf(c.model)?.id || c.model)) return `${at} · no cache, slower start`;
   return `${at} · cache ${cache.state === 'ready' ? 'ready' : 'saved'} until ${day(cache.until)}`;
 }
 
@@ -235,8 +235,20 @@ function follow(id) {
       } else {  // done or gone: the server has the whole answer.
         end();
         const low = log.scrollHeight - log.scrollTop - log.clientHeight < 90, top = log.scrollTop, unfolded = here.fold.open;
-        chat = await call('chats/' + id).catch(() => chat);
-        if (me !== follower) return;
+        for (let whole; !whole;) {
+          whole = await call('chats/' + id).catch(e => e);
+          if (me !== follower) return;
+          if (whole.id) chat = whole;
+          else if (whole.status === 404) return location.hash = '#';  // Another page deleted it.
+          else {
+            whole = null;
+            here.status.hidden = false;
+            here.status.textContent = 'The answer is ready. The page gets it again in a moment.';
+            began = 0;
+            await new Promise(r => setTimeout(r, 1500));
+            if (me !== follower) return;
+          }
+        }
         live = null;
         showLog();
         if (unfolded && $('log').lastChild.querySelector('details')) $('log').lastChild.querySelector('details').open = true;
@@ -418,7 +430,7 @@ function activity(c) {
     c.queue.length ? el('section', {}, el('h3', {}, 'Queue'), el('ul', {}, some.map(r => row(who(r), el('span', {}, r.title), el('span', { class: 'num' }, `waits ${span(r.seconds || 0)}`))), more > 0 && row(`${more} more`))) : null,
     others.length ? el('section', {}, el('h3', {}, 'Cards in other use'), el('ul', {}, others.map(([b, i]) => el('li', { class: 'other' }, el('span', { class: 'what' }, b.title),
       el('span', {}, [cardsText(b.cards), blockText(b).replace(/^./, c => c.toLowerCase()), b.who].filter(Boolean).join(', ')),
-      el('button', { type: 'button', class: 'plain', 'data-block': String(i), ariaLabel: `${b.hold ? 'Take back' : 'Details of'} ${b.title}` }, b.hold && b.state === 'held' ? 'Take back' : 'Details'))))) : null,
+      el('button', { type: 'button', class: 'plain', 'data-block': String(i), ariaLabel: `${b.hold && b.state === 'held' && !b.taken ? 'Take back' : 'Details of'} ${b.title}` }, b.hold && b.state === 'held' && !b.taken ? 'Take back' : 'Details'))))) : null,
     c.waiting_holds.length ? el('section', {}, el('h3', {}, 'Waits for cards'), el('ul', {}, c.waiting_holds.map(h => row(h.title, el('span', {}, h.cards.length ? cardsText(h.cards) : `${h.count} cards`), el('span', { class: 'num' }, h.ready ? `from ${clock(h.ready)}` : ''))))) : null,
   ];
 }
@@ -511,7 +523,7 @@ async function openBlock(b) {
     }
     return;
   }
-  const canTake = b.hold && b.state === 'held';
+  const canTake = b.hold && b.state === 'held' && !b.taken;
   if (!await ask(b.title, facts(fact('Runs on', on), fact('State', blockText(b)), fact('Who', b.who), fact('Note', b.kind === 'reserved' && b.note !== b.title ? b.note : null), fact('Must give back', b.handoff && `at ${clock(b.handoff)}`)), canTake ? 'Take the cards back' : null)) return;
   if (!await ask(`Take ${on} back from “${b.title}”?`, el('p', {}, 'Its program gets 60 seconds to stop. If it does not stop, the cards stay in use, and the picture shows it.'), 'Take back', { bad: true })) return;
   const { release_by } = await call('holds/take-back', { hold: b.hold });

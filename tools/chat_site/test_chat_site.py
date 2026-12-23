@@ -20,7 +20,7 @@ HOST = "chat.test"
 
 
 class FakeApi(BaseHTTPRequestHandler):
-    seen, hold, auth, models = [], None, "Bearer secret-key", []
+    seen, hold, auth, models, sessions = [], None, "Bearer secret-key", [], []
 
     def log_message(self, *args):
         pass
@@ -38,7 +38,7 @@ class FakeApi(BaseHTTPRequestHandler):
                                                      {"key": "max_tokens", "scope": "request", "type": "integer"},
                                                      {"key": "thinking", "scope": "request", "type": "boolean"}]},
                     "/manager/state": {"models": self.models, "slots": [], "cards": []},
-                    "/manager/sessions": {"sessions": []}}[self.path.split("?")[0]])
+                    "/manager/sessions": {"sessions": self.sessions}}[self.path.split("?")[0]])
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -47,6 +47,8 @@ class FakeApi(BaseHTTPRequestHandler):
             return self.reply({"error": {"type": "queue_full", "message": "full"}}, 429)
         if body["messages"][-1]["content"] == "nearly full" and "max_tokens" in body:
             return self.reply({"error": {"type": "BadRequestError", "message": "This model's maximum context length is 9 tokens."}}, 400)
+        if body["model"] == "moved":
+            return self.reply({"error": {"type": "model_changed", "message": "other weights"}, "was": "old", "now": "new"}, 409)
         self.send_response(200)
         self.end_headers()
 
@@ -134,6 +136,19 @@ class SiteTest(unittest.TestCase):
         self.assertEqual(FakeApi.seen[0]["session_id"], FakeApi.seen[1]["session_id"])
         for path in ("/api/state", "/api/chats", "/api/chats/" + chat, "/app.js"):
             self.assertNotIn(b"secret-key", self.call(path))
+
+    def test_a_session_without_an_end_time_does_not_break_the_chat(self):
+        chat = self.ask("hi")
+        self.events(chat)
+        self.addCleanup(setattr, FakeApi, "sessions", [])
+        FakeApi.sessions = [{"id": FakeApi.seen[0]["session_id"], "model": "m", "cache": "none", "expires_at_ms": None}]
+        self.site.RequestHandlerClass.api.changed()
+        self.assertEqual(self.json("chats/" + chat)["cache"], {"state": "none"})
+
+    def test_a_chat_stays_on_its_model_when_the_name_moves(self):
+        chat = self.json("chats", {"model": "moved"})["id"]
+        self.assertIsNone(self.events(self.ask("hi", chat))[-1]["error"])
+        self.assertEqual([b["model"] for b in FakeApi.seen], ["moved", "old"])
 
     def test_stop_keeps_the_text_so_far(self):
         chat = self.ask("wait")
@@ -234,8 +249,11 @@ class MachineTest(unittest.TestCase):
         self.assertEqual(got["running"], 1)
 
     def test_holds(self):
+        held_cards = []  # Each card of a hold can have another program.
+
         def held(state, hold, does="working"):
-            return {"state": state, "activity": does, "used_by": {"kind": "hold", "name": "render", "who": "a", "hold_id": hold}, "ends_at_ms": 9000}
+            held_cards.append(hold)
+            return {"state": state, "activity": does, "used_by": {"kind": "hold", "name": "render", "who": "a", "hold_id": hold, "pids": [len(held_cards)]}, "ends_at_ms": 9000}
         free = {"state": "free", "activity": "asleep", "used_by": None}
         holds = [{"id": "h1", "state": "active", "handoff": {"release_by_ms": 8000}}, {"id": "h3", "state": "queued", "purpose": "test", "who": "b", "cards": [0], "count": 1, "ready_at_ms": 9000, "place": 1}]
         got = machine(self.state([{}] * 4, [held("held", "h1"), held("held", "h1"), held("still_in_use", "h2", "quiet")] + [free] * 5, holds=holds), self.MODELS)

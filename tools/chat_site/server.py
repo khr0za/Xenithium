@@ -17,6 +17,7 @@ import struct
 import sys
 import threading
 import time
+import traceback
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -119,6 +120,11 @@ class Handler(BaseHTTPRequestHandler):
             self.answer(e.status, {"error": str(e)})
         except ApiError as e:
             self.answer(502, {"error": str(e), "kind": e.kind})
+        except Exception as e:
+            if isinstance(e, OSError) or self.close_connection:  # The connection is closed, or an answer in parts began.
+                raise
+            print(f"chat_site: {type(e).__name__} in {traceback.extract_tb(e.__traceback__)[-1].name}", flush=True)
+            self.answer(500, {"error": "The site had an error. Try again."})
 
     def do_GET(self):
         self.handle_call(self.get)
