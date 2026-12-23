@@ -1,0 +1,169 @@
+// BF16 MoE experts for Qwen4-35B-A3B on Intel Arc Pro B70 (Xe2).
+//
+// Layout (transformers qwen4_moe):
+//   x         [N, D]        bf16   token hidden states
+//   gate_up   [E, 2I, D]    bf16   fused gate+up weight per expert
+//   down      [E, D, I]     bf16   down weight per expert
+//   out       [N, D]        fp32   accumulated result (cast to bf16 in Python)
+// For each routed (token, expert) slot: h = silu(gate) * up ; y = down(h) * weight ;
+// atomic-add y into out[token].
+//
+// Segmentation (sort by expert, prefix sums) is done in Python with torch GPU ops.
+// A device kernel turns per-expert counts into compact single-expert blocks of
+// <= BLK rows, so there is no host sync and no padding. One work-group per block.
+//
+// v1 matmul: SLM-staged FP32-accumulate FMA (no XMX yet). Correct and free of the
+// bmm gather/pad/sync overhead; XMX (joint_matrix / DPAS) is the follow-up.
+
+#include <torch/extension.h>
+#include <c10/xpu/XPUStream.h>
+#include <sycl/sycl.hpp>
+
+using bf16 = sycl::ext::oneapi::bfloat16;
+
+static inline const bf16 *bptr(const torch::Tensor &t) {
+  return reinterpret_cast<const bf16 *>(t.data_ptr<at::BFloat16>());
+}
+
+// ---- kernel 1: build compact block descriptors on device -------------------
+// One work-item per expert. block_expert is pre-filled with -1 in Python; this
+// writes the live entries. boff[e] = first block index of expert e,
+// eoff[e] = first row of expert e in the sorted order.
+static void build_blocks(sycl::queue &q, const int *counts, const int *eoff,
+                         const int *boff, int E, int BLK,
+                         int *block_expert, int *block_first, int *block_n) {
+  q.parallel_for<class BuildBlocks>(sycl::range<1>(E), [=](sycl::id<1> idx) {
+    const int e = static_cast<int>(idx[0]);
+    const int c = counts[e];
+    const int nb = (c + BLK - 1) / BLK;
+    const int base = boff[e];
+    for (int j = 0; j < nb; ++j) {
+      const int b = base + j;
+      block_expert[b] = e;
+      block_first[b] = eoff[e] + j * BLK;
+      int n = c - j * BLK;
+      block_n[b] = n > BLK ? BLK : n;
+    }
+  }).wait();
+}
+
+// ---- kernel 2: fused forward ----------------------------------------------
+// Grid: maxB work-groups, WG work-items each. Each work-group owns one block
+// (<= BLK rows of a single expert). SLM holds the gathered x rows, the gate/up
+// activations and the SwiGLU hidden.
+static void forward_kernel(sycl::queue &q, const bf16 *x, const bf16 *gate_up,
+                           const bf16 *down, const long *order,
+                           const int *block_expert, const int *block_first,
+                           const int *block_n, const float *topw, float *out,
+                           int N, int D, int I, int K, int maxB, int BLK, int WG) {
+  const int I2 = 2 * I; // gate_up output rows
+  // SLM sizes (bytes): xs = BLK*D*2, gu = BLK*I2*2, h = BLK*I*2.
+  sycl::nd_range<1> ndr(sycl::range<1>(static_cast<size_t>(maxB) * WG),
+                        sycl::range<1>(WG));
+  q.submit([&](sycl::handler &cgh) {
+    sycl::local_accessor<bf16, 1> xs(sycl::range<1>(BLK * D), cgh);
+    sycl::local_accessor<bf16, 1> gu(sycl::range<1>(BLK * I2), cgh);
+    sycl::local_accessor<bf16, 1> hh(sycl::range<1>(BLK * I), cgh);
+    sycl::local_accessor<int, 1> tok(sycl::range<1>(BLK), cgh);
+    sycl::local_accessor<float, 1> wgt(sycl::range<1>(BLK), cgh);
+    cgh.parallel_for<class ExpertsForward>(ndr, [=](sycl::nd_item<1> it) {
+      const int b = static_cast<int>(it.get_group(0));
+      const int e = block_expert[b];
+      if (e < 0) return;
+      const int lid = static_cast<int>(it.get_local_id(0));
+      const int first = block_first[b];
+      const int n = block_n[b];
+
+      // gather x rows -> SLM, and record token id + routing weight per row.
+      for (int r = 0; r < n; ++r) {
+        const long slot = order[first + r];
+        const int token = static_cast<int>(slot / K);
+        if (lid == 0) {
+          tok[r] = token;
+          wgt[r] = topw[slot];
+        }
+        for (int k = lid; k < D; k += WG)
+          xs[r * D + k] = x[static_cast<long>(token) * D + k];
+      }
+      it.barrier(sycl::access::fence_space::local_space);
+
+      // gate_up: gu[r, c] = sum_k xs[r,k] * gate_up[e, c, k]   (c in 0..I2-1)
+      const bf16 *Wgu = gate_up + static_cast<long>(e) * I2 * D;
+      for (int c = lid; c < I2; c += WG) {
+        const bf16 *wrow = Wgu + static_cast<long>(c) * D;
+        for (int r = 0; r < n; ++r) {
+          float acc = 0.f;
+          const bf16 *xrow = &xs[r * D];
+          for (int k = 0; k < D; ++k)
+            acc += float(xrow[k]) * float(wrow[k]);
+          gu[r * I2 + c] = bf16(acc);
+        }
+      }
+      it.barrier(sycl::access::fence_space::local_space);
+
+      // SwiGLU: hh[r, i] = silu(gate) * up ; gate = gu[:, i], up = gu[:, I+i]
+      for (int i = lid; i < I; i += WG) {
+        for (int r = 0; r < n; ++r) {
+          const float g = float(gu[r * I2 + i]);
+          const float u = float(gu[r * I2 + I + i]);
+          const float s = g / (1.f + sycl::exp(-g)); // silu
+          hh[r * I + i] = bf16(s * u);
+        }
+      }
+      it.barrier(sycl::access::fence_space::local_space);
+
+      // down: y[r, d] = sum_i hh[r,i] * down[e, d, i] ; scale by weight; scatter.
+      const bf16 *Wd = down + static_cast<long>(e) * D * I;
+      for (int d = lid; d < D; d += WG) {
+        const bf16 *wrow = Wd + static_cast<long>(d) * I;
+        for (int r = 0; r < n; ++r) {
+          float acc = 0.f;
+          const bf16 *hrow = &hh[r * I];
+          for (int i = 0; i < I; ++i)
+            acc += float(hrow[i]) * float(wrow[i]);
+          const float y = acc * wgt[r];
+          sycl::atomic_ref<float, sycl::memory_order::relaxed,
+                           sycl::memory_scope::device,
+                           sycl::access::address_space::global_space>
+              ao(out[static_cast<long>(tok[r]) * D + d]);
+          ao.fetch_add(y);
+        }
+      }
+    });
+  }).wait();
+}
+
+// ---- entry point -----------------------------------------------------------
+torch::Tensor experts_forward(torch::Tensor x, torch::Tensor gate_up,
+                              torch::Tensor down, torch::Tensor order,
+                              torch::Tensor counts, torch::Tensor eoff,
+                              torch::Tensor boff, torch::Tensor block_expert,
+                              torch::Tensor block_first, torch::Tensor block_n,
+                              torch::Tensor topw, int64_t K, int64_t maxB,
+                              int64_t BLK) {
+  const int N = static_cast<int>(x.size(0));
+  const int D = static_cast<int>(x.size(1));
+  const int I2 = static_cast<int>(gate_up.size(1));
+  const int I = I2 / 2;
+  const int E = static_cast<int>(counts.size(0));
+  auto out = torch::zeros({N, D}, x.options().dtype(torch::kFloat32));
+
+  sycl::queue &q = c10::xpu::getCurrentXPUStream().queue();
+
+  build_blocks(q, counts.data_ptr<int>(), eoff.data_ptr<int>(),
+               boff.data_ptr<int>(), E, static_cast<int>(BLK),
+               block_expert.data_ptr<int>(), block_first.data_ptr<int>(),
+               block_n.data_ptr<int>());
+
+  const int WG = 256;
+  forward_kernel(q, bptr(x), bptr(gate_up), bptr(down),
+                 order.data_ptr<long>(), block_expert.data_ptr<int>(),
+                 block_first.data_ptr<int>(), block_n.data_ptr<int>(),
+                 topw.data_ptr<float>(), out.data_ptr<float>(), N, D, I, K,
+                 static_cast<int>(maxB), static_cast<int>(BLK), WG);
+  return out;
+}
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("experts_forward", &experts_forward, "MoE experts forward (XPU, bf16)");
+}

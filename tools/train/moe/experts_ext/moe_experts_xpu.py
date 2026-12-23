@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+"""Drop-in MoE experts forward for Qwen4-35B-A3B, backed by the XPU SYCL kernel.
+
+Segmentation (sort tokens by expert, prefix sums, block offsets) runs with torch
+GPU ops; none of them copies counts to the host. The extension then builds
+single-expert blocks on device and runs the fused forward. The output is cast to
+bf16 here to match the eager reference.
+
+Usage:
+    from moe_experts_xpu import qwen4moe_experts_forward_xpu
+    out = qwen4moe_experts_forward_xpu(hidden, top_k_index, top_k_weights,
+                                       gate_up_proj, down_proj)
+
+`backward` is not implemented yet (step 2 forward milestone). The autograd
+Function raises if a backward is requested; call it under torch.no_grad for now.
+"""
+import torch
+
+BLK = 8  # rows of one expert per block; matches the planned XMX M-tile
+
+_EXT = None
+
+
+def _ext():
+    global _EXT
+    if _EXT is None:
+        from build import load_ext
+        _EXT = load_ext(verbose=False)
+    return _EXT
+
+
+def _segment(top_k_index, E):
+    """Sort routed slots by expert and build block offsets. All on device."""
+    N, K = top_k_index.shape
+    NK = N * K
+    flat = top_k_index.reshape(-1).to(torch.int32)
+    sorted_expert, order = torch.sort(flat)               # order: sorted -> slot
+    counts = torch.bincount(sorted_expert, minlength=E).to(torch.int32)
+    eoff = (counts.cumsum(0) - counts).to(torch.int32)    # expert start in order
+    bpe = (counts + (BLK - 1)) // BLK                     # blocks per expert
+    boff = (bpe.cumsum(0) - bpe).to(torch.int32)          # block start per expert
+    maxB = E + NK // BLK + 1                               # static upper bound
+    dev = top_k_index.device
+    block_expert = torch.full((maxB,), -1, dtype=torch.int32, device=dev)
+    block_first = torch.zeros(maxB, dtype=torch.int32, device=dev)
+    block_n = torch.zeros(maxB, dtype=torch.int32, device=dev)
+    return order, counts, eoff, boff, block_expert, block_first, block_n, maxB, K
+
+
+def qwen4moe_experts_forward_xpu(hidden, top_k_index, top_k_weights,
+                                 gate_up_proj, down_proj):
+    """hidden [N,D] bf16, top_k_index/_weights [N,K], gate_up_proj [E,2I,D] bf16,
+    down_proj [E,D,I] bf16 -> [N,D] bf16."""
+    E = gate_up_proj.size(0)
+    (order, counts, eoff, boff, block_expert, block_first, block_n,
+     maxB, K) = _segment(top_k_index, E)
+    topw = top_k_weights.reshape(-1).to(torch.float32).contiguous()
+    out = _ext().experts_forward(
+        hidden.contiguous(), gate_up_proj.contiguous(), down_proj.contiguous(),
+        order.contiguous(), counts, eoff, boff,
+        block_expert, block_first, block_n, topw,
+        int(K), int(maxB), int(BLK))
+    return out.to(hidden.dtype)
