@@ -236,11 +236,11 @@ The answer is 200 (`active`) or 202 (`queued`):
 
 | Call | |
 |---|---|
-| `GET /manager/holds` | `{"holds": [...], "rules": {...}}`, without secrets |
+| `GET /manager/holds` | `{"holds": [...], "rules": {...}}`, without secrets. `rules.on`: false if the server gives no holds now (an ask gets 404 `holds_off`). `rules.take_back`: false if the button cannot work |
 | `GET /manager/holds/<id>` | one hold. With the header `X-Hold-Secret`, it also says that a queued asker is still there |
 | `POST /manager/holds/<id>/renew` | `{"secret": "...", "minutes": 60}`: the hold ends that many minutes from now, 60 at most |
 | `POST /manager/holds/<id>/release` | `{"secret": "..."}`: at any time, also in the queue |
-| `POST /manager/holds/<id>/take_back` | the owner's button on the site. No secret. The holder gets 60 seconds, and no other hold gets these cards for 15 minutes |
+| `POST /manager/holds/<id>/take_back` | the owner's button on the site. It needs the header `X-Owner-Key`, the second key that only the site has, and not the secret of the hold. The holder gets 60 seconds, and no other hold gets these cards for 15 minutes. 403 `wrong_owner_key`, or 403 `take_back_off` if the server has no such key |
 
 **Rules**
 1. A hold has 60 minutes at most. Renew it before its end. A holder that does not renew loses it.
@@ -248,7 +248,7 @@ The answer is 200 (`active`) or 202 (`queued`):
 3. The queue is in the order of the requests. Cards that become free for the first one do not go to a later one. A `POST /manager/load` with `"wait_for_cards": true` for cards of a hold is also such a request.
 4. A loaded model gives up its cards for a hold if no request runs and no chat of a person used it in the last 15 minutes. A model that only agents use takes no new agent request when a hold needs just its cards.
 5. One pair of cards always stays possible for chats. A hold that takes the last pair needs `"yield_to_chats": true`, else 400 `needs_yield`. When a chat then waits for cards, `handoff` comes with `why: "chat"`, and the holder has 60 seconds.
-   If other holds have the other pairs, a request without `yield_to_chats` waits in the queue until one of them ends. These holders do not get a `handoff` for it.
+   If other holds have the other pairs, a request without `yield_to_chats` is a request for one of these pairs, also when it names the free cards: the holder whose hold ends first gets the `handoff`. Its pair is then the one for chats.
 6. The service never stops the program of a holder. After the end of a hold, its cards become free when no program of the hold has them open.
 7. Cards in `reserved` slots get no hold: 409 `reserved`.
    A script with the old lock file, and a program without a hold, keep their cards until they end. A hold for these cards waits.

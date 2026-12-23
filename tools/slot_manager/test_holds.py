@@ -147,6 +147,9 @@ class HoldsTest(unittest.TestCase):
     def do(self, h, step, **more):
         return self.call("POST", f"/manager/holds/{h['id']}/{step}", {"secret": h["secret"], **more})
 
+    def take_back(self, h):
+        return self.call("POST", f"/manager/holds/{h['id']}/take_back", X_Owner_Key=test_slot_manager.OWNER_KEY)
+
     def load_quietly_used(self, model):
         """A model that only an agent used, so that a hold can have its cards."""
         self.assertEqual(self.chat(model, priority="agent")[0], 200)
@@ -289,10 +292,56 @@ class HoldsTest(unittest.TestCase):
         self.ask([2, 3, 4], "active")
         h = self.ask([5, 6], "queued")
         self.assertIn("one pair of cards must stay for chats", h["detail"])
+        self.assertIn("an earlier request gets these cards first", self.ask([6], "queued", yield_to_chats=True)["detail"])
         self.assertEqual(self.chat("a", priority="agent")[1].get("cards"), "6,7")  # That request does not keep the cards that it cannot get.
         self.assertEqual(self.chat("a")[1]["cards"], "6,7")
         self.do(h, "release")
         self.assertEqual(self.ask([5], "active")["cards"], [5])  # The other card of a pair that is not whole any more.
+
+    def asked(self, *holds):
+        return [bool(self.get(h)["handoff"]) for h in holds]
+
+    def test_a_request_for_the_last_pair_is_a_request_to_a_holder(self):
+        a, b, c = self.ask([0, 1], "active", minutes=0.09), self.ask([2, 3], "active", minutes=0.05), self.ask([4, 5], "active")
+        h = self.ask([6, 7], "queued")
+        self.assertIn(f"another hold must end first: hold {b['id']} of me", h["detail"])
+        self.assertEqual((h["ready_at_ms"], self.asked(a, b, c)), (b["ends_at_ms"], [False, True, False]))  # Its hour ends first.
+        self.assertEqual(self.get(b)["handoff"]["asked_by"], [{"kind": "hold", "who": "me", "purpose": "a test"}])
+        self.assertEqual((self.error(self.do(b, "renew")), self.do(a, "renew")[0]), ((409, "handoff"), 200))
+        self.assertGreaterEqual(self.becomes(h, "active")["began_at_ms"], b["ends_at_ms"])
+        self.assertEqual((self.slots(), self.asked(a, c)), (["held", "free", "held", "held"], [False, False]))
+        self.assertIn("one pair", self.ask([2, 3], "queued")["detail"])  # The free pair is now the one for chats.
+
+    def test_a_request_by_count_goes_to_the_hold_that_ends_first(self):
+        a, b, c = self.ask([0, 1], "active"), self.ask([2, 3], "active", minutes=0.05), self.ask([4, 5], "active")
+        h = self.ask(count=2, want="queued")
+        self.assertEqual(self.asked(a, b, c), [False, True, False])
+        self.do(b, "release")
+        self.assertEqual(self.get(h)["cards"], [2, 3])
+
+    def test_a_request_that_a_script_blocks_asks_no_holder(self):
+        a, b, c = self.ask([0, 1], "active"), self.ask([2, 3], "active"), self.ask([4, 5], "active")
+        self.script(3)
+        h = self.ask([6, 7], "queued")
+        self.assertIn("a test holds slot3.lock", h["detail"])
+        self.assertEqual(self.asked(a, b, c), [False] * 3)
+
+    def test_holds_can_be_off(self):
+        self.reboot(on=False)
+        self.assertEqual(self.error(self.call("POST", "/manager/holds", {"cards": [0, 1], "who": "me", "purpose": "x"})), (404, "holds_off"))
+        self.assertFalse(self.call("GET", "/manager/holds")[1]["rules"]["on"])
+        self.assertEqual((self.chat("a")[0], self.m.holds.locks), (200, {}))
+
+    def test_only_the_owner_takes_cards_back(self):
+        a = self.ask([0, 1], "active")
+        path = f"/manager/holds/{a['id']}/take_back"
+        self.assertEqual(self.error(self.call("POST", path)), (403, "wrong_owner_key"))
+        self.assertEqual(self.error(self.call("POST", path, X_Owner_Key=test_slot_manager.KEY)), (403, "wrong_owner_key"))
+        self.assertTrue(self.call("GET", "/manager/holds")[1]["rules"]["take_back"])
+        self.server.RequestHandlerClass.owner_key_sha256 = None
+        self.assertEqual(self.error(self.call("POST", path, X_Owner_Key=test_slot_manager.OWNER_KEY)), (403, "take_back_off"))
+        self.assertFalse(self.call("GET", "/manager/holds")[1]["rules"]["take_back"])
+        self.assertIsNone(self.get(a)["handoff"])
 
     def test_a_model_gives_its_cards_when_no_person_needs_it(self):
         self.reboot(agents={"chat_minutes": 0.03}, asker_minutes=1)
@@ -601,7 +650,7 @@ class HoldsTest(unittest.TestCase):
     def test_the_owner_takes_cards_back(self):
         self.reboot(chat_s=0.6)
         a, b = self.ask([0, 1], "active"), self.ask([0, 1], "queued")
-        status, now = self.call("POST", f"/manager/holds/{a['id']}/take_back")
+        status, now = self.take_back(a)
         at = time.time()
         self.assertEqual((status, now["state"], now["handoff"]["why"]), (200, "active", "taken_back"))
         self.assertEqual(self.becomes(a, "ended")["why"], "taken_back")
@@ -611,7 +660,7 @@ class HoldsTest(unittest.TestCase):
         self.do(b, "release")
         # In that time, a model of the owner can load there.
         c = self.ask([2, 3], "active")
-        self.call("POST", f"/manager/holds/{c['id']}/take_back")
+        self.take_back(c)
         self.becomes(c, "ended")
         self.assertEqual(self.call("POST", "/manager/load", {"model": "a", "slot": 1})[0], 200)
 
@@ -621,7 +670,7 @@ class HoldsTest(unittest.TestCase):
         self.until(lambda: self.get(a)["handoff"])
         first = self.get(a)["handoff"]["release_by_ms"]
         time.sleep(0.5)
-        now = self.call("POST", f"/manager/holds/{a['id']}/take_back")[1]
+        now = self.take_back(a)[1]
         self.assertEqual((now["handoff"]["why"], now["handoff"]["release_by_ms"]), ("taken_back", first))
         self.do(a, "release")
         t.join()

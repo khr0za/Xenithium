@@ -554,7 +554,7 @@ def serve_managed(args):
     done = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, lambda *_: done.set())
-    servers, handler = {}, managed_handler(manager, api_key)
+    servers, handler = {}, managed_handler(manager, api_key, os.environ.get("OWNER_KEY_SHA256"))
     follow_addresses(servers, args.port, handler)
     while not done.wait(15):
         try:

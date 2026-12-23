@@ -6,6 +6,7 @@ SERVE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 MODELS=${1:-$SERVE/models.json}
 CALLER=${KEY_FILE:-}
 [ ! -f "$SERVE/local.env" ] || . "$SERVE/local.env"
+export OWNER_KEY_SHA256=${OWNER_KEY_SHA256:-}  # From local.env: without it, nobody can take cards back from a hold.
 KEY_FILE=${CALLER:-${KEY_FILE:-$SERVE/api.key}}
 if [ ! -s "$KEY_FILE" ]; then
   (umask 077; mkdir -p "$(dirname "$KEY_FILE")"; openssl rand -hex 32 >"$KEY_FILE")

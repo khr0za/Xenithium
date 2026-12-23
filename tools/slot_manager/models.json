@@ -417,6 +417,7 @@
     }
   },
   "holds": {
+    "on": false,
     "minutes": 60,
     "chat_s": 60,
     "back_minutes": 15,

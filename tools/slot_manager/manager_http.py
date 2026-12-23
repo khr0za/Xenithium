@@ -26,15 +26,16 @@ class ClientLeft(Exception):
     pass
 
 
-def managed_handler(manager, api_key):
+def managed_handler(manager, api_key, owner_key_sha256=None):
+    """owner_key_sha256: the hash of the second key, which only the chat site has. Without it, nobody can take cards back."""
     if not api_key:
         raise ValueError("the API key is empty")
-    return type("BoundManagedHandler", (ManagedHandler,), {"manager": manager, "api_key": api_key})
+    return type("BoundManagedHandler", (ManagedHandler,), {"manager": manager, "api_key": api_key, "owner_key_sha256": owner_key_sha256 or None})
 
 
 class ManagedHandler(Handler):
     manager = None
-    api_key = None
+    api_key = owner_key_sha256 = None
     retry_after = None
     moved = None  # A note for the client: the name that it sent means another model now.
     note = None  # The numbers of a chat request, for its log line.
@@ -100,7 +101,7 @@ class ManagedHandler(Handler):
             elif path == "/manager/sessions":
                 self.reply(200, m.session_list())
             elif path == "/manager/holds":
-                self.reply(200, m.holds.show())
+                self.reply(200, {**(out := m.holds.show()), "rules": {**out["rules"], "take_back": bool(self.owner_key_sha256)}})
             elif path.startswith("/manager/holds/"):
                 self.reply(200, m.holds.show(path.removeprefix("/manager/holds/"), self.headers.get("X-Hold-Secret")))
             elif path.startswith("/manager/sessions/"):
@@ -207,8 +208,17 @@ class ManagedHandler(Handler):
         if hid is None:
             out = holds.ask(req)
         else:
+            if step == "take_back":
+                self.check_owner()
             out = holds.take_back(hid) if step == "take_back" else getattr(holds, step)(hid, req)
         self.reply(202 if out["state"] == "queued" else 200, out)
+
+    def check_owner(self):
+        """Only the hash is on this computer, because the programs of agents can read the files here."""
+        if not self.owner_key_sha256:
+            raise Refused(403, "take_back_off", "this server has no key of the chat site, so nobody can take cards back")
+        if not hmac.compare_digest(hashlib.sha256(self.headers.get("X-Owner-Key", "").encode()).hexdigest(), self.owner_key_sha256):
+            raise Refused(403, "wrong_owner_key", "only the owner can take cards back, on the chat site. Ask for a hold: the holder then hands the cards off")
 
     # ---- a chat request
 

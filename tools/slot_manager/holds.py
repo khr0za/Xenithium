@@ -69,13 +69,14 @@ def kept_by_systemd():
 class Holds:
     def __init__(self, manager, path, rules, kept=None):
         self.m, self.path = manager, path
-        self.rules = {"minutes": 60, "chat_s": 60, "back_minutes": 15, "asker_minutes": 10, "every_s": 1, "max_queued": 32, **rules}
+        self.rules = {"on": True, "minutes": 60, "chat_s": 60, "back_minutes": 15, "asker_minutes": 10, "every_s": 1, "max_queued": 32, **rules}
         self.rows = []  # In the order of the requests.
         self.owner = {}  # {slot: until when the owner keeps it free of holds}
         self.locks = {}  # {lock file: descriptor} of the slots of live holds, and the shared GPU lock
         self.plans = {}  # {hold id: (detail, ready_at)} of the queue, from the last tick
         self.asked = {}  # {hold id: [who asks for its cards]}
         self.promised = set()  # Cards that a request in the queue gets next.
+        self.kept_back = set()  # Free cards that a request in the queue gets when another pair is free for chats. Models can use them until then.
         self.for_person = set()  # Slots that a load of a person waits for.
         self.has_locks = True  # False: a script has the lock of a live hold.
         self.known = {}  # The answers of when() in this tick.
@@ -207,6 +208,8 @@ class Holds:
         return n
 
     def ask(self, req):
+        if not self.rules["on"]:
+            raise self.refused(404, "holds_off", "this server gives no holds on cards now")
         cards, count, same_cpu, soft = req.get("cards"), req.get("count"), req.get("same_cpu", False), req.get("yield_to_chats", False)
         who, purpose, secret, minutes = req.get("who"), req.get("purpose"), req.get("secret"), self.minutes(req)
         if (cards is None) == (count is None):
@@ -237,7 +240,7 @@ class Holds:
                 if kept:
                     raise self.refused(409, "reserved", "these cards are kept for somebody: " + "; ".join(f"cards {2 * s} and {2 * s + 1}: {n}" for s, n in kept.items()))
                 raise self.bad(f"no {h['count']} cards can be free at one CPU")
-            if not soft and not any(self.leaves_a_pair(c, alone=True) for c in choices):
+            if not soft and not any(self.pair_beside(c, ())[0] == 0 for c in choices):
                 raise self.refused(400, "needs_yield", "this hold leaves no pair of cards for chats. Ask for fewer cards, or send yield_to_chats: true "
                                                        f"and be ready to release within {self.rules['chat_s']:g} seconds when a chat waits.")
             if len(self.queued()) >= self.rules["max_queued"]:
@@ -293,7 +296,7 @@ class Holds:
         with self.m.lock:
             if hid is not None:
                 return self.view(self.find(hid, secret, need_secret=False))
-            return {"holds": self.views(), "rules": {k: self.rules[k] for k in ("minutes", "chat_s", "back_minutes", "asker_minutes")}}
+            return {"holds": self.views(), "rules": {k: self.rules[k] for k in ("minutes", "chat_s", "back_minutes", "on", "asker_minutes")}}
 
     # ---- steps of a hold
 
@@ -387,12 +390,16 @@ class Holds:
             groups = itertools.combinations(range(8), h["count"])
         return [g for g in groups if not any(c // 2 in self.m.reserved for c in g) and (not h["same_cpu"] or len({c // 4 for c in g}) == 1)]
 
-    def leaves_a_pair(self, cards, alone=False):
-        """True if a chat can still get a pair of cards when a hold that does not yield has these."""
-        taken = set(self.slots(cards))
-        if not alone:
-            taken |= {s for h in self.rows if h["state"] != "ended" and h["cards"] and not h["yield"] and not set(h["cards"]) & set(cards) for s in self.slots(h["cards"])}
-        return any(s not in taken and s not in self.m.reserved for s in range(4))
+    def pair_beside(self, cards, others=None):
+        """(when a pair can be free for chats beside a hold on these cards that does not yield: 0 = now, the holds that must end for it)."""
+        if others is None:
+            others = [h for h in self.rows if h["state"] != "ended" and h["cards"] and not h["yield"] and not set(h["cards"]) & set(cards)]
+        best = NEVER, []
+        for s in set(range(4)) - set(self.slots(cards)) - set(self.m.reserved):
+            there = [h for h in others if s in self.slots(h["cards"])]
+            at = max((self.release_by(h) if h["state"] == "active" else NEVER for h in there), default=0)
+            best = min(best, (at, there), key=lambda x: x[0])
+        return best
 
     def when(self, card, person=False):
         if (card, person) not in self.known:
@@ -458,7 +465,7 @@ class Holds:
         had, self.has_locks = self.has_locks, self.take_locks(self.live())
         if had and not self.has_locks:
             m.log("holds: a script has the lock of a held card")
-        self.asked, self.plans, self.promised, self.known, self.for_person = {}, {}, set(), {}, set()
+        self.asked, self.plans, self.promised, self.kept_back, self.known, self.for_person = {}, {}, set(), set(), {}, set()
         for r in m.replicas:
             r.give_up = False
         m.scan_cards()  # find_when() looks at what it finds.
@@ -525,28 +532,31 @@ class Holds:
         for g in self.choices(h):
             waits = [self.when(c) for c in g]
             at, why = max(waits, key=lambda w: w[0])
-            if set(g) & self.promised:
+            pair_at, holders = (0, []) if h["yield"] else self.pair_beside(g)
+            if set(g) & (self.promised | self.kept_back):
                 at, why = NEVER, "an earlier request gets these cards first"
-            elif not h["yield"] and not self.leaves_a_pair(g):
-                at, why = NEVER, "one pair of cards must stay for chats. Release and ask again with yield_to_chats, or wait for another hold to end"
+            elif pair_at > at or pair_at == NEVER:
+                at, why = pair_at, "one pair of cards must stay for chats, so another hold must end first" + "".join(f": hold {o['id']} of {o['who']}" for o in holders[:1])
             slots = self.slots(g)
             half = sum(len([c for c in g if c // 2 == s]) == 1 and not self.on_slot(s) for s in slots)  # A new half pair closes the pair for models.
-            options.append((at, sum(m.on_slot(s) is not None for s in slots), half, len(set(slots) & m.shared), g, why))
+            options.append((at, len(holders), sum(m.on_slot(s) is not None for s in slots), half, len(set(slots) & m.shared), g, why, [c for o in holders for c in o["cards"]]))
         if not options:
             self.plans[h["id"]] = ("these cards are reserved now", None)
             return
-        at, _, _, _, cards, why = min(options)
+        at, _, _, _, _, cards, why, beside = min(options)
         if at == 0 and self.chat_waits():
             at, why = time.time() + 5, "a chat gets cards first"
         elif at == 0:
             self.promised |= set(cards)
             return self.begin(h, cards)
         self.plans[h["id"]] = (why, None if at == NEVER else at)
-        if set(cards) & self.promised or not (h["yield"] or self.leaves_a_pair(cards)):  # It cannot get these cards, so it does not keep them from others.
+        if set(cards) & (self.promised | self.kept_back) or beside and at == NEVER or not h["yield"] and self.pair_beside(cards)[0] == NEVER:  # It cannot get these cards, so it does not keep them from others.
             return
-        self.ask_holders(cards, {"kind": "hold", "who": h["who"], "purpose": h["purpose"]})
+        if beside:  # The cards that become the pair for chats. Its own cards stay open for models until then.
+            self.kept_back |= set(cards)
+        self.ask_holders([c for c in cards if not beside or self.on_card(c)] + beside, {"kind": "hold", "who": h["who"], "purpose": h["purpose"]})
         there = {r for s in self.slots(cards) if (r := m.on_slot(s))}
-        if there and all(self.when(c)[0] <= time.time() + 1 for c in cards):
+        if there and at <= time.time() + 1:
             for r in there:
                 r.give_up = True  # Only agents keep these cards, so no new agent request starts there.
 

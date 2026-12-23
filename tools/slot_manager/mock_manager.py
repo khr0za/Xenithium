@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """The slot manager with stand-in model servers, to build a client against it: no GPU, no model files. API.md says how to use it."""
 import argparse
+import hashlib
 import os
 import random
 import shutil
@@ -65,6 +66,7 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--key", default="mock")
+    ap.add_argument("--owner-key", default="mock-owner", help="the second key, for take_back")
     ap.add_argument("--load-s", type=float, default=8, help="seconds for each load")
     ap.add_argument("--tok-s", type=float, default=30, help="answer tokens per second")
     ap.add_argument("--idle-minutes", type=float, default=15)
@@ -79,7 +81,7 @@ def main():
     tmp = tempfile.mkdtemp(prefix="mock-manager-")
     config.update(server=[sys.executable, os.path.join(HERE, "mock_server.py")], pin=False, idle_minutes=A.idle_minutes, base_port=A.port + 11, gpu_lock=None,
                   slot_locks=[[os.path.join(tmp, f"slot{s}.lock")] for s in range(4)], low_power_state=None)
-    config["holds"]["minutes"] = A.hold_minutes
+    config["holds"].update(on=True, minutes=A.hold_minutes)
     for spec in config["models"].values():
         spec.pop("server", None)
         if A.all_models:
@@ -94,7 +96,7 @@ def main():
     done = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, lambda *_: done.set())
-    server = Server((A.host, A.port), managed_handler(manager, A.key))
+    server = Server((A.host, A.port), managed_handler(manager, A.key, hashlib.sha256(A.owner_key.encode()).hexdigest()))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     print(f"mock: http://{A.host}:{A.port}, key {A.key!r}, model servers on ports {A.port + 11} to {A.port + 14}", flush=True)
     done.wait()

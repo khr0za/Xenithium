@@ -23,7 +23,7 @@ from manager_http import managed_handler
 from slot_manager import Manager
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-KEY = "test-key"
+KEY, OWNER_KEY = "test-key", "test-owner-key"
 SMALL = {"slots": 1, "streams": 4, "context": 1000, "path": HERE}
 
 
@@ -48,7 +48,7 @@ class SlotManagerTest(unittest.TestCase):
                              "bad": spec(env={"MOCK_FAIL": "1"}), "big": spec(slots=4),
                              "gone": spec(path="/missing"), "soon": spec(slots=4, unavailable="no pack")}, **dict(config_extra)}
         self.m = Manager(config, os.path.join(self.tmp, "run"))
-        self.server = dp4_router.Server(("127.0.0.1", 0), managed_handler(self.m, KEY))
+        self.server = dp4_router.Server(("127.0.0.1", 0), managed_handler(self.m, KEY, hashlib.sha256(OWNER_KEY.encode()).hexdigest()))
         threading.Thread(target=self.server.serve_forever, args=(0.05,), daemon=True).start()
 
     def tearDown(self):
