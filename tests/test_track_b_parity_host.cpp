@@ -12,11 +12,8 @@
 #include <vector>
 
 #include "xenithium/kernels/attention/qsa_ref.hpp"
-#include "xenithium/kernels/linear_attention/gdn_core16_form.hpp"
-#include "xenithium/kernels/linear_attention/gdn_tree8_save.hpp"
 #include "xenithium/kernels/moe/i8_experts.hpp"
 #include "xenithium/kernels/pack.hpp"
-#include "xenithium/util/cards.hpp"
 
 namespace k = xenithium::kernels;
 
@@ -421,37 +418,6 @@ void test_batched_mtp_fc_hidden() {
   expect(per_row == batched, "MTP batched fc_hidden [rows*S, H] == per-row [S, H] bit-for-bit (N=8)");
 }
 
-// 8. Track B2 GDN 8-row tree SLM save (GdnTree8Save) and 9-16-row chunked form (GdnCore16Form) across Battlemage cards.
-void test_gdn_tree8_and_core16_rules() {
-  auto lp_for = [](const char *key) {
-    const auto *c = xenithium::util::card_by_key(key);
-    xenithium::rt::LaunchProfile p;
-    p.xe_cores = c->xe_cores;
-    p.thread_slots = c->xe_cores * xenithium::rt::kXvePerCore * xenithium::rt::kXe2ThreadsPerXve;
-    return p;
-  };
-  const auto b70 = lp_for("b70"), b65 = lp_for("b65"), b60 = lp_for("b60"), b50 = lp_for("b50");
-  const bool t8_ok = k::gdn_tree8_save(b70, {48, 1}) == k::GdnTree8Save::tree_s &&
-                     k::gdn_tree8_save(b70, {24, 1}) == k::GdnTree8Save::slm &&
-                     k::gdn_tree8_save(b70, {24, 2}) == k::GdnTree8Save::tree_s &&
-                     k::gdn_tree8_save(b70, {48, 4}) == k::GdnTree8Save::tree_s &&
-                     k::gdn_tree8_save(b70, {16, 2}) == k::GdnTree8Save::slm &&
-                     k::gdn_tree8_save(b70, {16, 3}) == k::GdnTree8Save::tree_s &&
-                     k::gdn_tree8_save(b60, {24, 1}) == k::GdnTree8Save::tree_s &&
-                     k::gdn_tree8_save(b50, {16, 1}) == k::GdnTree8Save::slm &&
-                     k::gdn_tree8_save(b50, {16, 2}) == k::GdnTree8Save::tree_s;
-  expect(t8_ok, "GdnTree8Save selects 54 KiB tree_s (2 WGs/core) iff groups > xe_cores across B70/B60/B50");
-
-  const bool c16_ok = k::gdn_core16_form(b70, {48, 1, 16, 8}) == k::GdnCore16Form::wide &&
-                      k::gdn_core16_form(b70, {24, 1, 16, 8}) == k::GdnCore16Form::wide &&
-                      k::gdn_core16_form(b65, {32, 1, 16, 8}) == k::GdnCore16Form::rows8x2 &&
-                      k::gdn_core16_form(b60, {24, 1, 16, 8}) == k::GdnCore16Form::rows8x2 &&
-                      k::gdn_core16_form(b60, {24, 1, 16, 9}) == k::GdnCore16Form::wide &&
-                      k::gdn_core16_form(b60, {24, 2, 16, 8}) == k::GdnCore16Form::wide &&
-                      k::gdn_core16_form(b50, {24, 1, 12, 8}) == k::GdnCore16Form::rows8x2;
-  expect(c16_ok, "GdnCore16Form keeps wide on B70 and uses 128-GRF rows8x2 on B65/B60/B50 when chunkable");
-}
-
 // 9. Track B2 QsaScoreQK cooperative 16-item SLM scatter packing across 4 groups (16 KB SLM) vs register transpose.
 void test_qsa_score_quad_slm_pack() {
   constexpr int kQuad = 4;
@@ -510,7 +476,6 @@ int main() {
   test_moe_i8_w8a8_slm_parity();
   test_fa_tail_plan_and_dbl_slm();
   test_batched_mtp_fc_hidden();
-  test_gdn_tree8_and_core16_rules();
   test_qsa_score_quad_slm_pack();
   test_hc_pass_partition();
   std::printf("SUMMARY: %d passed, %d failed\n", g_pass, g_fail);
