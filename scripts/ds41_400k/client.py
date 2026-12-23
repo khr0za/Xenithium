@@ -117,6 +117,25 @@ def main():
                 res[name].append([{"token": x["token"], "logprob": x["logprob"], "top_logprobs": [{"token": y["token"], "logprob": y["logprob"]} for y in x["top_logprobs"]]} for x in json.loads(t)["choices"][0]["logprobs"]["content"]])
             print(f"KLD_RUN {name} prompt={n}")
         out.write_text(json.dumps(res)); return
+    if mode == "repeat":  # repeat <source> <out> <kept values of the old build>
+        old, res = json.loads(Path(sys.argv[4]).read_text()), {}
+        for name, want, times in (("short", 600, 4), ("60k", 60000, 3)):
+            doc, n = fit(lines[: 400 if name == "short" else 9000], want, facts=False); res[name] = []
+            for k in range(times):
+                c, r = post(body(doc, ASK, 64, logprobs=True, top_logprobs=20), 180); t = r.read().decode(); c.close()
+                if r.status != 200: raise SystemExit(f"HTTP {r.status} {t[:300]}")
+                res[name].append([{"token": x["token"], "logprob": x["logprob"], "top_logprobs": [{"token": y["token"], "logprob": y["logprob"]} for y in x["top_logprobs"]]} for x in json.loads(t)["choices"][0]["logprobs"]["content"]])
+                new = res[name][-1]
+                if k == 0:
+                    # the first token: its KLD against both old runs, beside the KLD between these two
+                    p = [{y["token"]: y["logprob"] for y in x[0]["top_logprobs"]} for x in (old[name][0], old[name][1], new)]
+                    kl = lambda a, b: sum(math.exp(a[y]) * (a[y] - b[y]) for y in a.keys() & b.keys())
+                    print(f"REPEAT {name} first token KLD old1/new={kl(p[0], p[2]):.4f} old2/new={kl(p[1], p[2]):.4f} old1/old2={kl(p[0], p[1]):.4f} text={''.join(x['token'] for x in new)[:110]!r}", flush=True)
+                    if min(kl(p[0], p[2]), kl(p[1], p[2])) > 1.0: out.write_text(json.dumps(res)); raise SystemExit("REPEAT STOP: the new build is wrong")
+            same = [x == res[name][0] for x in res[name][1:]]
+            d = max(abs(a["top_logprobs"][0]["logprob"] - b["top_logprobs"][0]["logprob"]) for x in res[name][1:] for a, b in [(x[0], res[name][0][0])])
+            print(f"REPEAT {name} prompt={n} runs={times} identical_to_run_1={same} first_token_max_logprob_diff={d:.6f}", flush=True)
+        out.write_text(json.dumps(res)); return
     want = int(sys.argv[4]); tmo = float(sys.argv[5])
     doc, n = fit(lines, want); print(f"PROMPT tokens={n} chars={len(doc)}", flush=True)
     for w, _, s in FACTS: print(f"FACT_AT {w}: token {count(doc[:doc.index(s)], '')}", flush=True)
