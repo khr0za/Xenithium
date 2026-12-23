@@ -37,9 +37,11 @@ def cards_of(slot):
 
 def chat(slot):
     t = time.time()
-    status, d = call("POST", "/v1/chat/completions", {"model": MODELS[slot], "max_tokens": 4000, "messages": [
-        {"role": "user", "content": f"Name the capital of {LAND[slot]} in the first line. Then write about 500 words about its history."}]})
-    text = d["choices"][0]["message"].get("content") or "" if status == 200 else str(d)[:300]
+    status, d = call("POST", "/v1/chat/completions", {
+        "model": MODELS[slot], "max_tokens": 12000, **({"reasoning_effort": "low"} if "muse" in MODELS[slot] else {"thinking": False}), "messages": [
+            {"role": "user", "content": f"Name the capital of {LAND[slot]} in the first line. Then write about 500 words about its history."}]})
+    said = d["choices"][0]["message"] if status == 200 else {}
+    text = said.get("content") or f"NO ANSWER. Its thoughts end with: {(said.get('reasoning_content') or str(d))[-200:]}"
     return slot, status, text, d.get("timings") or {}, round(t, 1), round(time.time(), 1)
 
 def slots():
@@ -54,7 +56,7 @@ def round_of(loaded):
         done = [j.result() for j in jobs]
     say(len(done), "chats ran at the same time for", round(min(d[5] for d in done) - max(d[4] for d in done), 1), "s")
     for s, status, text, tm, *_ in done:
-        check(status == 200 and WORDS[s] in text and len(text) > 1000, "chat", MODELS[s], "characters:", len(text), {k: round(tm[k], 1) for k in ("ttft_ms", "predicted_n", "predicted_per_second") if k in tm}, repr(text[:50]))
+        check(status == 200 and WORDS[s] in text and len(text) > 1000 and "NO ANSWER" not in text, "chat", MODELS[s], "characters:", len(text), {k: round(tm[k], 1) for k in ("ttft_ms", "predicted_n", "predicted_per_second") if k in tm}, repr(text[:50]), repr(text[-60:]))
 
 def wait_ready(wanted, until):
     began = time.time()
