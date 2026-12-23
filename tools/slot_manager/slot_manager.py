@@ -386,8 +386,9 @@ class Manager:
         return True
 
     def can_evict(self, group):
-        """A model on all slots stays until it is idle for the idle time, or until an unload call."""
-        return self.can_stop(group) and not any(self.whole(r.model) for r in group)
+        """For a load by a chat request and for a reservation. A model with a waiting request stays. A model on all slots stays until
+        it is idle for the idle time, or until an unload call."""
+        return self.can_stop(group) and not any(self.whole(r.model) or self.waiting(r.model) for r in group)
 
     def whole(self, model):
         return self.specs[model]["slots"] == 4

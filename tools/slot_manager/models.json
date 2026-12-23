@@ -1,5 +1,5 @@
 {
-  "server": "/home/agents/asrock-llm/build/xenithium-prod/xenithium-server",
+  "server": "/home/agents/asrock-llm/build/xenithium-merge/xenithium-server",
   "idle_minutes": 15,
   "load_timeout_s": 1200,
   "base_port": 8011,
@@ -208,7 +208,6 @@
     },
     "qwen38-27b": {
       "name": "Qwen3.8-27B",
-      "server": "/home/agents/asrock-llm/build/xenithium-d57cc713/xenithium-server",
       "slots": 1,
       "streams": 4,
       "context": 252928,
@@ -219,8 +218,7 @@
       "path": "/home/agents/asrock-llm/models/Qwen3.8-27B-BF16-verified",
       "env": {
         "XEN_MODEL_ENV": "",
-        "XEN_DRAFTER_MODEL": "/home/agents/asrock-llm/models/qwen3.8-27b-dspine-b16",
-        "XEN_W8_PF_A8": "off"
+        "XEN_DRAFTER_MODEL": "/home/agents/asrock-llm/models/qwen3.8-27b-dspine-b16"
       },
       "args": [
         "--tp",
