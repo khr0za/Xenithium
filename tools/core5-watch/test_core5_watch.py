@@ -117,7 +117,7 @@ class Report(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        speed = {"variants": {"fp8-bf16": {"speed": {"streams": {"1": 282, "4": 1200}}}, "w8-bf16": {"speed": {"streams": {"1": 56, "4": 188}}}}}
+        speed = {"variants": {"fp8-bf16": {"speed": {"normal_chat": 235, "streams": {"1": 282, "4": 1200}}}, "w8-bf16": {"speed": {"streams": {"1": 56, "4": 188}}}}}
         with open(f"{tmp.name}/models.json", "w") as f:
             json.dump({"models": {"qwen4-35b": speed, "muse-1.5": speed}}, f)
         self.cfg = {**w.CONFIG, "dir": tmp.name, "cards": CARDS, "models": f"{tmp.name}/models.json"}
@@ -146,13 +146,30 @@ class Report(unittest.TestCase):
         ranks = [p["rank"] for p in x["problems"]]
         self.assertEqual(ranks, sorted(ranks, reverse=True))
         self.assertEqual((x["requests"], x["errors"], x["restarts"]), (6, 3, 1))
-        self.assertIn("expected 300 tok/s with 4.0 requests", next(p for p in x["problems"] if p["cause"].endswith("slower than expected: qwen4-35b:fp8-bf16"))["example"]["text"])
+        self.assertIn("expected 250 tok/s for a normal chat with 4.0 requests", next(p for p in x["problems"] if p["cause"].endswith("slower than a normal chat: qwen4-35b:fp8-bf16"))["example"]["text"])
 
     def test_failed_request_and_card_state(self):
         text = w.show(self.make(), len(CARDS))
         part = text[text.index("400 unknown_model"):].split("\n\n")[0]
         for words in ("request n1", "no-such-model", "11:06:40 AM EST", "card 1: 120.5 W of 150 W, 2400 MHz", "not read, unused: 0, 2"):
             self.assertIn(words, part)
+
+    def test_normal_chat_speed(self):
+        table = json.loads(w.read(self.cfg["models"]))["models"]
+        self.assertEqual(w.expected_speed(self.cfg, table, "muse-1.5:w8-bf16", 1), 38)  # Not in the table of the test, so from the settings.
+        self.assertEqual(w.expected_speed(self.cfg, table, "muse-1.5:w8-int8", 1), 38)
+        self.assertIsNone(w.expected_speed(self.cfg, table, "muse-1.5:w8-int8", 4))
+
+    def test_three_ram_errors_in_a_day_are_a_warning(self):
+        place = "mc#1csrow#0channel#5"
+        with open(f"{self.cfg['dir']}/state.json", "w") as f:
+            json.dump({"ram": {place: {"2026-12-01": 2, "2026-12-23": 3}}}, f)
+        for lines, kind in ((2, "ram_corrected"), (3, "ram_warning")):
+            self.save("events", events([KERNEL[9]] * lines, True, 100))
+            x = w.report(self.cfg, 1, 0, T0 + 2400)
+            self.assertEqual([p["kind"] for p in x["problems"] if p["kind"].startswith("ram")], [kind])
+        self.assertIn(f"{place}\n   3 times", w.show(x, 3))
+        self.assertIn("2026-12-01: 2, 2026-12-23: 3. Total since 2026-12-01: 5", w.show(x, 3))
 
     def test_compressed_files_give_the_same_report(self):
         plain = self.make()
@@ -164,6 +181,40 @@ class Report(unittest.TestCase):
         self.save("system", [{"t": T0 + s, "health": {"ok": True, "ms": 1}} for s in (0, 60, 1200, 1260)])
         gap = w.report(self.cfg, 1, 10, T0 + 1300)["problems"]
         self.assertEqual([(p["kind"], p["count"], p["example"]["text"]) for p in gap], [("log_gap", 1, "no data for 19 minutes")])
+
+
+class PowerLog(unittest.TestCase):
+    def test_average_of_used_and_unused_cards(self):
+        with tempfile.TemporaryDirectory() as d:
+            for i, energy in enumerate((65_000_000_000, 0)):
+                os.makedirs(f"{d}/intel-rapl:{i}")
+                for name, value in (("energy_uj", energy), ("max_energy_range_uj", 65_532_610_987)):
+                    with open(f"{d}/intel-rapl:{i}/{name}", "w") as f:
+                        f.write(str(value))
+            with open(f"{d}/state.2", "w") as f:
+                f.write("unused, low power\n")
+            cfg = {**w.CONFIG, "dir": d, "cards": CARDS, "low_power_state": d + "/state.{}"}
+            power = w.Power(cfg, w.Cards(CARDS), w.CpuEnergy(d))
+            for i, energy in enumerate((29_467_389_013, 15_000_000_000)):  # CPU 0 used 30 kJ and its counter started again. CPU 1 used 15 kJ.
+                with open(f"{d}/intel-rapl:{i}/energy_uj", "w") as f:
+                    f.write(str(energy))
+            power.began -= 300
+            power.cpu.began -= 300
+            power.cards.sums[1] = (15000, 100, 151.2)  # Card 1: 150 W for 100 s of the 300 s.
+            power.add([1])
+            t = T0 + 1000
+            power.write(t)
+            row = w.read(f"{d}/power-2026-12.csv").splitlines()[1].split(",")
+            self.assertEqual(row[:2], ["2026-12-23T15:50:00Z", "2026-12-23 10:50 AM EST"])
+            self.assertEqual(list(map(float, row[2:5])), [41, 77.3, 6])
+            self.assertEqual(row[5:8], ["", "151.2", ""])
+            self.assertEqual([round(float(x)) for x in row[8:11]], [100, 50, 274])
+            self.assertEqual(row[11:], [str(round((274.3 + 150) / 0.92)), "1", "0 1 2"])
+            day = w.power_days(cfg, t - 3600, t)[0]
+            self.assertEqual((day["day"], day["average_w"], day["hours_all_cards_unused"]), ("2026-12-23", 461, 0))
+            files = w.Files({**cfg, "min_free_gb": 0})
+            files.clean()
+            self.assertTrue(os.path.exists(f"{d}/power-2026-12.csv"))
 
 
 class Limits(unittest.TestCase):

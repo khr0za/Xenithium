@@ -3,9 +3,10 @@
 
 core5_watch.py [--config FILE] collect
 core5_watch.py [--config FILE] report [--hours 24] [--requests 10] [--json]
+core5_watch.py [--config FILE] power [--days 7] [--json]
 """
-import argparse, bisect, glob, gzip, hashlib, json, os, re, selectors, shutil, subprocess, sys, time, urllib.request
-from datetime import datetime, timezone
+import argparse, bisect, csv, glob, gzip, hashlib, json, os, re, selectors, shutil, subprocess, sys, time, urllib.request
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 CONFIG = {
@@ -17,9 +18,14 @@ CONFIG = {
     "models": None,               # models.json of the server, for the expected speeds
     "engine_logs": None,          # the folder with replica_<slot>.log
     "keep_days": 14, "max_gb": 2, "min_free_gb": 20,
+    "read_cards": True,           # False: read no file of a card
+    "low_power_state": "/run/idle_power/state.{}",  # the idle-power service writes "unused, low power" there
+    "idle_w": 41, "low_idle_w": 6,                  # the watts of an unused card without and with the low power setting, measured before
+    "fixed_w": 150, "supply_efficiency": 0.92,      # for the estimate of the watts at the wall. README.md has the source
+    "normal_chat": {"qwen4-35b": 235, "qwen38-27b": 92, "muse-1.5": 38},  # tok/s of 1 stream, until models.json has speed.normal_chat
     "cap_w": 150, "hot_c": 85, "slow_share": 0.7, "slow_load_s": 60, "long_wait_s": 60,
 }
-CARD_S, SYSTEM_S, CAP_S = 5, 60, 600
+CARD_S, SYSTEM_S, CAP_S, POWER_S = 5, 60, 600, 300
 EASTERN = ZoneInfo("America/New_York")
 
 # ---- The rules for log lines: (kind, pattern). The first match wins. The named groups become fields of the event.
@@ -29,8 +35,8 @@ KERNEL = [(k, re.compile(p, re.I)) for k, p in (
     ("card_reset", r"^xe (?P<pci>\S+): .*(Engine reset: engine_class=(?P<who>\w+)|GT\d+: reset (queued|started|failed)|wedged|device lost)"),
     ("card_memory_fault", r"^xe (?P<pci>\S+): .*(Fault response: Unsuccessful|CAT error)"),
     ("pcie_error", r"(\bAER: |PCIe Bus Error)"),
-    ("ram_uncorrected", r"^EDAC MC\d+: \d+ UE on (?P<who>\S+)"),
-    ("ram_corrected", r"^EDAC MC\d+: \d+ CE on (?P<who>\S+)"),
+    ("ram_uncorrected", r"^EDAC MC\d+: (?P<n>\d+) UE on (?P<who>\S+)"),
+    ("ram_corrected", r"^EDAC MC\d+: (?P<n>\d+) CE on (?P<who>\S+)"),
     # A corrected RAM error (CE and CECC) also gets an EDAC line, so it does not count two times.
     ("machine_check", r"MC\d+_STATUS\[(?!.*\bCE\b.*\bCECC\b)|Machine Check Exception"),
     ("out_of_memory", r"Out of memory: Killed process \d+ \((?P<who>[^)]*)\)"),
@@ -79,10 +85,11 @@ PROBLEMS = {
     "cap": (68, "The power cap of a card is wrong"),
     "engine_stuck": (66, "An engine server did not stop"),
     "log_paused": (65, "The log service stopped to write"),
+    "ram_warning": (75, "3 or more corrected errors at one place of the RAM in 24 hours. The module can be weak"),
     "ram_corrected": (60, "Corrected RAM error"),
     "card_memory_fault": (58, "A program used a wrong address in card memory"),
     "store_miss": (55, "A saved chat was not found"),
-    "slow": (50, "An answer was slower than expected"),
+    "slow": (50, "An answer was slower than a normal chat"),
     "slow_load": (45, "A model load was slow"),
     "long_wait": (44, "A long wait for cards"),
     "network_down": (40, "A network link went down"),
@@ -124,6 +131,8 @@ def parse(record, cards, unit, idle_unit):
         event = match(KERNEL, text)
         if event and (pci := event.pop("pci", None)):
             event["card"] = cards.index(pci) if pci in cards else pci
+        if event and "n" in event:
+            event["n"] = int(event["n"])
     elif record.get("_SYSTEMD_UNIT") == idle_unit:
         event = match(IDLE, text)
         if event:
@@ -153,7 +162,7 @@ def merge(events):
     for e in events:
         key = (e["kind"], e.get("card"), e.get("who")) if e["kind"] in kernel else None
         if key and key in seen and e["t"] - seen[key]["t"] < 10:
-            seen[key].update(n=seen[key].get("n", 1) + 1, last=e["t"])
+            seen[key].update(n=seen[key].get("n", 1) + e.get("n", 1), last=e["t"])
         else:
             out.append(e)
             seen[key] = e
@@ -225,6 +234,7 @@ class Cards:
     def __init__(self, addresses, debug="/sys/kernel/debug/dri", pci="/sys/bus/pci/devices", proc="/proc"):
         self.addresses, self.debug, self.pci, self.proc = addresses, debug, pci, proc
         self.holders, self.kept, self.names, self.fds, self.missing = {}, {}, {}, {}, set()
+        self.sums = {}  # card -> [joules, seconds, highest watts] since the power log took them
 
     def clients(self, card):
         found = re.findall(r"^\s*\S.*?\s+(\d+)\s+\d+\s+[yn]\s+[yn]\s+\d+\s", read(f"{self.debug}/{self.addresses[card]}/clients"), re.M)
@@ -268,7 +278,10 @@ class Cards:
         line = {"t": round(now, 1), "card": card, "watts": None}
         at, energy = time.monotonic(), int(read(k["inputs"]["energy card"]))
         if "at" in k:
-            line["watts"] = round((energy - k["energy"]) / 1e6 / (at - k["at"]), 1)
+            joules, seconds = (energy - k["energy"]) / 1e6, at - k["at"]
+            line["watts"] = round(joules / seconds, 1)
+            old = self.sums.get(card, (0, 0, 0))
+            self.sums[card] = old[0] + joules, old[1] + seconds, max(old[2], line["watts"])
         k.update(at=at, energy=energy)
         if at - k["cap_at"] >= CAP_S:  # This read goes through the firmware mailbox, so it is rare.
             k.update(cap_at=at, cap=int(read(f"{k['hw']}/power1_cap")) // 1000000)
@@ -309,12 +322,85 @@ class Cards:
             return ""
 
 
+class CpuEnergy:
+    """The average watts of each CPU since the last call of watts(). The counter starts again at 65 kJ, that is after about 4 minutes, so call add() often."""
+
+    def __init__(self, folder="/sys/class/powercap"):
+        self.files = sorted(glob.glob(f"{folder}/intel-rapl:?/energy_uj"))
+        self.limits = [int(read(p.replace("energy_uj", "max_energy_range_uj"))) for p in self.files]
+        self.last, self.sums, self.began = [int(read(p)) for p in self.files], [0] * len(self.files), time.monotonic()
+
+    def add(self):
+        new = [int(read(p)) for p in self.files]
+        self.sums = [s + (n - o) % limit for s, n, o, limit in zip(self.sums, new, self.last, self.limits)]
+        self.last = new
+
+    def watts(self):
+        self.add()
+        now = time.monotonic()
+        out = [round(s / 1e6 / (now - self.began), 1) for s in self.sums]
+        self.sums, self.began = [0] * len(self.files), now
+        return out
+
+
+class Power:
+    """power-YYYY-MM.csv: the average watts of each 5 minutes. These files are not deleted."""
+
+    def __init__(self, cfg, cards, cpu):
+        self.cfg, self.cards, self.cpu, self.began, self.used = cfg, cards, cpu, time.monotonic(), set()
+
+    def add(self, used):
+        self.cpu.add()
+        self.used |= set(used)
+
+    def line(self, now):
+        """The values since the last call, or None for less than half of the time."""
+        cfg, cards = self.cfg, self.cards
+        seconds, self.began = time.monotonic() - self.began, time.monotonic()
+        cpu, sums, used = self.cpu.watts(), cards.sums, sorted(self.used)
+        cards.sums, self.used = {}, set()
+        if seconds < POWER_S / 2:
+            return None
+        row = {"time_utc": f"{datetime.fromtimestamp(now, timezone.utc):%Y-%m-%dT%H:%M:%SZ}", "time_eastern": f"{datetime.fromtimestamp(now, EASTERN):%Y-%m-%d %I:%M %p %Z}"}
+        watts, assumed = {}, []
+        for c in range(len(cfg["cards"])) if cfg["read_cards"] else ():
+            joules, measured, _ = sums.get(c, (0, 0, 0))
+            rest = max(0, seconds - measured)
+            watts[c] = round((joules + rest * self.idle(c)) / (measured + rest), 1)
+            if rest > 0.1 * seconds:
+                assumed.append(c)
+        row.update({f"card{c}_w": watts.get(c, "") for c in range(len(cfg["cards"]))})
+        row.update({f"card{c}_max_w": sums[c][2] if c in sums else "" for c in range(len(cfg["cards"]))})
+        row.update({f"cpu{i}_w": w for i, w in enumerate(cpu)})
+        total = sum(watts.values()) + sum(cpu)
+        row.update(sum_w=round(total, 1), wall_w_estimate=round((total + cfg["fixed_w"]) / cfg["supply_efficiency"]) if watts else "",
+                   used_cards=" ".join(map(str, used)) if watts else "not read", assumed_cards=" ".join(map(str, assumed)))
+        return row
+
+    def idle(self, card):
+        try:
+            low = read(self.cfg["low_power_state"].format(card)) == "unused, low power"
+        except OSError:
+            low = False
+        return self.cfg["low_idle_w" if low else "idle_w"]
+
+    def write(self, now):
+        if row := self.line(now):
+            path = f"{self.cfg['dir']}/power-{time.strftime('%Y-%m', time.gmtime(now))}.csv"
+            new = not os.path.exists(path)
+            with open(path, "a", newline="") as f:
+                out = csv.DictWriter(f, row, lineterminator="\n")
+                if new:
+                    out.writeheader()
+                out.writerow(row)
+
+
 class System:
     def __init__(self, health):
-        self.health, self.rapl = health, None
+        self.health, self.cpu = health, CpuEnergy()
 
     def sample(self, now):
-        line = {"t": round(now, 1), "health": self.ask(), "cpu_w": self.cpu_watts()}
+        line = {"t": round(now, 1), "health": self.ask(), "cpu_w": self.cpu.watts()}
         temps = [int(read(p)) // 1000 for p in glob.glob("/sys/bus/pci/drivers/k10temp/*/hwmon/hwmon*/temp1_input")]
         line["cpu_c"] = max(temps, default=None)
         line["ram_free_gib"] = round(int(re.search(r"MemAvailable:\s+(\d+)", read("/proc/meminfo"))[1]) / (1 << 20), 1)
@@ -339,15 +425,6 @@ class System:
             ok, why = False, str(getattr(e, "reason", e))
         return {"ok": ok, "ms": round(1000 * (time.monotonic() - began)), **({} if ok else {"why": why})}
 
-    def cpu_watts(self):
-        now, files = time.monotonic(), glob.glob("/sys/class/powercap/intel-rapl:?/energy_uj")
-        new, old = {p: int(read(p)) for p in files}, self.rapl
-        self.rapl = now, new
-        if not old or not new:
-            return None
-        used = sum((new[p] - old[1][p]) % int(read(p.replace("energy_uj", "max_energy_range_uj"))) for p in new)
-        return round(used / 1e6 / (now - old[0]), 1)
-
 
 class Journal:
     """Follows the journal from the last record that is in the files, so a restart loses nothing."""
@@ -356,6 +433,7 @@ class Journal:
         self.cfg, self.state, self.data = cfg, f"{cfg['dir']}/state.json", b""
         self.old = json.loads(read(self.state)) if os.path.exists(self.state) else {}
         self.boot, self.more = self.old.get("boot"), False
+        self.ram = self.old.get("ram", {})  # place in the RAM -> Eastern day -> corrected errors, from the first error. It is not deleted.
         start = ["--after-cursor", self.old["cursor"]] if self.old else ["--since", "24 hours ago"]
         self.process = subprocess.Popen(
             ["journalctl", "-q", "-f", "--no-tail", "-o", "json", "--output-fields=MESSAGE,_TRANSPORT,_SYSTEMD_UNIT", *start,
@@ -380,7 +458,11 @@ class Journal:
             self.boot = r["_BOOT_ID"]
             if e := parse(r, self.cfg["cards"], self.cfg["unit"], self.cfg["idle_unit"]):
                 events.append(e)
-            state = {"cursor": r["__CURSOR"], "boot": self.boot}
+                if e["kind"] == "ram_corrected":
+                    days = self.ram.setdefault(e["who"], {})
+                    day = f"{datetime.fromtimestamp(e['t'], EASTERN):%Y-%m-%d}"
+                    days[day] = days.get(day, 0) + e["n"]
+            state = {"cursor": r["__CURSOR"], "boot": self.boot, "ram": self.ram}
         return merge(events), state
 
     def save(self, state):
@@ -402,9 +484,9 @@ def collect(cfg):
     files, cards, system, journal = Files(cfg), Cards(cfg["cards"]), System(cfg["health"]), Journal(cfg)
     wait = selectors.DefaultSelector()
     wait.register(journal.process.stdout, selectors.EVENT_READ)
-    next_cards = next_system = time.monotonic()
+    power, tick = Power(cfg, cards, CpuEnergy()), int(time.time() // CARD_S)
     while True:
-        if wait.select(max(0, next_cards - time.monotonic())):
+        if wait.select(max(0, (tick + 1) * CARD_S - time.time())):
             if not journal.more:
                 time.sleep(0.5)  # A fault often brings many lines. Take them together.
             events, state = journal.take()
@@ -414,16 +496,21 @@ def collect(cfg):
             files.write("events", events)
             if state:
                 journal.save(state)
-        now = time.monotonic()
-        if now >= next_cards:
-            next_cards = max(next_cards + CARD_S, now)
-            lines, used, events = cards.sample(time.time())
-            files.write("cards", lines)
-            files.write("events", events)
-            if now >= next_system:
-                next_system = max(next_system + SYSTEM_S, now)
-                files.clean()
-                files.write("system", [{**system.sample(time.time()), "used_cards": used, "disk_free_gb": round(shutil.disk_usage(files.dir).free / 1e9)}])
+        now, old, tick = time.time(), tick, int(time.time() // CARD_S)
+        if tick == old:
+            continue
+        lines, used, events = cards.sample(now) if cfg["read_cards"] else ([], None, [])
+        files.write("cards", lines)
+        files.write("events", events)
+        power.add(used or ())
+
+        def full(seconds):
+            return tick * CARD_S // seconds != old * CARD_S // seconds
+        if full(POWER_S) and not files.paused:
+            power.write(now)
+        if full(SYSTEM_S):
+            files.clean()
+            files.write("system", [{**system.sample(now), "used_cards": used, "disk_free_gb": round(shutil.disk_usage(files.dir).free / 1e9)}])
 
 
 # ---- The report
@@ -444,17 +531,22 @@ def lines_of(folder, kind, start):
                     yield x
 
 
-def expected_speed(models, model, streams):
-    """Tokens/s that one of `streams` equal requests gets, from the table of models.json. None if the table has no value."""
+def expected_speed(cfg, models, model, streams):
+    """Tokens/s that one of `streams` normal chats gets, or None if no value is known.
+
+    The table of models.json comes from test prompts, where the drafter guesses more. So it gives only the ratio between 1 stream and more streams."""
     name, _, variant = model.partition(":")
-    table = ((models.get(name, {}).get("variants") or {}).get(variant, {}).get("speed") or {}).get("streams")
-    if not table:
-        return None
+    speed = (models.get(name, {}).get("variants") or {}).get(variant, {}).get("speed") or {}
+    chat, table = speed.get("normal_chat") or cfg["normal_chat"].get(name), speed.get("streams")
+    if not chat or not table:
+        return chat if streams < 1.5 else None
     points = sorted((int(k), v) for k, v in table.items())
+    total = points[-1][1]
     for (n0, v0), (n1, v1) in zip(points, points[1:]):
         if streams <= n1:
-            return (v0 + (v1 - v0) * (max(streams, n0) - n0) / (n1 - n0)) / max(streams, 1)
-    return points[-1][1] / streams
+            total = v0 + (v1 - v0) * (max(streams, n0) - n0) / (n1 - n0)
+            break
+    return chat * total / points[0][1] / max(streams, 1)
 
 
 def streams_of(r, requests):
@@ -507,12 +599,12 @@ def report(cfg, hours, last, now=None):
         if r["answer"] < 200:  # The speed of a short answer says little.
             continue
         n = max(1, r.get("streams") or streams_of(r, timed))
-        want = expected_speed(models, r["model"], n)
+        want = expected_speed(cfg, models, r["model"], n)
         if want and r["answer_tok_s"] < cfg["slow_share"] * want:
             share = r["answer_tok_s"] / want
             worst = share < slowest.get(r["model"], 9)
             slowest[r["model"]] = min(share, slowest.get(r["model"], 9))
-            add("slow", r["model"], {**r, "text": f"expected {want:.0f} tok/s with {n:.1f} requests at a time"}, r["t"] - r["answer"] / r["answer_tok_s"] / 2, better=worst)
+            add("slow", r["model"], {**r, "text": f"expected {want:.0f} tok/s for a normal chat with {n:.1f} requests at a time"}, r["t"] - r["answer"] / r["answer_tok_s"] / 2, better=worst)
     for e in events:
         kind = e["kind"]
         if kind in LOG_FAULTS:
@@ -531,6 +623,14 @@ def report(cfg, hours, last, now=None):
         if kind in ("load_start", "load_failed") and (w := waits.pop(e["model"], None)) and cfg["long_wait_s"] < e["t"] - w["t"] < 1300:
             # The server ends a wait after 1,200 s, and it does not log a wait that a user cancels.
             add("long_wait", f"a load of {e['model']}", {**w, "text": f"waited {e['t'] - w['t']:.0f} s"})
+    state = f"{cfg['dir']}/state.json"
+    for place, days in (json.loads(read(state)).get("ram", {}) if os.path.exists(state) else {}).items():
+        if p := found.get(("ram_corrected", place)):
+            errors = [(e["t"], e["n"]) for e in events if e["kind"] == "ram_corrected" and e["who"] == place]
+            p["per_day"], p["total"] = days, sum(days.values())
+            if any(sum(n for t, n in errors if a <= t < a + 86400) >= 3 for a, _ in errors):
+                p["kind"], (p["rank"], cause) = "ram_warning", PROBLEMS["ram_warning"]
+                p["cause"] = f"{cause}: {place}"
     for s in system:
         if not s["health"]["ok"]:
             add("health", str(s["health"].get("why")), s)
@@ -561,13 +661,46 @@ def report(cfg, hours, last, now=None):
             "tok_s": {m: round(sum(v) / len(v), 1) for m, v in sorted(speeds.items())},
             "restarts": sum(e["kind"] == "service_start" for e in events), "computer_starts": sum(e["kind"] == "computer_start" for e in events),
             "faults": sum(p["count"] for p in faults), "refused_logged": cfg.get("refused_logged", True),
+            "power": next(iter(power_days(cfg, start, now, whole=True)), None),
             "log_since": system[0]["t"] if system else None, "log_until": system[-1]["t"] if system else None,
             "problems": [{k: v for k, v in p.items() if k not in ("worst", "at")} for p in problems],
             "last_requests": [{k: v for k, v in r.items() if k not in ("kind", "at")} for r in shown]}
 
 
+def power_days(cfg, start, now, whole=False):
+    """The power of each Eastern day from `start`, or with whole=True of the full time as one entry."""
+    days = {}
+    for path in sorted(glob.glob(f"{cfg['dir']}/power-????-??.csv")):
+        with open(path, newline="") as f:
+            for row in csv.DictReader(f):
+                try:
+                    t = datetime.strptime(row["time_utc"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+                    cpu = sum(float(v) for k, v in row.items() if re.fullmatch(r"cpu\d+_w", k))
+                    wall = float(row["wall_w_estimate"]) if row["wall_w_estimate"] else None
+                except (ValueError, TypeError):  # A line that a stop of the computer cut.
+                    continue
+                if start < t <= now:  # The time is the end of the 5 minutes.
+                    day = "all" if whole else f"{datetime.fromtimestamp(t - POWER_S / 2, EASTERN):%Y-%m-%d}"
+                    days.setdefault(day, []).append((cpu, wall, row["used_cards"]))
+    out = []
+    for day, rows in sorted(days.items()):
+        walls, hour = [w for _, w, _ in rows if w is not None], 3600 / POWER_S
+        out.append({"day": day, "hours": round(len(rows) / hour, 1), "cpu_average_w": round(sum(c for c, _, _ in rows) / len(rows)),
+                    "average_w": round(sum(walls) / len(walls)) if walls else None, "highest_w": round(max(walls)) if walls else None,
+                    "kwh": round(sum(walls) / hour / 1000, 2) if walls else None, "hours_with_card_data": round(len(walls) / hour, 1),
+                    "hours_all_cards_unused": round(sum(u == "" for _, _, u in rows) / hour, 1)})
+    return out
+
+
+def power_text(d):
+    if d["average_w"] is None:
+        return f"CPUs {d['cpu_average_w']} W on average, no card data yet, {d['hours']} h of data"
+    return (f"average {d['average_w']} W, highest {d['highest_w']} W, {d['kwh']} kWh in {d['hours_with_card_data']} h of data (at the wall, estimate), "
+            f"all cards unused for {d['hours_all_cards_unused']} h")
+
+
 def add_cards(cfg, start, system, items):
-    """Give each item "cards": the state of the cards nearest to its time "at", or None if there is no sample within 2 samples."""
+    """Give each item "cards": the state of the cards nearest to its time "at", or None if the service did not read the cards then."""
     items = sorted(items, key=lambda x: x["at"])
     times, near = [x["at"] for x in items], 2 * CARD_S
     for x in items:
@@ -577,7 +710,7 @@ def add_cards(cfg, start, system, items):
             old = items[i]["cards"].get(c["card"])
             if not old or abs(old["t"] - times[i]) > abs(c["t"] - times[i]):
                 items[i]["cards"][c["card"]] = c
-    alive = [s["t"] for s in system]
+    alive = [s["t"] for s in system if s.get("used_cards", []) is not None]
     for x in items:
         i = bisect.bisect_left(alive, x["at"])
         if not x["cards"] and not any(abs(t - x["at"]) <= 1.5 * SYSTEM_S for t in alive[max(0, i - 1):i + 1]):
@@ -591,7 +724,7 @@ def when(t):
 
 def cards_text(cards, total):
     if cards is None:
-        return ["no data, the log service did not run at that time"]
+        return ["no data, the log service did not read the cards at that time"]
     out = [f"card {c}: {x['watts'] if x['watts'] is not None else '?'} W of {x['cap']} W, {x['mhz']} MHz, core {x['core_c']} C, memory {x['mem_c']} C, "
            f"{x['mem_gib']} GiB, {', '.join(x['who'])}" for c, x in sorted(cards.items())]
     unused = [str(c) for c in range(total) if c not in cards]
@@ -616,7 +749,8 @@ def show(x, total):
     starts = f", and {x['computer_starts']} of the computer" if x["computer_starts"] else ""
     out = [f"Report from {when(x['from'])} to {when(x['to'])}", "",
            f"Requests: {x['requests']}" + ("" if x["refused_logged"] else " (refused requests are not in the log yet)"), f"Errors: {x['errors']}",
-           f"Average tok/s of one answer: {speeds}", f"Starts of the API service: {x['restarts']}{starts}", f"Faults: {x['faults']}", ""]
+           f"Average tok/s of one answer: {speeds}", f"Starts of the API service: {x['restarts']}{starts}", f"Faults: {x['faults']}",
+           f"Power: {power_text(x['power']) if x['power'] else 'no data'}", ""]
     if x["log_until"] is None:
         out += ["THE LOG SERVICE WROTE NOTHING IN THIS TIME.", ""]
     elif x["log_since"] > x["from"] + 3 * SYSTEM_S:
@@ -625,6 +759,8 @@ def show(x, total):
     for i, p in enumerate(x["problems"], 1):
         e = p["example"]
         out += ["", f"{i}. {p['cause']}", f"   {p['count']} time{'s' if p['count'] > 1 else ''}, first {when(p['first'])}, last {when(p['last'])}"]
+        if "per_day" in p:
+            out.append("   Each day: " + ", ".join(f"{d}: {n}" for d, n in sorted(p["per_day"].items())[-14:]) + f". Total since {min(p['per_day'])}: {p['total']}")
         if "per_card" in p:
             out.append("   " + ", ".join(f"card {c}: {n}" for c, n in sorted(p["per_card"].items())))
         example = [f"request {e['id']}: {request_text(e)}"] if e.get("kind") == "request" else []
@@ -648,11 +784,18 @@ def main():
     r.add_argument("--hours", type=float, default=24)
     r.add_argument("--requests", type=int, default=10, help="how many of the last requests to print")
     r.add_argument("--json", action="store_true")
+    p = sub.add_parser("power", help="print the power of each day")
+    p.add_argument("--days", type=int, default=7)
+    p.add_argument("--json", action="store_true")
     args = ap.parse_args()
     cfg = {**CONFIG, **json.loads(read(args.config))}
     cfg["dir"] = os.path.expanduser(cfg["dir"])
     if args.command == "collect":
         return collect(cfg)
+    if args.command == "power":
+        midnight = datetime.now(EASTERN).replace(hour=0, minute=0, second=0, microsecond=0)
+        days = power_days(cfg, (midnight - timedelta(days=args.days - 1)).timestamp(), time.time())
+        return print(json.dumps(days, indent=1) if args.json else "\n".join(f"{d['day']}: {power_text(d)}" for d in days) or "no data")
     x = report(cfg, args.hours, args.requests)
     print(json.dumps(x, indent=1) if args.json else show(x, len(cfg["cards"])))
 
