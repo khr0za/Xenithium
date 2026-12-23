@@ -39,7 +39,8 @@ def routing(n_tokens, n_experts, top_k, sigma=0.8, seed=0):
 
 def build_experts(cfg, dtype):
     c = types.SimpleNamespace(num_experts=cfg["num_experts"], hidden_size=cfg["hidden_size"],
-                              moe_intermediate_size=cfg["moe_intermediate_size"], hidden_act=cfg["hidden_act"])
+                              moe_intermediate_size=cfg["moe_intermediate_size"], hidden_act=cfg["hidden_act"],
+                              _experts_implementation="eager")  # dispatcher then runs the loop (the reference)
     torch.manual_seed(0)
     m = Qwen4MoeTextExperts(c).to(DEV, dtype)
     with torch.no_grad():
