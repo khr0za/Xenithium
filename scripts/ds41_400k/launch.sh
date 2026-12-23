@@ -1,9 +1,12 @@
 #!/bin/bash
-# launch.sh <stop time, e.g. "05:53"> [phases]. Eastern time. Waits up to 5 minutes for both locks, then runs detached.
+# launch.sh <stop time, e.g. "05:52"> <last start time, e.g. "05:35"> [phases]. Eastern time. Waits in the queue of both
+# locks until the last start time, then runs detached. Without phases, the time left at the start sets the order.
 # timeout is inside the locks and sends TERM: run.sh then stops the server cleanly (120 s at most).
 R=/home/agents/asrock-llm/results/ds400k; cd /home/agents/asrock-llm || exit 1
-export DEADLINE=$(TZ=America/New_York date -d "$1" +%s); shift; S=$(( DEADLINE - $(date +%s) ))
-[ $S -gt 600 ] && [ $S -lt 7200 ] || { echo "stop time is wrong ($S s from now)"; exit 1; }
-[ $# -gt 0 ] || set -- gate kld one shared max
-setsid nohup flock --no-fork -w 300 gpu.lock flock --no-fork -w 300 gpu4.lock timeout --foreground -k 200 $S bash $R/run.sh "$@" > $R/launch.out 2>&1 < /dev/null &
-echo "started; stops at the latest in $S s; log: $R/run.log"
+export R DEADLINE=$(TZ=America/New_York date -d "$1" +%s); W=$(( $(TZ=America/New_York date -d "$2" +%s) - $(date +%s) )); shift 2
+S=$(( DEADLINE - $(date +%s) )); [ $S -gt 600 ] && [ $S -lt 7200 ] && [ $W -gt 0 ] || { echo "times are wrong ($S s, $W s from now)"; exit 1; }
+setsid nohup flock --no-fork -w $W gpu.lock flock --no-fork -w 300 gpu4.lock bash -c '
+  S=$(( DEADLINE - $(date +%s) )); [ $S -gt 600 ] || { echo "less than 10 minutes left: no start"; exit 1; }
+  [ $# -gt 0 ] || { if [ $S -gt 2520 ]; then set -- gate kld one shared max; else set -- gate one shared kld max; fi; }
+  exec timeout --foreground -k 200 $S bash $R/run.sh "$@"' ds400k "$@" > $R/launch.out 2>&1 < /dev/null &
+echo "in the lock queue for $W s; stops at the latest in $S s; log: $R/run.log"
