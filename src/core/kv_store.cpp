@@ -526,7 +526,7 @@ struct KvStore::Impl {
       Lock lk(mu);
       stop = true;
     }
-    for (auto *cv : {&fill_cv, &write_cv, &load_cv, &keep_cv}) cv->notify_all();
+    for (auto *cv : {&fill_cv, &write_cv, &load_cv, &keep_cv, &idle_cv}) cv->notify_all();
     for (std::thread &t : threads) t.join();
   }
 
@@ -703,15 +703,18 @@ struct KvStore::Impl {
     Bin bin;
     Lock lk(mu);
     for (;;) {
-      write_cv.wait(lk, [&] { return stop || !trash.empty() || !records.empty() || !writes.empty(); });
+      // nothing is written while a thread deletes: the file can be the one that is written again
+      write_cv.wait(lk, [&] { return stop || !trash.empty() || (tossing == 0 && (!records.empty() || !writes.empty())); });
       if (stop) return;
       ++writing;
-      if (!trash.empty()) {  // first: a key in it can be on its way to the disk again
+      if (!trash.empty()) {  // first, for the same reason
         const std::deque<Trash> files = std::move(trash);
         trash.clear();
+        ++tossing;
         lk.unlock();
         for (const Trash &f : files) ::unlink(f.path.c_str());
         lk.lock();
+        if (--tossing == 0) write_cv.notify_all();
         for (const Trash &f : files) removed.erase(f.chat);  // another server may write this chat again
       } else if (!records.empty()) {
         const std::string id = std::move(records.front());
@@ -1027,6 +1030,10 @@ struct KvStore::Impl {
       int64_t used;
       std::vector<KvKey> names;
     };
+    {  // a file that is about to go would count in the total, and another chat would go for it
+      Lock lk(mu);
+      idle_cv.wait_for(lk, std::chrono::seconds(5), [&] { return stop || (trash.empty() && tossing == 0); });
+    }
     refresh();
     const int64_t now = now_ms(), wall = wall_ms();  // a file's age is by the real clock
     std::vector<Layout> layouts;
@@ -1154,6 +1161,7 @@ struct KvStore::Impl {
   std::deque<EntryP> writes;     // filled, not on disk
   std::deque<std::string> records;  // chats to write
   std::deque<Trash> trash;          // files to delete
+  int tossing = 0;                  // write threads that delete files
   int writing = 0;               // write threads at work
   std::deque<LoadJob> loads;
   KvStoreStats st;
