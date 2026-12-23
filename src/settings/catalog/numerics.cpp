@@ -93,7 +93,7 @@ constexpr Setting kEntries[] = {
          "Output: a numerics change with `2`."},
     {.key = "XEN_BF16_TENSORS", .flag = "--bf16-tensors", .label = "Trunk matrices in bf16", .group = Group::numerics, .kind = Kind::text,
      .bounds = {.empty_ok = true}, .bind = bind<&serve::Options::bf16_tensors>(), .value_hint = "LIST",
-     .needs = {Capability::moe_numerics}, .output = Output::numerics, .file = FileScope::model, .moves_memory = true,
+     .needs = {Capability::moe_numerics}, .output = Output::numerics, .moves_memory = true, .file = FileScope::model,
      .brief = "qwen38: with `--dense-bytes 1`, the int8 trunk matrices to keep in bf16: comma-separated parts of their names, for example "
          "`hyper_connection,lm_head`.\n"
          "\n"
