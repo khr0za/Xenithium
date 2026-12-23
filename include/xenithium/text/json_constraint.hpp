@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Structured output: a JSON schema (response_format json_schema / json_object, guided_json)
 // or a list of choices (guided_choice) compiled into a token-level constraint for the engine.
 // The grammar is a byte-level pushdown automaton over JSON, specialised by the schema. A state is a
@@ -17,6 +18,7 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -46,10 +48,18 @@ class ConstraintVocab {
 // Compiles a schema (raw_choice: `schema` is a JSON array of strings, matched as raw text:
 // guided_choice). start_after >= 0: the constraint starts after this token id has been
 // emitted (the reasoning end, `</think>, for a thinking chat); every token is allowed before it.
+// any_order: the properties of an object in any order (default: the schema's order).
 // nullptr + err (a message for a 400) when the schema uses something the grammar cannot express.
 std::shared_ptr<const core::ConstraintSpec> compile_json_constraint(const json::Value &schema, bool raw_choice,
                                                                     std::shared_ptr<const ConstraintVocab> vocab, int32_t start_after,
-                                                                    std::string &err);
+                                                                    std::string &err, bool any_order = false);
+
+// The arguments of tool calls in a reply that is free otherwise, for a format that writes `call`name`args`{json} (two special
+// tokens): after `args` only JSON that the called tool's constraint accepts, then the end or the next `call`. A name that is not in
+// `tools` gets `other`. All are specs of compile_json_constraint over the same vocab.
+using ToolArgs = std::map<std::string, std::shared_ptr<const core::ConstraintSpec>, std::less<>>;
+std::shared_ptr<const core::ConstraintSpec> tool_calls_constraint(ToolArgs tools, std::shared_ptr<const core::ConstraintSpec> other,
+                                                                  std::shared_ptr<const ConstraintVocab> vocab, int32_t call, int32_t args);
 
 // For the gates: walk `text` through a fresh constraint of `spec` token by token (the tokenizer's
 // ids), checking at each token that it is in the allowed set. Returns the index of the first token

@@ -1177,7 +1177,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
   const auto V = static_cast<size_t>(m_.vocab());
   // every verify row of a sampled request is prepared at once (its kept set, as if the drafts before it were
   // accepted: the only case in which the chain below reads it) instead of one row after the other; the draws stay
-  // in order on its RNG (the same tokens). Constrained requests keep the row-by-row path (their mask follows the
+  // in order on its RNG (the same tokens). A row that a constraint limits keeps the row-by-row path (its mask follows the
   // grammar state). The token-independent half of a host row's logprobs too.
   std::vector<uint8_t> prepared(static_cast<size_t>(N), 0), lp_ready(static_cast<size_t>(N), 0);
   auto prepare_all = [&] {
@@ -1186,7 +1186,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
       Req &r = *active_[dec[static_cast<size_t>(k)]];
       prepared[static_cast<size_t>(k)] = lp_ready[static_cast<size_t>(k)] = 0;
       if (!r.host) continue;
-      prepared[static_cast<size_t>(k)] = r.sampler && !r.constraint;
+      prepared[static_cast<size_t>(k)] = r.sampler && !(r.constraint && r.constraint->allowed());
       lp_ready[static_cast<size_t>(k)] = r.params.logprobs >= 0;
       if (!prepared[static_cast<size_t>(k)] && !lp_ready[static_cast<size_t>(k)]) continue;
       const int rk = rr[static_cast<size_t>(k)];
@@ -1299,9 +1299,10 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
       const float *row = r.host && cn == 0 ? logits_.data() + row_i * V : nullptr;  // candidates = prepared rows
       const int32_t draft = j + 1 < rk ? t[j + 1] : -1;
       int32_t tok = dev[row_i];
+      const uint64_t *allowed = r.constraint ? r.constraint->allowed() : nullptr;  // a prepared row has no mask
       if (r.sampler)
-        tok = prepared[k] ? r.sampler->speculate_row(r.prep[static_cast<size_t>(j)], row, m_.vocab(), draft)
-                          : r.sampler->speculate(row, m_.vocab(), draft, r.constraint ? r.constraint->allowed() : nullptr);
+        tok = prepared[k] && !allowed ? r.sampler->speculate_row(r.prep[static_cast<size_t>(j)], row, m_.vocab(), draft)
+                                      : r.sampler->speculate(row, m_.vocab(), draft, allowed);
       TokenLogprob lp;
       if (r.params.logprobs >= 0 && r.host && cn > 0) {
         lp_later[k].push_back({0, e.logprobs.size(), row_i, tok});  // from the model's records after the walk
@@ -3700,7 +3701,7 @@ void BatchEngine::loop() {
         Req &r = *active_[dec_mb[static_cast<size_t>(k)]];
         prepared[static_cast<size_t>(k)] = lp_ready[static_cast<size_t>(k)] = 0;
         if (!r.host) continue;
-        prepared[static_cast<size_t>(k)] = r.sampler && !r.constraint;
+        prepared[static_cast<size_t>(k)] = r.sampler && !(r.constraint && r.constraint->allowed());
         lp_ready[static_cast<size_t>(k)] = r.params.logprobs >= 0;
         if (!prepared[static_cast<size_t>(k)] && !lp_ready[static_cast<size_t>(k)]) continue;
         const int rk = mb.rv[static_cast<size_t>(k)];
@@ -3764,9 +3765,10 @@ void BatchEngine::loop() {
         const float *row = r.host && cn == 0 ? logits_.data() + row_i * V : nullptr;
         const int32_t draft = j + 1 < rk ? t[j + 1] : -1;
         int32_t tok = dev[row_i];
+        const uint64_t *allowed = r.constraint ? r.constraint->allowed() : nullptr;  // a prepared row has no mask
         if (r.sampler)
-          tok = prepared[k] ? r.sampler->speculate_row(r.prep[static_cast<size_t>(j)], row, m_.vocab(), draft)
-                            : r.sampler->speculate(row, m_.vocab(), draft, r.constraint ? r.constraint->allowed() : nullptr);
+          tok = prepared[k] && !allowed ? r.sampler->speculate_row(r.prep[static_cast<size_t>(j)], row, m_.vocab(), draft)
+                                        : r.sampler->speculate(row, m_.vocab(), draft, allowed);
         TokenLogprob lp;
         if (r.params.logprobs >= 0 && r.host && cn > 0) {
           lp_later[k].push_back({e.logprobs.size(), row_i, tok});
