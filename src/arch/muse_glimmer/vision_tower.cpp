@@ -70,6 +70,26 @@ Sizes sizes_of(const VisionConfig &v, int max_patches) {
           .adapter = tokens * static_cast<size_t>(v.projector) * 2};
 }
 
+// Where a block's tensors are in its bytes.
+struct BlockLayout {
+  std::array<size_t, 4> norms;  // fp32 [hidden]: norm 1's gain and bias, norm 2's
+  std::array<size_t, 4> attn_w, attn_b;  // q, k, v, proj
+  size_t fc1_w, fc1_b, fc2_w, fc2_b;
+  size_t bytes = 0;
+};
+BlockLayout block_layout(const VisionConfig &v) {
+  BlockLayout b{};
+  BlockPlaces places;
+  const auto take = [&](size_t bytes) { return places.take(bytes); };
+  const size_t H = static_cast<size_t>(v.hidden), I = static_cast<size_t>(v.inter);
+  for (size_t &at : b.norms) at = take(H * 4);
+  for (size_t &at : b.attn_w) at = take(H * H * 2);
+  for (size_t &at : b.attn_b) at = take(H * 2);
+  b.fc1_w = take(I * H * 2), b.fc1_b = take(I * 2), b.fc2_w = take(H * I * 2), b.fc2_b = take(H * 2);
+  b.bytes = places.bytes();
+  return b;
+}
+
 size_t weight_bytes(const VisionConfig &v) {
   const size_t H = static_cast<size_t>(v.hidden), P = static_cast<size_t>(v.projector);
   const size_t ends = (H * static_cast<size_t>(v.patch_dim()) + static_cast<size_t>(v.side) * v.side * H) * 2 + 4 * H * 4;
