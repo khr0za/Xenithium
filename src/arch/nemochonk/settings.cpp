@@ -34,8 +34,6 @@ settings::Profile settings_profile(const model::ModelConfig *cfg) {
       {.key = "XEN_GDN_W4", .without = {"int4", "int4-qkvz"}, .why = "int8 or bf16 for nemochonk (its checkpoint has no int4 projections)"},
       {.key = "XEN_LM_HEAD", .without = {"int4", "int4-rescore"}, .why = "the int8 head only for nemochonk (auto or int8)"},
   };
-  p.rules = {{.id = "kv-pool.fixed-per-slot", .keys = {"XEN_KV_POOL_TOKENS"}, .when = settings::never(),
-              .why = "nemochonk allocates max context x slots at load: size it with XEN_CONTEXT and XEN_SLOTS"}};
   return p;
 }
 

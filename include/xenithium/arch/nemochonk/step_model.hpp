@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · core::StepModel adapter over nemochonk::Model.
 #pragma once
 
@@ -18,6 +19,13 @@ class StepModelAdapter final : public core::StepModel {
   int seg_rows_max() const override { return m_.has_mtp() ? (1 + m_.mtp_depth()) : 1; }
   int prefill_chunk() const override { return m_.prefill_chunk(); }
   void begin(int slot) override { m_.begin_sequence(slot); }
+  int64_t kv_pool_tokens() const override { return m_.kv_pool_tokens(); }
+  int64_t kv_free_tokens() const override { return m_.kv_free_tokens(); }
+  int64_t kv_held_tokens(int slot) const override { return m_.kv_held_tokens(slot); }
+  int kv_page_tokens() const override { return KvExtents::kPage; }
+  bool kv_reserve(int slot, int64_t tokens) override { return m_.kv_reserve(slot, tokens); }
+  void kv_release(int slot) override { m_.kv_trim(slot, 0); }
+  void kv_trim(int slot, int64_t tokens) override { m_.kv_trim(slot, tokens); }
   void prefill(int slot, const int32_t *tokens, int n, int32_t next) override { m_.prefill(slot, tokens, n, next); }
   int32_t prefill_pick() override { return m_.prefill_pick(); }
   void prefill_logits(std::vector<float> &row) override { m_.prefill_logits(row); }
