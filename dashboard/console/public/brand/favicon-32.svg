@@ -1,2 +1,13 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32" shape-rendering="crispEdges" role="img" aria-label="Blueshift"><rect x="0" y="2" width="6" height="28" fill="#38bdf8"/><rect x="12" y="2" width="6" height="28" fill="#0ea5e9"/><rect x="20" y="2" width="6" height="28" fill="#2563eb"/><rect x="26" y="2" width="6" height="28" fill="#1d4ed8"/></svg>
-<!-- Changed by khr0za. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Blueshift">
+<title>Blueshift</title>
+<linearGradient id="b" gradientUnits="userSpaceOnUse" x1="4" y1="0" x2="124" y2="0">
+<stop stop-color="#ff6243"/>
+<stop offset="0.42" stop-color="#aa5ade"/>
+<stop offset="0.75" stop-color="#2a6fff"/>
+</linearGradient>
+<g fill="none" stroke="url(#b)" stroke-width="12">
+<circle cx="64" cy="64" r="54"/>
+<circle cx="81" cy="64" r="37"/>
+<circle cx="98" cy="64" r="20"/>
+</g>
+</svg>
