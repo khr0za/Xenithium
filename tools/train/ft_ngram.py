@@ -808,7 +808,9 @@ class FastHostAdamW:
                 ev.record(cs)
                 ev_h2d[cur] = ev
 
+        cs.synchronize()
         cur_stream.wait_stream(cs)
+        torch.xpu.empty_cache()
 
 
 # ---------------------------------------------------------------- pipeline schedule
