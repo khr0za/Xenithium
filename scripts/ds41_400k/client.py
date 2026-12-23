@@ -49,11 +49,11 @@ def fit(lines, want, facts=True):
         n = min(hi - 1, max(lo + 1, n + int((want - t) * len(lines) / tot))) if hi - lo > 1 else lo
     return make(lo), count(make(lo), ASK)
 
-def stream(doc, ask, n, timeout, start=None, out=None):
+def stream(doc, ask, n, timeout, start=None, out=None, i=None, **kw):
     if start: start.wait()
-    t0 = time.monotonic(); ev, txt, usage, done, err = [], [], {}, False, None
+    t0 = time.monotonic(); ev, txt, usage, done, err, fin = [], [], {}, False, None, None
     try:
-        c, r = post(body(doc, ask, n, stream=True, stream_options={"include_usage": True}), timeout)
+        c, r = post(body(doc, ask, n, stream=True, stream_options={"include_usage": True}, **kw), timeout)
         if r.status != 200: raise RuntimeError(f"HTTP {r.status} {r.read(300)!r}")
         for raw in r:
             s = raw.decode("utf-8", "replace").strip()
@@ -62,12 +62,13 @@ def stream(doc, ask, n, timeout, start=None, out=None):
             d = json.loads(s[6:]); usage = d.get("usage") or usage
             if d.get("error"): raise RuntimeError(str(d["error"]))
             for ch in d.get("choices") or []:
+                fin = ch.get("finish_reason") or fin
                 x = (ch.get("delta") or {}).get("content") or (ch.get("delta") or {}).get("reasoning_content")
                 if x: ev.append(time.monotonic()); txt.append(x)
         c.close()
     except Exception as e: err = f"{type(e).__name__}: {e}"
     if not err and not done: err = "no [DONE]"
-    rec = {"ok": err is None and bool(ev), "err": err, "t0": t0, "ev": ev, "text": "".join(txt), "prompt": usage.get("prompt_tokens", 0),
+    rec = {"i": i, "finish": fin, "ok": err is None and bool(ev), "err": err, "t0": t0, "ev": ev, "text": "".join(txt), "prompt": usage.get("prompt_tokens", 0),
            "cached": (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0), "gen": usage.get("completion_tokens", 0)}
     if ev: rec["ttft_s"] = ev[0] - t0; rec["decode_s"] = ev[-1] - ev[0]
     if out is not None: out.append(rec)
@@ -123,19 +124,20 @@ def main():
         r = stream(doc, ASK, 512, tmo); out.write_text(json.dumps(r)); sys.exit(0 if summary("cold_1_stream", r) else 1)
     if mode == "shared":
         S, extra = int(sys.argv[6]), lines[-9000:]
-        def private(i, toks=3000):  # about 3,000 tokens for each stream: the snapshot continues only prompts 2,541 tokens or more past it
+        LONG = " Describe at least 40 files, with at least three sentences for each file. Write at least 2,500 words."
+        def private(i, toks=3000, more=LONG):  # about 3,000 tokens for each stream: the snapshot continues only prompts 2,541 tokens or more past it
             seg = extra[i * 400: i * 400 + 400]; t = ""
             for ln in seg:
                 t += ln + "\n"
                 if len(t) > toks * 3.2: break
-            return f"\n\nReviewer {i}. This extra file belongs only to you:\n{t}" + ASK + f" Start your description with file number {i + 1}."
+            return f"\n\nReviewer {i}. This extra file belongs only to you:\n{t}" + ASK + f" Start your description with file number {i + 1}." + more
         a, b = [], []
         ta = threading.Thread(target=stream, args=(doc, ASK, 256, tmo, None, a)); ta.start(); time.sleep(2)
         tb = threading.Thread(target=stream, args=(doc, private(S), 8, tmo, None, b)); tb.start(); ta.join(); tb.join()
         ok = summary("cold_first_of_shared", a[0]) & summary("second_from_cache", b[0], False)
         if not ok or b[0]["cached"] < 0.9 * n: out.write_text(json.dumps([a, b])); print("RESULT shared STOP: the second prompt did not use the cache"); sys.exit(1)
         ev, rs = threading.Event(), []
-        ts = [threading.Thread(target=stream, args=(doc, private(i), 1200, tmo, ev, rs)) for i in range(S)]
+        ts = [threading.Thread(target=stream, args=(doc, private(i), 1200, tmo, ev, rs, i)) for i in range(S)]
         # A new prompt of about 20,000 tokens (10 s) keeps the engine busy until all streams wait. The engine then reads all their
         # private parts before it writes (XEN_PREFILL_COHORT). Else they start one after the other.
         gate = threading.Thread(target=stream, args=("\n".join(lines[-16000:])[:64000], "\nSay OK.", 1, tmo))
@@ -153,5 +155,18 @@ def main():
         rate, sec = window(good); t0 = min(r["t0"] for r in good)
         print(f"RESULT shared_{S}_streams write_tok_s={rate:.1f} window_s={sec:.1f} ttft_first_s={min(r['ev'][0] for r in good) - t0:.2f} ttft_last_s={max(r['ev'][0] for r in good) - t0:.2f} "
               f"per_stream_tok_s={rate / len(good):.2f} facts_all_four={sum(all(c in r['text'] for c in CODES) for r in good)}/{len(good)}")
+        # Is a row of numbers at the end of a text broken state, or only the text after the model's stop token (ignore_eos)?
+        # The same prompt alone, with the stop token active: it must stop where the numbers start in the text of the 16.
+        num = lambda t: re.split(r"(?:\| [\d.]+ ){8}", t)[0]
+        todo = [(r["i"], r["text"], LONG) for r in good if num(r["text"]) != r["text"]][:2]
+        old = out.parent.parent / "run2/shared.json"
+        if old.exists(): todo += [(i, next(r["text"] for r in json.loads(old.read_text())["s"] if r["prompt"] == p), "") for i, p in ((15, 406238), (1, 405674))]
+        res = []
+        for i, t, more in todo:
+            r = stream(doc, private(i, more=more), 1200, 60, i=i, ignore_eos=False); res.append(r); a, n = r["text"], num(t)
+            same = next((k for k, (x, y) in enumerate(zip(a, t)) if x != y), min(len(a), len(t)))
+            print(f"ALONE i={i} finish={r['finish']} gen={r['gen']} chars={len(a)} same_chars={same} numbers_start_at={len(n) if n != t else None} "
+                  f"end={a[-70:]!r} then_in_16={t[len(a):len(a) + 90]!r}", flush=True)
+        (out.parent / "alone.json").write_text(json.dumps(res))
         sys.exit(0 if len(good) == S and sec > 0 and all(len(r["text"]) > 2 * r["gen"] for r in good) else 1)
 main()
