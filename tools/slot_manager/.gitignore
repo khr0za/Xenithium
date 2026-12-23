@@ -1,0 +1,7 @@
+/local.env
+/api.key
+/run-manager/
+/logs/
+/.cache/
+/live_api_results.jsonl
+__pycache__/

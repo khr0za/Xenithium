@@ -1,0 +1,409 @@
+{
+  "server": "$ROOT/build/xenithium-release-fb30b631/xenithium-server",
+  "idle_minutes": 15,
+  "load_timeout_s": 1200,
+  "base_port": 8011,
+  "gpu_lock": "$ROOT/gpu.lock",
+  "slot_locks": [
+    [
+      "$ROOT/slot0.lock"
+    ],
+    [
+      "$ROOT/slot1.lock"
+    ],
+    [
+      "$ROOT/slot2.lock",
+      "$ROOT/gpu4.lock"
+    ],
+    [
+      "$ROOT/slot3.lock"
+    ]
+  ],
+  "shared_slots": [
+    2,
+    3
+  ],
+  "idle_power": null,
+  "session_days": 14,
+  "kv_store_dir": "$ROOT/kv-store",
+  "kv_store_disk_gib": 200,
+  "max_waiting": 64,
+  "card_vram_gib": 32,
+  "models": {
+    "qwen4-35b": {
+      "name": "Qwen4-35B-A3B",
+      "slots": 1,
+      "streams": 4,
+      "context": 479232,
+      "aliases": [
+        "qwen4",
+        "qwen4-35b-a3b",
+        "qwen4-35b-a3b-fp8"
+      ],
+      "path": "$ROOT/models/Qwen4-35B-A3B-FP8",
+      "env": {
+        "XEN_MODEL_ENV": "",
+        "XEN_DRAFTER_MODEL": "$ROOT/models/Qwen4-35B-A3B-DFlash2",
+        "XEN_PREFILL_MERGE": "16",
+        "XEN_PLE_RAM": "1",
+        "XEN_DRAFTER_FEATURE": "attention-input",
+        "XEN_DRAFT_GRAPHS": "160",
+        "XEN_PREFILL_OWNER_ROWS": "1"
+      },
+      "args": [
+        "--tp",
+        "2",
+        "--slots",
+        "16",
+        "--reserve",
+        "3.0"
+      ],
+      "weight_quant": "FP8",
+      "load_s": 38,
+      "request_defaults": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 20,
+        "reasoning_effort": "high"
+      },
+      "efforts": [
+        "low",
+        "high",
+        "xhigh"
+      ],
+      "thinking_switch": true,
+      "drafter_off": {
+        "env": {
+          "XEN_DRAFTER_MODEL": null,
+          "XEN_DRAFTER_FEATURE": null
+        }
+      },
+      "variants": {
+        "fp8-bf16": {
+          "kv_format": "bf16",
+          "kld": {
+            "value": 0.0179,
+            "unit": "nats per token",
+            "note": "1 stream. With 16 streams: 0.0154."
+          },
+          "speed": {
+            "unit": "tokens/s",
+            "streams": {
+              "1": 282,
+              "4": 631,
+              "8": 739,
+              "16": 846
+            },
+            "prompt": 8395,
+            "note": null
+          },
+          "kv_limit_tokens": 819200,
+          "long_chats": {
+            "tokens_each": 400000,
+            "count": 2,
+            "note": null
+          },
+          "args": [
+            "--kv-pool-tokens",
+            "819200"
+          ]
+        },
+        "fp8-int8": {
+          "kv_format": "int8",
+          "kv_limit_tokens": 1600000,
+          "long_chats": {
+            "tokens_each": 400000,
+            "count": 4,
+            "note": "The limit is counted from full streams of 400,000 tokens, so the true one can be higher."
+          },
+          "kld": {
+            "value": 0.0219,
+            "unit": "nats per token",
+            "note": "Above the limit of 0.02. Measured with the engine before the merge of Dec 23."
+          }
+        },
+        "fp8-int8-v4": {
+          "kv_format": "int8-v4",
+          "env": {
+            "XEN_KV_V4_CENTRE": "1"
+          },
+          "kv_limit_tokens": 2048000,
+          "long_chats": {
+            "tokens_each": 400000,
+            "count": 5,
+            "note": "The limit is calculated."
+          },
+          "kld": {
+            "value": 0.0182,
+            "unit": "nats per token",
+            "note": "1 stream. With 16 streams: 0.0157. On the tokens of the prompt it is 0.0202."
+          },
+          "args": [
+            "--kv-pool-tokens",
+            "2048000"
+          ],
+          "speed": {
+            "unit": "tokens/s",
+            "streams": {
+              "1": 287,
+              "4": 632,
+              "8": 732,
+              "16": 840
+            },
+            "prompt": 9410,
+            "note": null
+          }
+        }
+      },
+      "kv_store": true
+    },
+    "muse-1.5": {
+      "name": "Muse-Glimmer-1.5-30B",
+      "slots": 1,
+      "streams": 4,
+      "context": 474112,
+      "aliases": [
+        "muse",
+        "muse-glimmer-1.5",
+        "muse-glimmer-1.5-30b",
+        "muse-glimmer-1.5-30b-uncensored"
+      ],
+      "path": "$ROOT/models/Muse-Glimmer-1.5-30B-Uncensored",
+      "env": {
+        "XEN_MODEL_ENV": "",
+        "XEN_DRAFTER_MODEL": "$ROOT/models/Muse-Glimmer-1.5-30B-NVFP4-assistant"
+      },
+      "args": [
+        "--tp",
+        "2",
+        "--slots",
+        "16",
+        "--dense-bytes",
+        "1",
+        "--reserve",
+        "3.0"
+      ],
+      "weight_quant": "W8",
+      "load_s": 27,
+      "request_defaults": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 64,
+        "reasoning_effort": "xhigh"
+      },
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "thinking_switch": false,
+      "drafter_off": {
+        "args": [
+          "--drafter",
+          "0"
+        ]
+      },
+      "variants": {
+        "w8-bf16": {
+          "kv_format": "bf16",
+          "kld": {
+            "value": 0.0008,
+            "unit": "nats per token",
+            "note": "1 stream. With 16 streams: 0.0016."
+          },
+          "speed": {
+            "unit": "tokens/s",
+            "streams": {
+              "1": 56,
+              "4": 188,
+              "8": 253,
+              "16": 394
+            },
+            "prompt": 2234,
+            "note": null
+          },
+          "kv_limit_tokens": null,
+          "long_chats": null
+        },
+        "w8-int8": {
+          "kv_format": "int8",
+          "kld": {
+            "value": 0.0011,
+            "unit": "nats per token",
+            "note": "Measured before the faster prompt build."
+          },
+          "kv_limit_tokens": null,
+          "long_chats": null
+        }
+      },
+      "kv_store": true
+    },
+    "qwen38-27b": {
+      "name": "Qwen3.8-27B",
+      "slots": 1,
+      "streams": 4,
+      "context": 252928,
+      "aliases": [
+        "qwen38",
+        "qwen3.8-27b"
+      ],
+      "path": "$ROOT/models/Qwen3.8-27B-BF16-verified",
+      "env": {
+        "XEN_MODEL_ENV": "",
+        "XEN_DRAFTER_MODEL": "$ROOT/models/qwen3.8-27b-dspine-b16"
+      },
+      "args": [
+        "--tp",
+        "2",
+        "--slots",
+        "16",
+        "--dense-bytes",
+        "1",
+        "--reserve",
+        "3.0"
+      ],
+      "weight_quant": "W8",
+      "load_s": 27,
+      "request_defaults": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 20,
+        "reasoning_effort": "xhigh"
+      },
+      "efforts": [
+        "low",
+        "medium",
+        "xhigh"
+      ],
+      "thinking_switch": true,
+      "drafter_off": {
+        "args": [
+          "--drafter",
+          "0"
+        ]
+      },
+      "variants": {
+        "w8-bf16": {
+          "kv_format": "bf16",
+          "kld": {
+            "value": 0.0044,
+            "unit": "nats per token",
+            "note": "1 stream. With 16 streams: 0.0031."
+          },
+          "speed": {
+            "unit": "tokens/s",
+            "streams": {
+              "1": 100,
+              "4": 263,
+              "8": 341,
+              "16": 446
+            },
+            "prompt": 2190,
+            "note": null
+          },
+          "kv_limit_tokens": 276288,
+          "long_chats": {
+            "tokens_each": 252928,
+            "count": 1,
+            "note": null
+          }
+        },
+        "w8-int8": {
+          "kv_format": "int8",
+          "kv_limit_tokens": 552576,
+          "long_chats": {
+            "tokens_each": 252928,
+            "count": 2,
+            "note": "The number is calculated."
+          },
+          "context_max": 400000,
+          "context_note": "Above 262,144 tokens the model works outside its training. Then the answers to short chats change too.",
+          "kld": {
+            "value": 0.0036,
+            "unit": "nats per token",
+            "note": null
+          }
+        },
+        "w8-int8-v4": {
+          "kv_format": "int8-v4",
+          "env": {
+            "XEN_KV_V4_CENTRE": "1"
+          },
+          "kv_limit_tokens": 552576,
+          "long_chats": {
+            "tokens_each": 252928,
+            "count": 2,
+            "note": "The number is calculated. It is at least that of int8."
+          },
+          "context_max": 400000,
+          "context_note": "Above 262,144 tokens the model works outside its training. Then the answers to short chats change too."
+        }
+      },
+      "kv_store": true
+    },
+    "deepseek-v4.1-flash": {
+      "name": "DeepSeek-V4.1-Flash",
+      "weight_quant": "UD-IQ3_XXS",
+      "kv_format": "bf16",
+      "kld": {
+        "value": 0.0625,
+        "unit": "nats per token",
+        "note": "Above the limit of 0.02."
+      },
+      "unavailable": "DeepSeek waits for an engine correction",
+      "server": "$ROOT/build/xenithium-unified/xenithium-server.w8-6500f3eb",
+      "slots": 4,
+      "context": 8192,
+      "aliases": [
+        "deepseek",
+        "deepseek-v4.1"
+      ],
+      "path": "$ROOT/packs/deepseek-v4.1-flash",
+      "env": {
+        "XEN_MODEL_ENV": "",
+        "XEN_STEP_WAIT_MS": "5000",
+        "XEN_STEP_GRAPHS": "1",
+        "XEN_WIRE_HOP1_BF16": "0",
+        "XEN_WIRE_RS_HOP3_AG": "1",
+        "XEN_WIRE_HOP3_INT8": "0",
+        "XEN_ENGRAM_NUMA_DUP": "auto",
+        "XEN_CSA_KV_FMT": "bf16",
+        "XEN_MOE_SPEC_BUDGET": "0",
+        "XEN_MOE_ASET_TOPP": "0.0",
+        "XEN_MOE_HOBBIT": "0",
+        "XEN_MOE_HOBBIT_THRESH": "0.0",
+        "XEN_REQ_LOG": "1",
+        "XEN_WIRE_XGMI_KEEPALIVE": "0",
+        "XEN_DS41_PP2_TP4": "1",
+        "XEN_DS41_PP2_CONTINUOUS": "1",
+        "XEN_DSPARK_VARLEN": "1",
+        "XEN_LOOKUP": "4",
+        "XEN_LOOKUP_DEEP": "0",
+        "XEN_STEP_ROWS": "64",
+        "XEN_DEPTH_TRACE": "1",
+        "XEN_ADAPTIVE_DEPTH": "1",
+        "XEN_DRAFT_DEPTHS": "3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3",
+        "XEN_DS_PROMPT_GROUP_FLOOR_GIB": "0.5",
+        "XEN_PREFIX_CACHE": "1",
+        "XEN_PREFIX_CACHE_GIB": "64"
+      },
+      "args": [
+        "--tp",
+        "8",
+        "--slots",
+        "16",
+        "--reserve",
+        "0.8",
+        "--graphs",
+        "1",
+        "--prefix-cache",
+        "1",
+        "--prefix-cache-gib",
+        "64",
+        "--mtp",
+        "$ROOT/packs/deepseek-v4.1-flash/dspark_pinned"
+      ]
+    }
+  }
+}

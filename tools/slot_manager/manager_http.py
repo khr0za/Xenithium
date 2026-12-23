@@ -1,0 +1,339 @@
+"""The HTTP side of the slot manager. API.md is its contract. Standard library only."""
+import hmac
+import http.client
+import json
+import select
+import socket
+import time
+import uuid
+from urllib.parse import parse_qs, unquote, urlsplit
+
+from dp4_router import CONNECT_TIMEOUT, READ_TIMEOUT, Handler, session_key
+from sessions import VALID
+from slot_manager import Refused
+
+ANSWER_TOKENS = 8192  # KV tokens to plan for an answer whose request sets no lower limit. The engine uses the same number.
+BYTES_PER_TOKEN = 4
+HEADERS_AFTER_S = 1.0  # A streamed request that waits longer gets its headers, and then the status comments.
+CHATS = ("/v1/chat/completions", "/v1/completions")
+
+
+class ClientLeft(Exception):
+    pass
+
+
+def managed_handler(manager, api_key):
+    if not api_key:
+        raise ValueError("the API key is empty")
+    return type("BoundManagedHandler", (ManagedHandler,), {"manager": manager, "api_key": api_key})
+
+
+class ManagedHandler(Handler):
+    manager = None
+    api_key = None
+
+    def authorized(self):
+        scheme, _, token = self.headers.get("Authorization", "").partition(" ")
+        if scheme.lower() == "bearer" and hmac.compare_digest(token.strip().encode(), self.api_key.encode()):
+            return True
+        self.reply_early(401, {"error": {"message": "missing or wrong API key. Send: Authorization: Bearer <key>",
+                                         "type": "authentication_error"}})
+        return False
+
+    def not_found(self):
+        self.reply_early(404, {"error": {"message": "no such call", "type": "not_found"}})
+
+    def refuse(self, e):
+        self.reply(e.status, {"error": {"message": str(e), "type": e.kind}, **e.extra})
+
+    def do_GET(self):
+        url = urlsplit(self.path)
+        m, path = self.manager, url.path
+        if path == "/health":
+            return self.reply(200, {"status": "ok"})
+        if not self.authorized():
+            return
+        try:
+            if path == "/v1/models":
+                self.reply(200, m.models())
+            elif path in ("/manager/state", "/manager/status"):
+                self.reply(200, m.state())
+            elif path == "/manager/options":
+                name = parse_qs(url.query).get("model", [None])[0]
+                self.reply(200, {"options": m.catalog.option_list(self.ids(name)[0] if name else None)})
+            elif path == "/manager/sessions":
+                self.reply(200, m.session_list())
+            elif path.startswith("/manager/sessions/"):
+                self.reply(200, m.session_list(unquote(path.removeprefix("/manager/sessions/"))))
+            else:
+                self.not_found()
+        except Refused as e:
+            self.refuse(e)
+
+    def do_DELETE(self):
+        if not self.authorized():
+            return
+        path = urlsplit(self.path).path
+        if not path.startswith("/manager/sessions/"):
+            return self.not_found()
+        try:
+            self.reply(200, self.manager.delete_session(unquote(path.removeprefix("/manager/sessions/"))))
+        except Refused as e:
+            self.refuse(e)
+
+    def do_POST(self):
+        self.arrived = time.monotonic()
+        if not self.authorized():
+            return
+        path = urlsplit(self.path).path
+        action = path.removeprefix("/manager/")
+        if path not in CHATS and (action == path or action not in ("load", "unload", "cancel", "reserve", "release")):
+            return self.not_found()
+        body = self.read_body()
+        if body is None:
+            return
+        try:
+            try:
+                req = json.loads(body or b"{}")
+            except ValueError:
+                req = None
+            if not isinstance(req, dict):
+                raise Refused(400, "invalid_request_error", "body is not a JSON object")
+            if path in CHATS:
+                self.generate(req, body)
+            else:
+                getattr(self, action)(req)
+        except Refused as e:
+            self.refuse(e)
+
+    def ids(self, name):
+        ids = self.manager.catalog.find(name)
+        if not ids:
+            raise Refused(400, "unknown_model", f"unknown model {name!r}. Known models: {', '.join(self.manager.specs)}")
+        return ids
+
+    # ---- the manager's calls
+
+    def flags(self, req, **defaults):
+        out = {k: req.get(k, v) for k, v in defaults.items()}
+        for k, v in out.items():
+            if type(v) is not bool:
+                raise Refused(400, "invalid_request_error", f"{k} must be true or false")
+        return out
+
+    def slot(self, req):
+        s = req.get("slot", "auto")
+        if s is not None and s != "auto" and (type(s) is not int or not 0 <= s <= 3):
+            raise Refused(400, "invalid_request_error", 'slot must be 0 to 3, or "auto"')
+        return None if s == "auto" else s
+
+    def load(self, req):
+        flags = self.flags(req, confirm=False, dry_run=False, wait=True, wait_for_cards=False)
+        catalog, ids = self.manager.catalog, self.ids(req.get("model"))
+        model = catalog.choose(ids, req.get("weight_quant"), req.get("kv_format"))
+        if model is None:
+            raise Refused(400, "invalid_request_error", f"{catalog.specs[ids[0]]['root']} has no variant with these formats. See GET /v1/models")
+        options = {k: req[k] for k in ("context", "drafter") if req.get(k) is not None}
+        out = self.manager.load(model, options, self.slot(req), req.get("slots"), **flags)
+        self.reply(202 if out["result"] in ("loading", "waiting") else 200, out)
+
+    def unload(self, req):
+        flags, slot = self.flags(req, confirm=False, wait=True), self.slot(req)
+        if req.get("model") is None and slot is None:
+            raise Refused(400, "invalid_request_error", "give a model, a slot, or both")
+        out = self.manager.unload(self.ids(req["model"]) if req.get("model") is not None else None, slot, **flags)
+        self.reply(202 if out["result"] == "unloading" else 200, out)
+
+    def cancel(self, req):
+        self.reply(200, self.manager.cancel(self.ids(req.get("model"))))
+
+    def reserve(self, req):
+        self.manager.reserve(req.get("slots"), req.get("note", ""))
+        self.reply(200, self.manager.state())
+
+    def release(self, req):
+        self.manager.release(req.get("slots"))
+        self.reply(200, self.manager.state())
+
+    # ---- a chat request
+
+    def generate(self, req, body):
+        m = self.manager
+        session = req.get("session_id") or self.headers.get("X-Session-Id")
+        if session is not None and not (isinstance(session, str) and VALID.fullmatch(session)):
+            raise Refused(400, "invalid_request_error", "session_id must be 1 to 128 of the characters A-Z a-z 0-9 . _ : @ -")
+        model = m.choose_loaded(self.ids(req.get("model")), session)
+        req["model"] = model
+        if session:
+            req["session_id"] = session
+        self.set_thinking(req, m.specs[model])
+        limits = [n for k in ("max_tokens", "max_completion_tokens") if type(n := req.get(k)) is int and n > 0]
+        tokens = len(body) // BYTES_PER_TOKEN + min([ANSWER_TOKENS, *limits])
+        user = session or session_key(self.headers, body)
+        self.stream, self.streaming = req.get("stream") is True, False
+        self.request_id = self.headers.get("X-Request-Id") or ""
+        if not VALID.fullmatch(self.request_id):
+            self.request_id = uuid.uuid4().hex
+        self.note = {"id": self.request_id, "model": model, "session": session, "slot": None, "status": None, "wait_ms": None}
+        t = None
+        try:
+            t = m.join(model, session, user, tokens)
+            self.serve_ticket(t, json.dumps(req).encode())
+        except Refused as e:
+            self.note.update(status=e.status, end=e.kind)
+            if not self.streaming:
+                raise
+            self.send_error_event({"message": str(e), "type": e.kind})
+        except (ClientLeft, ConnectionError, socket.timeout):
+            self.note["end"] = "client_left"
+            self.close_connection = True
+        finally:
+            if t:
+                m.leave(t)
+            self.note["total_ms"] = self.ms()
+            m.log("request " + " ".join(f"{k}={v}" for k, v in self.note.items() if v is not None))
+
+    @staticmethod
+    def set_thinking(req, spec):
+        """"thinking" is this API's own field. The engine takes enable_thinking in the arguments of the chat template."""
+        on = req.pop("thinking", None)
+        if on is None:
+            return
+        if type(on) is not bool:
+            raise Refused(400, "invalid_request_error", "thinking must be true or false")
+        if spec.get("thinking_switch"):
+            req["chat_template_kwargs"] = {**(req.get("chat_template_kwargs") or {}), "enable_thinking": on}
+            if not on:  # The engine refuses an effort for a request that does not think.
+                req.pop("reasoning_effort", None)
+        elif not on:
+            raise Refused(400, "invalid_request_error", f"{spec['root']} always thinks. Use reasoning_effort: low for short thinking")
+
+    def ms(self):
+        return round(1000 * (time.monotonic() - self.arrived))
+
+    def serve_ticket(self, t, body):
+        while True:
+            self.wait_for_slot(t)
+            r = t.replica
+            self.note.update(slot=r.key, wait_ms=self.ms())
+            conn = http.client.HTTPConnection("127.0.0.1", r.port, timeout=CONNECT_TIMEOUT)
+            try:
+                try:
+                    conn.connect()
+                    conn.sock.settimeout(READ_TIMEOUT)
+                    conn.request("POST", self.path, body=body, headers={"Content-Type": "application/json", "X-Request-Id": self.request_id})
+                    resp = conn.getresponse()
+                except socket.timeout:  # Do not send a long request a second time after a timeout.
+                    raise Refused(504, "timeout", "the model server did not answer in time")
+                except (OSError, http.client.HTTPException):
+                    r.healthy = False
+                    t.tried.add(r.key)
+                    self.manager.leave_replica(t)
+                    continue
+                return self.relay_answer(t, resp)
+            finally:
+                conn.close()
+
+    def wait_for_slot(self, t):
+        said, said_at, began = None, 0, time.monotonic()
+        while not self.manager.admit(t):
+            if select.select([self.connection], [], [], 0)[0] and not self.connection.recv(1, socket.MSG_PEEK):
+                raise ClientLeft
+            if self.stream and time.monotonic() - began > HEADERS_AFTER_S * 0.9:
+                status = self.manager.wait_status(t)
+                if status != said or time.monotonic() - said_at >= 1:
+                    said, said_at = status, time.monotonic()
+                    self.start_stream("text/event-stream")
+                    self.send_part(f": status {json.dumps(status)}\n\n".encode())
+
+    def start_stream(self, content_type, extra=()):
+        if self.streaming:
+            return
+        self.streaming = True
+        self.send_response(200)
+        for k, v in (("Content-Type", content_type), ("Cache-Control", "no-cache"), ("X-Model", self.note["model"]), ("X-Request-Id", self.request_id), *extra):
+            self.send_header(k, v)
+        self.chunked = self.request_version == "HTTP/1.1"
+        if self.chunked:
+            self.send_header("Transfer-Encoding", "chunked")
+        else:
+            self.close_connection = True
+        if self.close_connection:
+            self.send_header("Connection", "close")
+        self.end_headers()
+        self.note["status"] = 200
+
+    def send_part(self, data):
+        self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data) if self.chunked else data)
+        self.wfile.flush()
+
+    def end_stream(self):
+        if self.chunked:
+            self.wfile.write(b"0\r\n\r\n")
+
+    def send_error_event(self, error):
+        try:
+            self.send_part(f"data: {json.dumps({'error': error})}\n\n".encode())
+            self.end_stream()
+        except OSError:
+            self.close_connection = True
+
+    def relay_answer(self, t, resp):
+        kind = resp.getheader("Content-Type") or "application/json"
+        if resp.status != 200 or not kind.startswith("text/event-stream"):
+            return self.relay_whole(t, resp, kind)
+        self.start_stream(kind, [("X-Slot", str(t.replica.key))])
+        tail = b""
+        while True:
+            try:
+                data = resp.read1(65536)
+            except (OSError, http.client.HTTPException):
+                self.note["end"] = "cut"  # No final chunk, so the client sees a cut stream.
+                self.close_connection = True
+                return
+            if not data:
+                break
+            tail = (tail + data)[-65536:]
+            self.send_part(data)
+        self.end_stream()
+        for line in reversed(tail.split(b"\n")):
+            if line.startswith(b"data: {") and (b'"timings"' in line or b'"usage"' in line):
+                try:
+                    return self.count(t, json.loads(line[6:]))
+                except ValueError:
+                    continue
+
+    def relay_whole(self, t, resp, kind):
+        try:
+            data = resp.read()
+        except (OSError, http.client.HTTPException):
+            raise Refused(502, "no_answer", "the model server ended the answer too early")
+        self.note["status"] = resp.status
+        try:
+            answer = json.loads(data)
+        except ValueError:
+            answer = {}
+        if self.streaming:  # The status comments already went out with status 200.
+            return self.send_error_event(answer.get("error") or {"message": "the model server refused the request", "type": "no_answer"})
+        self.send_response(resp.status)
+        for k, v in (("Content-Type", kind), ("Content-Length", str(len(data))), ("X-Slot", str(t.replica.key)), ("X-Model", t.model),
+                     ("X-Request-Id", self.request_id)):
+            self.send_header(k, v)
+        if self.close_connection:
+            self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(data)
+        if resp.status == 200:
+            self.count(t, answer)
+
+    def count(self, t, answer):
+        """The numbers of the answer, for the log line and the session."""
+        times, usage = answer.get("timings") or {}, answer.get("usage") or {}
+        cached = times.get("cache_n", (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0))
+        prompt = usage.get("prompt_tokens", cached + times.get("prompt_n", 0))
+        said = usage.get("completion_tokens", times.get("predicted_n", 0))
+        self.note.update(prompt=prompt, cached=cached, cache_source=(usage.get("prompt_tokens_details") or {}).get("cache_source"), answer=said, ttft_ms=round(times["ttft_ms"]) if "ttft_ms" in times else None,
+                         prompt_tok_s=round(times.get("prompt_per_second", 0)), answer_tok_s=round(times.get("predicted_per_second", 0), 1), end="ok")
+        if t.session:
+            with self.manager.lock:
+                self.manager.sessions.answered(t.session, prompt + said, cached, t.replica.keeps_sessions)
