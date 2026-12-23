@@ -140,15 +140,16 @@ Attn build_attn(Dev &d, int rows, int seq, int heads, int hd, int q_row_words, i
   return a;
 }
 
-// Rows of a [m][cols] bf16 matrix whose row r starts at r x stride elements.
-md rows_md(int64_t m, int cols, int stride) { return md({m, cols}, dt::bf16, dnnl::memory::dims{stride, 1}); }
+// Rows of a [m][cols] matrix whose row r starts at r x stride elements.
+md rows_md(int64_t m, int cols, int stride, dt type = dt::bf16) { return md({m, cols}, type, dnnl::memory::dims{stride, 1}); }
+md out_md(int64_t m, const VitLinearShape &s) { return rows_md(m, s.n, s.ldo, s.fp32_out ? dt::f32 : dt::bf16); }
 md weights_md(const VitLinearShape &s) { return md({s.k, s.n}, dt::bf16, tag::ba); }
 md bias_md(const VitLinearShape &s) { return md({1, s.n}, dt::bf16, tag::ab); }
 
 // vit_linear's primitive for m rows of s; vit_linear_prepare builds the same ones, so it generates the kernels the
 // calls pick.
 dnnl::matmul linear_primitive(const dnnl::engine &eng, int64_t m, const VitLinearShape &s) {
-  const md amd = rows_md(m, s.k, s.lda), omd = rows_md(m, s.n, s.ldo);
+  const md amd = rows_md(m, s.k, s.lda), omd = out_md(m, s);
   dnnl::primitive_attr attr;
   attr.set_deterministic(true);  // small-m calls (the merger's 1 / 4 rows) otherwise take split-k with atomic sums
   dnnl::post_ops po;
@@ -174,16 +175,14 @@ std::vector<int> prepare_ladder(int max_rows) {
   return rows;
 }
 
-}  // namespace
-
-sycl::event vit_linear(sycl::queue &q, int m, const VitLinearShape &s, const vit_bf16 *a, const vit_bf16 *w, const vit_bf16 *bias, const vit_bf16 *res,
-                       vit_bf16 *out) {
+// res and out: bf16 or, with s.fp32_out, fp32.
+sycl::event linear(sycl::queue &q, int m, const VitLinearShape &s, const vit_bf16 *a, const vit_bf16 *w, const vit_bf16 *bias, const void *res, void *out) {
   if ((bias != nullptr) != s.bias || (res != nullptr) != s.residual)
     throw std::invalid_argument(std::format("vit_linear {} x {}: bias {}, residual {} passed, the shape says bias {}, residual {}", s.n, s.k, bias != nullptr,
                                             res != nullptr, s.bias, s.residual));
   std::lock_guard<std::mutex> lk(g_mu);
   Dev &d = dev_of(q);
-  const auto key = std::make_tuple(m, s.n, s.k, s.lda, s.ldo, static_cast<int>(s.act) | (s.bias ? 8 : 0), s.residual ? 1 : 0);
+  const auto key = std::make_tuple(m, s.n, s.k, s.lda, s.ldo, static_cast<int>(s.act) | (s.bias ? 8 : 0), (s.residual ? 1 : 0) | (s.fp32_out ? 2 : 0));
   const auto it = std::find_if(d.mm.begin(), d.mm.end(), [&](const Linear &l) { return l.key == key; });
   if (it != d.mm.end()) {
     d.mm.splice(d.mm.begin(), d.mm, it);
@@ -194,12 +193,29 @@ sycl::event vit_linear(sycl::queue &q, int m, const VitLinearShape &s, const vit
     }
     d.mm.push_front({key, timed_build([&] { return linear_primitive(d.eng, m, s); })});
   }
-  const md omd = rows_md(m, s.n, s.ldo);
+  const md omd = out_md(m, s);
   std::unordered_map<int, dnnl::memory> args = {
       {DNNL_ARG_SRC, mem(d, rows_md(m, s.k, s.lda), a)}, {DNNL_ARG_WEIGHTS, mem(d, weights_md(s), w)}, {DNNL_ARG_DST, mem(d, omd, out)}};
   if (bias) args[DNNL_ARG_BIAS] = mem(d, bias_md(s), bias);
   if (res) args[DNNL_ARG_ATTR_MULTIPLE_POST_OP(s.act == VitAct::none ? 0 : 1) | DNNL_ARG_SRC_1] = mem(d, omd, res);
   return dnnl::sycl_interop::execute(d.mm.front().prim, d.st, args);
+}
+
+void check_out(const VitLinearShape &s, bool fp32) {
+  if (s.fp32_out != fp32)
+    throw std::invalid_argument(std::format("vit_linear {} x {}: the shape's output is {}, the call's is {}", s.n, s.k, s.fp32_out ? "fp32" : "bf16", fp32 ? "fp32" : "bf16"));
+}
+
+}  // namespace
+
+sycl::event vit_linear(sycl::queue &q, int m, const VitLinearShape &s, const vit_bf16 *a, const vit_bf16 *w, const vit_bf16 *bias, const vit_bf16 *res,
+                       vit_bf16 *out) {
+  check_out(s, false);
+  return linear(q, m, s, a, w, bias, res, out);
+}
+sycl::event vit_linear(sycl::queue &q, int m, const VitLinearShape &s, const vit_bf16 *a, const vit_bf16 *w, const vit_bf16 *bias, const float *res, float *out) {
+  check_out(s, true);
+  return linear(q, m, s, a, w, bias, res, out);
 }
 
 double vit_linear_prepare(sycl::queue &q, std::span<const VitLinearShape> shapes, int max_rows) {

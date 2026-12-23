@@ -197,6 +197,18 @@ void layer_norm_cases(sycl::queue &q) {
     for (size_t i = 0; i < words; ++i) bad += want[i] != got[i];
     CHECK(bad == 0, "vit_layer_norm %d x %d, %s: %zu of %zu words differ from the host reference", lc.rows, H, lc.form, bad, words);
     std::printf("  kernels: vit_layer_norm %d x %d, %s: %s\n", lc.rows, H, lc.form, bad ? "DIFFERS" : "bit-exact");
+    std::vector<float> wide(words);  // the same values as fp32 x: the same words
+    for (size_t i = 0; i < words; ++i) wide[i] = k::bf16_value(x[i]);
+    auto *df = sycl::malloc_device<float>(words + off, q);
+    q.memcpy(df + off, wide.data(), words * 4).wait();
+    k::vit_layer_norm(q, lc.rows, H, df + off, dg, db, 1e-6f, reinterpret_cast<bf16 *>(dy + off)).wait();
+    q.memcpy(got.data(), dy + off, words * 2).wait();
+    CHECK(got == want, "vit_layer_norm %d x %d, %s: fp32 x gives other words than bf16 x of the same values", lc.rows, H, lc.form);
+    k::vit_layer_norm(q, lc.rows, H, df + off, dg, db, 1e-6f, df + off).wait();
+    q.memcpy(wide.data(), df + off, words * 4).wait();
+    for (size_t i = 0; i < words; ++i) got[i] = k::bf16_bits(wide[i]);
+    CHECK(got == want, "vit_layer_norm %d x %d, %s: the fp32 output rounds to other words", lc.rows, H, lc.form);
+    sycl::free(df, q);
     for (void *p : {static_cast<void *>(dx), static_cast<void *>(dy), static_cast<void *>(dg), static_cast<void *>(db)}) sycl::free(p, q);
   }
 }
@@ -503,6 +515,20 @@ void check_linear(sycl::queue &q, int m, const k::VitLinearShape &sh, std::mt199
     if (sh.residual) acc += k::bf16_value(r[j]);
     const double g = k::bf16_value(o1[j]);
     num += (g - acc) * (g - acc), den += acc * acc;
+  }
+  if (!sh.fp32_out) {  // the fp32 output rounds to the bf16 one (a sum near the middle of two bf16 values may go either way)
+    k::VitLinearShape wide = sh;
+    wide.fp32_out = true;
+    auto *fr = sycl::malloc_device<float>(r.size(), q), *fout = sycl::malloc_device<float>(r.size(), q);
+    std::vector<float> host(r.size());
+    for (size_t i = 0; i < r.size(); ++i) host[i] = k::bf16_value(r[i]);
+    q.memcpy(fr, host.data(), host.size() * 4).wait();
+    k::vit_linear(q, m, wide, reinterpret_cast<bf16 *>(da), reinterpret_cast<bf16 *>(dw), reinterpret_cast<bf16 *>(db), sh.residual ? fr : nullptr, fout).wait();
+    q.memcpy(host.data(), fout, host.size() * 4).wait();
+    size_t bad = 0;
+    for (size_t i = 0; i < r.size(); ++i) bad += k::bf16_bits(host[i]) != o1[i];
+    CHECK(bad * 1000 <= r.size(), "vit_linear %d x %d x %d: %zu of %zu fp32 outputs round to other words than the bf16 output", m, sh.n, sh.k, bad, r.size());
+    sycl::free(fr, q), sycl::free(fout, q);
   }
   const bool det = o1 == o2;
   CHECK(det, "vit_linear %d x %d x %d: not deterministic run to run", m, sh.n, sh.k);

@@ -34,11 +34,11 @@ struct Linears {
 };
 Linears linears_of(const VisionConfig &v) {
   const int H = v.hidden, I = v.inter, P = v.projector, D = v.patch_dim();
-  return {.embed = {.n = H, .k = D, .lda = D, .ldo = H},
+  return {.embed = {.n = H, .k = D, .lda = D, .ldo = H, .fp32_out = true},
           .qkv = {.n = H, .k = H, .lda = H, .ldo = 3 * H, .bias = true},
-          .proj = {.n = H, .k = H, .lda = H, .ldo = H, .bias = true, .residual = true},
+          .proj = {.n = H, .k = H, .lda = H, .ldo = H, .bias = true, .residual = true, .fp32_out = true},
           .fc1 = {.n = I, .k = H, .lda = H, .ldo = I, .act = k::VitAct::gelu_erf, .bias = true},
-          .fc2 = {.n = H, .k = I, .lda = I, .ldo = H, .bias = true, .residual = true},
+          .fc2 = {.n = H, .k = I, .lda = I, .ldo = H, .bias = true, .residual = true, .fp32_out = true},
           .adapter1 = {.n = P, .k = v.merged, .lda = v.merged, .ldo = P, .act = k::VitAct::gelu_erf},
           .adapter2 = {.n = P, .k = P, .lda = P, .ldo = P, .act = k::VitAct::gelu_erf},
           .projection = {.n = v.text_hidden, .k = P, .lda = P, .ldo = v.text_hidden}};
@@ -46,7 +46,7 @@ Linears linears_of(const VisionConfig &v) {
 
 // The buffers of one card, for an image of n patches.
 struct Sizes {
-  size_t hidden = 0;   // [n][hidden]: x twice, the norm's output, q, the attention's output
+  size_t hidden = 0;   // [n][hidden] bf16: the norm's output, q, the attention's output; x twice, in fp32
   size_t kv = 0;       // [n][2 x hidden]
   size_t mlp = 0;      // [n][max(inter, 3 x hidden)]
   size_t patches = 0;  // [n][patch_dim]
@@ -54,7 +54,7 @@ struct Sizes {
   size_t pos = 0;      // each of the table's rows and weights: [n][4]
   size_t slots = 0;    // [n] int32
   size_t merged = 0, adapter = 0;  // [tokens][merged]; each of two [tokens][projector]
-  [[nodiscard]] size_t total() const { return 5 * hidden + kv + mlp + patches + 2 * rope + 2 * pos + slots + merged + 2 * adapter + 18 * kAllocSlack; }
+  [[nodiscard]] size_t total() const { return 7 * hidden + kv + mlp + patches + 2 * rope + 2 * pos + slots + merged + 2 * adapter + 18 * kAllocSlack; }
 };
 Sizes sizes_of(const VisionConfig &v, int max_patches) {
   const size_t n = static_cast<size_t>(max_patches), H = static_cast<size_t>(v.hidden);
@@ -97,13 +97,13 @@ size_t weight_bytes(const VisionConfig &v) {
   return BlockStream::bytes_on_card(block_layout(v).bytes) + ends + projector + 9 * kAllocSlack;
 }
 
-// x[r] = bf16(x[r] + bf16(sum over 4 taps of table[idx[r][t]] x w[r][t]))
-sycl::event add_positions(sycl::queue &q, int rows, int H, const bf16 *table, const int32_t *idx, const float *w, bf16 *x) {
+// x[r] += sum over 4 taps of table[idx[r][t]] x w[r][t]
+sycl::event add_positions(sycl::queue &q, int rows, int H, const bf16 *table, const int32_t *idx, const float *w, float *x) {
   return q.parallel_for(sycl::range<2>(static_cast<size_t>(rows), static_cast<size_t>(H)), [=](sycl::id<2> id) {
     const size_t r = id[0], d = id[1], h = static_cast<size_t>(H);
     float s = 0;
     for (size_t t = 0; t < 4; ++t) s += static_cast<float>(table[static_cast<size_t>(idx[r * 4 + t]) * h + d]) * w[r * 4 + t];
-    x[r * h + d] = bf16(static_cast<float>(x[r * h + d]) + static_cast<float>(bf16(s)));
+    x[r * h + d] += s;
   });
 }
 
@@ -129,7 +129,8 @@ struct Tower::Card {
   float *pre_g = nullptr, *pre_b = nullptr, *post_g = nullptr, *post_b = nullptr;
   bf16 *adapter1 = nullptr, *adapter2 = nullptr, *projection = nullptr;
 
-  bf16 *x[2] = {}, *xn = nullptr, *q = nullptr, *o = nullptr, *kv = nullptr, *mlp = nullptr, *patches = nullptr, *merged = nullptr, *a[2] = {};
+  float *x[2] = {};  // the state the blocks add to
+  bf16 *xn = nullptr, *q = nullptr, *o = nullptr, *kv = nullptr, *mlp = nullptr, *patches = nullptr, *merged = nullptr, *a[2] = {};
   float *cos = nullptr, *sin = nullptr, *pos_w = nullptr, *scale = nullptr;
   int32_t *pos_idx = nullptr, *slots = nullptr;
 };
@@ -245,7 +246,7 @@ void Tower::alloc_scratch() {
     const auto words = [&](size_t bytes) { return static_cast<bf16 *>(device_alloc(c, bytes)); };
     const auto floats = [&](size_t bytes) { return static_cast<float *>(device_alloc(c, bytes)); };
     const auto ints = [&](size_t bytes) { return static_cast<int32_t *>(device_alloc(c, bytes)); };
-    C.x[0] = words(s.hidden), C.x[1] = words(s.hidden), C.xn = words(s.hidden), C.q = words(s.hidden), C.o = words(s.hidden);
+    C.x[0] = floats(2 * s.hidden), C.x[1] = floats(2 * s.hidden), C.xn = words(s.hidden), C.q = words(s.hidden), C.o = words(s.hidden);
     C.kv = words(s.kv), C.mlp = words(s.mlp), C.patches = words(s.patches);
     C.cos = floats(s.rope), C.sin = floats(s.rope), C.pos_w = floats(s.pos), C.pos_idx = ints(s.pos), C.slots = ints(s.slots);
     C.merged = words(s.merged), C.a[0] = words(s.adapter), C.a[1] = words(s.adapter);

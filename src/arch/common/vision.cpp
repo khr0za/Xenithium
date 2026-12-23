@@ -75,11 +75,11 @@ struct TowerLinears {
 };
 TowerLinears tower_linears(const model::VisionConfig &v) {
   const int H = v.hidden, I = v.inter, P = v.patch_dim(), M = v.merged_dim(), O = v.out_hidden;
-  return {.embed = {.n = H, .k = P, .lda = P, .ldo = H, .bias = true},
+  return {.embed = {.n = H, .k = P, .lda = P, .ldo = H, .bias = true, .fp32_out = true},
           .qkv = {.n = 3 * H, .k = H, .lda = H, .ldo = 3 * H, .bias = true},
-          .proj = {.n = H, .k = H, .lda = H, .ldo = H, .bias = true, .residual = true},
+          .proj = {.n = H, .k = H, .lda = H, .ldo = H, .bias = true, .residual = true, .fp32_out = true},
           .fc1 = {.n = I, .k = H, .lda = H, .ldo = I, .act = k::VitAct::gelu_tanh, .bias = true},
-          .fc2 = {.n = H, .k = I, .lda = I, .ldo = H, .bias = true, .residual = true},
+          .fc2 = {.n = H, .k = I, .lda = I, .ldo = H, .bias = true, .residual = true, .fp32_out = true},
           .merger_fc1 = {.n = M, .k = M, .lda = M, .ldo = M, .act = k::VitAct::gelu_erf, .bias = true},
           .merger_fc2 = {.n = O, .k = M, .lda = M, .ldo = O, .bias = true}};
 }
@@ -117,7 +117,7 @@ int card_rows_max(const model::VisionConfig &v, int max_patches, int tower_cards
 // tower of several cards (on one card the attention reads the projection's rows in place). The allocation and
 // bytes_on() read the same sizes.
 struct ScratchBytes {
-  size_t rows = 0;     // [rows][hidden]: each of the two hidden-state buffers, the norm output and the attention output
+  size_t rows = 0;     // [rows][hidden] bf16: the norm output and the attention output; each of the two hidden states has twice that (fp32)
   size_t q = 0;        // [rows][hidden]
   size_t kv = 0;       // [patches][2 x hidden]: k, then v
   size_t mlp = 0;      // [rows][max(inter, 3 x hidden)]: the MLP's hidden, before it the block's q / k / v projection
@@ -126,7 +126,7 @@ struct ScratchBytes {
   size_t pos_idx = 0;  // [rows][4] int32
   size_t pos_w = 0;    // [rows][4] bf16
   size_t merged = 0;   // [rows / merge^2][merged_dim]
-  [[nodiscard]] size_t total() const { return 4 * rows + q + kv + mlp + 2 * rope + patches + pos_idx + pos_w + merged + kScratchSlackBytes; }
+  [[nodiscard]] size_t total() const { return 6 * rows + q + kv + mlp + 2 * rope + patches + pos_idx + pos_w + merged + kScratchSlackBytes; }
 };
 ScratchBytes scratch_bytes(const model::VisionConfig &v, int max_patches, int tower_cards, int min_patches_per_card) {
   const size_t r = static_cast<size_t>(card_rows_max(v, max_patches, tower_cards, min_patches_per_card)), H = static_cast<size_t>(v.hidden);
@@ -281,7 +281,8 @@ struct VisionTower::Card {
   bf16 *patch_w = nullptr, *patch_b = nullptr, *pos = nullptr;
   float *mn_g = nullptr, *mn_b = nullptr;
   bf16 *m1_w = nullptr, *m1_b = nullptr, *m2_w = nullptr, *m2_b = nullptr;
-  bf16 *x[2] = {}, *xn = nullptr, *o = nullptr;  // [rows][hidden]
+  float *x[2] = {};  // [rows][hidden]: the state the blocks add to
+  bf16 *xn = nullptr, *o = nullptr;  // [rows][hidden]
   bf16 *h = nullptr;  // [rows][inter]: the MLP's hidden; [rows][3 x hidden] before it: the block's q / k / v projection
   bf16 *q = nullptr, *kv = nullptr;  // a tower of several cards only: [rows][hidden]; [patches][2 x hidden], k then v
   bf16 *patches = nullptr, *pw = nullptr, *mrg = nullptr;
@@ -420,7 +421,7 @@ void VisionTower::alloc_scratch() {
   const ScratchBytes sb = scratch_bytes(vc_, max_patches_, static_cast<int>(cards_.size()), opts_.min_patches_per_card);
   for (const auto &Cp : cards_) {
     Card &C = *Cp;
-    for (auto &x : C.x) x = static_cast<bf16 *>(device_alloc(C.c, sb.rows));
+    for (auto &x : C.x) x = static_cast<float *>(device_alloc(C.c, 2 * sb.rows));
     C.xn = static_cast<bf16 *>(device_alloc(C.c, sb.rows));
     C.o = static_cast<bf16 *>(device_alloc(C.c, sb.rows));
     if (sb.q) C.q = static_cast<bf16 *>(device_alloc(C.c, sb.q));
@@ -609,7 +610,7 @@ sycl::event VisionTower::proj_mlp_rows(Card &C, const Block &B, RowSlice s, OpCl
   const int H = vc_.hidden, M = s.rows;
   const TowerLinears L = tower_linears(vc_);
   // the hidden state stays in x[0]: the attention's residual sum goes to x[1], the MLP's back to x[0]
-  bf16 *x = C.x[0], *y = C.x[1];
+  float *x = C.x[0], *y = C.x[1];
   k::vit_linear(q, M, L.proj, C.o, B.proj_w, B.proj_b, x, y);
   ops.mark(q, TowerOp::proj);
   k::vit_layer_norm(q, M, H, y, B.n2g, B.n2b, kLnEps, C.xn);
