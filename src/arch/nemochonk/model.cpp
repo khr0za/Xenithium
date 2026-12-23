@@ -505,6 +505,7 @@ void Model::drain() {
 }
 
 Model::~Model() {
+  if (kv_moves_ > 0) std::fprintf(stderr, "nemochonk: %lld moves of a slot's KV in the pool\n", static_cast<long long>(kv_moves_));
   if (prof_) log_launches(nullptr);
   graphs_.reset();
   drain();
@@ -1464,7 +1465,7 @@ void Model::alloc_kv(const l0::Loader &loader, size_t expert_bytes) {
     size_t room = std::numeric_limits<size_t>::max();
     for (int c = 0; c < nc_; ++c)
       if (const auto vs = l0::vram_state(loader.info(fab_.rank_index(static_cast<size_t>(c)))); vs.ok) room = std::min(room, vs.free);
-    room -= std::min(room, expert_bytes);
+    room -= std::min(room, expert_bytes + kKvStage + layers * (kv_int8_ ? 6 : 3) * (size_t{2} << 20));  // each buffer ends in a part of a 2 MiB page
     tokens = std::clamp<int64_t>(static_cast<int64_t>(std::min<size_t>(room / row, static_cast<size_t>(whole))), one, whole);
   }
   const int64_t pages = (tokens + KvExtents::kPage - 1) / KvExtents::kPage;
@@ -1510,6 +1511,7 @@ void Model::alloc_kv(const l0::Loader &loader, size_t expert_bytes) {
 bool Model::kv_reserve(int slot, int64_t tokens) {
   const auto moves = kv_.reserve(slot, (std::min(tokens, cap_) + KvExtents::kPage - 1) / KvExtents::kPage);
   if (!moves) return false;
+  kv_moves_ += static_cast<int64_t>(moves->size());
   for (const KvExtents::Move &m : *moves)
     for (int c = 0; c < nc_; ++c) {
       auto &q = fab_.compute(static_cast<size_t>(c));  // in order: after the steps that wrote the rows, before the next one
