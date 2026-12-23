@@ -11,7 +11,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import server
-from api import plain, api_error
+from api import Api, plain, api_error
 from store import Store
 
 HOST = "chat.test"
@@ -205,6 +205,17 @@ class WordsTest(unittest.TestCase):
             return str(api_error({"error": {"type": "slots_busy", "message": f"no slot is free for q:a. slot 0: external (x); slot 1: {other}"}}))
         self.assertTrue(text("free").startswith("The cards that you chose are in use.\nCards 0 and 1"))
         self.assertTrue(text("external (x)").startswith("No cards are free for this model.\nCards 0 and 1"))
+
+
+class PowerTest(unittest.TestCase):
+    def test_old_watts_are_not_shown_as_the_present_ones(self):
+        def shown(running, **card):
+            return tuple(Api.power({"watts": 40, **card}, {"state": "ready", "running": running}).values())
+        self.assertEqual(shown(1, asleep=False), (40, None))
+        self.assertEqual(shown(0, asleep=True), (None, "Asleep"))
+        self.assertEqual(shown(0, asleep=None), (None, "Quiet"))
+        self.assertEqual(shown(0, asleep=False), (None, None))
+        self.assertEqual(shown(0), (40, None))  # The API before this field.
 
 
 class StoreTest(unittest.TestCase):
