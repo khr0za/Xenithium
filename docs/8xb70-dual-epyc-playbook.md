@@ -1,8 +1,9 @@
 # 8x Intel Arc Pro B70 + Dual AMD EPYC 7R13 LLM Inference Engineering Playbook
 
 **Platform:** `8x Intel Arc Pro B70` (`BMG-G31`) + Dual `AMD EPYC 7R13` + `ASRock Rack ROME2D32GM-2T` + `1.0 TiB` DDR4-2933
-**Repository:** `khr0za/Xenithium` (`origin/v6-pass1` through `origin/v6-pass28-*`). The newest tested build is `6500f3eb` (Wave 8). Sections that name `529753fe` or `e459a226` describe the state before Wave 2c
-**Snapshot date:** Dec 23, 2026, 12:35 AM EST (`2026-12-23T05:35:00Z`). Section 5.7 has the Qwen4, Muse-Glimmer, idle-power and training results of Dec 22. `core5` ran again for those tests, after it stopped at 2:23:50 PM EST. The Wave 8 items in 7.1 stay open
+**Engine:** Blueshift (named Dec 23, 2026, merge `2b5e92bc` in `prod-8xb70-unified`). The build program is `build/blueshift-server`. The repository stays `khr0za/Xenithium`. `XEN_...` settings, `libxenithium_...` libraries and old paths keep their names, and `build/xenithium-*` are links (copy them with `cp -L`)
+**Repository history:** `origin/v6-pass1` through `origin/v6-pass28-*` hold the DeepSeek work. The newest tested DeepSeek build of those is `6500f3eb` (Wave 8). Sections that name `529753fe` or `e459a226` describe the state before Wave 2c
+**Snapshot date:** Dec 23, 2026, 6:55 AM EST (`2026-12-23T11:55:00Z`). Sections 5.7 to 5.10 have the results of the three smaller models, training, long context and the API service. The Wave 8 items in 7.1 stay open
 **Audience:** Any human or agent building or optimizing an LLM inference engine on this hardware stack, including `Qwen4-35B-A3B` and `Ember 1.1` / `Muse-Glimmer-1.5`
 
 **Measurement tags used across this document:**
@@ -141,7 +142,9 @@ The rig uses two `1300 W`-class ATX Titanium PSUs. PSU #1 drives the motherboard
 - **GPUs (`8x 150 W` PL1 / `165 W` PL2 / `2,800 MHz`):** `/usr/local/sbin/asrock-gpu-power-limit.sh` (`asrock-gpu-power-limit.service`) scans `/sys/bus/pci/devices/*` for `0x8086:0xe223`. It writes `150000000` uW to `power1_cap` (default `275 W`) and `165000000` uW to `power1_crit` (default `550 W`), then checks readback. `xpu-smi` `2.4.1` checks discovery and health (`8/8` normal).
 - **Power cap A/B proof (`v6p16`, `seen`):** At `150 W`, `16K` cold prefill hit `2,647.3 tok/s` (`1,156–1,173 W`). Raising to `160 W` gave only `+0.6%` (`2,664 tok/s`, and later regressed prefill on `v6p20`, `dead end`) while crowding the `1,800 W` wall breaker. Locking `gt0` to `1,800 MHz` saved `34%` power (`738–764 W`, `0%` PL2) at `-14.5%` to `-18.9%` speed, while on `Qwen3.8-Flash-Next` (`B=16`) locking `gt0=2,100 MHz` beat raw `150 W / 2,800 MHz` PL1 throttling by `+31%` speed at `-137 W` (`753.2` vs `575.5 tok/s`, `seen`).
 - **CPUs (`2x 200 W` cTDP/PPT + live `amd_hsmp`):** `intel-rapl` allows read-only telemetry on Milan, and `ryzenadj` does not exist on this host. BIOS locks `200 W` cTDP/PPT, and kernel module `amd_hsmp` (`/etc/modules-load.d/amd_hsmp.conf`) exposes `amd_hsmp_hwmon` `power1_cap` (`200000000` uW default, `280000000` uW max) for reboot-free switching to `150 W` (`-0.25%` DDR4 BW, `-40` to `-102 W` DC, `seen`).
-- **Wall circuit budget (`15 A / 1,800 W`):** Live `v6-pass22` serving drew `1,190.85 W` avg to `1,480.06 W` peak GPU+CPU DC (`326.4 W` CPU max, `1,233.5 W` GPU max, `seen`, `~1,400–1,650 W` AC `modeled`). Full synthetic `96`-core + `8`-GPU + `256 GiB` RAM stress (`Stage D2`) hit `1,612.7 W` DC (`~1,945–2,050 W` AC at `90–92%` PSU efficiency `modeled`), which exceeds a single `15 A / 1,800 W` circuit if sustained. Set hard thermal abort at `>= 85.0 °C` pkg/VRAM (`GPU4` `0000:83:00.0` runs zero-RPM idle up to `~59–61 °C`, then ramps to `1,213–2,000 RPM`, `seen`).
+- **Wall circuit budget (`15 A / 1,800 W`):** Live `v6-pass22` serving drew `1,190.85 W` avg to `1,480.06 W` peak GPU+CPU DC (`326.4 W` CPU max, `1,233.5 W` GPU max, `seen`, `~1,400–1,650 W` AC `modeled`). Full synthetic `96`-core + `8`-GPU + `256 GiB` RAM stress (`Stage D2`) hit `1,612.7 W` DC (`~1,945–2,050 W` AC at `90–92%` PSU efficiency `modeled`), which exceeds a single `15 A / 1,800 W` circuit if sustained. Stop a test run at `>= 85.0 °C` pkg/VRAM (`GPU4` `0000:83:00.0` runs zero-RPM idle up to `~59–61 °C`, then ramps to `1,213–2,000 RPM`, `seen`).
+
+**Heat with long context (Dec 23, `seen`):** With `16` streams at `400K` tokens and `150 W`, the hottest sensor reads `82` to `86 °C`. We do not know Intel's limit for the memory. Such a run can cross the `85 °C` test rule.
 
 **`96`-thread AVX2 + `8`-GPU MCE / voltage droop fix (`seen`):**
 - Driving all `96` EPYC cores at `100%` AVX2 alongside `8` active GPUs (`-ngl 35 -t 96`, Dec 20 `16:38 UTC`) caused a hard reboot. Dual-socket **AMD Milan Bank 27 MCE (`faa000000002080b`)** fired on CPU `0` and CPU `48`.
@@ -460,7 +463,7 @@ The wire is still `63%` of the GPU time, so it stays the first target.
 
 ### 5.4 `UD-Q4_K_XL` Cold Layers, Host Mirror, and Dual-EPYC NUMA CPU MoE
 
-Because `UD-Q4_K_XL` (`277.4 GiB` backbone, `KLD 0.0090`) exceeds `250.4 GiB` VRAM by `~50–60 GiB` (`seen`), Xenithium splits experts across `8x B70` VRAM (`78.6–81.7%` hot, `12,076–12,551` experts `seen`) and `1.0 TiB` DDR4 (`288.42 GB/s` AVX2 `seen`):
+Because `UD-Q4_K_XL` (`277.4 GiB` backbone, `KLD 0.0090`) exceeds `250.4 GiB` VRAM by `~50–60 GiB` (`seen`), Blueshift splits experts across `8x B70` VRAM (`78.6–81.7%` hot, `12,076–12,551` experts `seen`) and `1.0 TiB` DDR4 (`288.42 GB/s` AVX2 `seen`):
 
 - **Ranked hot placement (`--hot-rank`, `iq_ranked_hot` in `85a3bc9f`):** Ranks experts by `reads / (cards * blob_bytes[layer])` and stages hot experts in VRAM order. Fixes PP2 Stage-1 CPU MoE pinning to global Socket-1 cards `4..7` (`modeled` Q4 `B=16`: `-19.7 ms` NUMA pins, `-22.3 ms` hot placement).
 - **Late cold layers and full host mirror (`35da0542`, wired in `b51b7da8` on `v6-pass19`, default OFF):**
@@ -496,7 +499,7 @@ Because `UD-Q4_K_XL` (`277.4 GiB` backbone, `KLD 0.0090`) exceeds `250.4 GiB` VR
 
 ### 5.6 Basalt Trick Audit (`6/52` -> Ported Set, Session `d60fa227`)
 
-Comparing `jesdga95/basalt` against Xenithium (session `d60fa227`, `ideas.json` #30, `seen`) cataloged **`52` portable techniques**: `6` already copied, `24` partial, and `22` missing. Six `v6-pass4-basalt-*` branches merged into `979adef0` ported the lossless high-value set:
+Comparing `jesdga95/basalt` against Blueshift (session `d60fa227`, `ideas.json` #30, `seen`) cataloged **`52` portable techniques**: `6` already copied, `24` partial, and `22` missing. Six `v6-pass4-basalt-*` branches merged into `979adef0` ported the lossless high-value set:
 1. Signed INT8 XMX DPAS IQ prefill + folded Hop-3 RS+AG (`304dbd28`).
 2. `1,024`-row CSA/Engram slab, `BR=32/64` mHC, Layer-20 Prompt-Skip, `2`-bit LM-head screen (`31c04755`).
 3. Dual-order `3+8`-gram SAM drafter + CoW `KvPages` + `prefix_anchor` (`82e20c03`).
@@ -506,58 +509,99 @@ Comparing `jesdga95/basalt` against Xenithium (session `d60fa227`, `ideas.json` 
 
 Rejected Basalt items (`dead end`): running `basalt` directly (CUDA-only), `FP8`/`FP4` KV during prefill (halved `16K` prefill throughput `seen`), and `MARKOV_TOPK=16/32` (dropped `tau` `3.10 -> 1.69–2.02` `seen`, floored to `64` tiles in `979adef0`).
 
-### 5.7 Qwen4-35B-A3B, Muse-Glimmer-1.5, Idle Power and Training (Dec 22, 2026)
+### 5.7 Qwen4-35B-A3B, Muse-Glimmer-1.5 and Qwen3.8-27B (Dec 22 and 23, 2026)
 
-All numbers in this section are at `150 W` for each card.
+All numbers in 5.7 to 5.9 are `measured` at `150 W` for each card, unless a line says `calculated`. These are the values of the public page.
 
-**Qwen4-35B-A3B, `FP8` weights, `BF16` KV, DFlash2, `2` cards, build `596b2bf3`:**
+**`2` cards, `BF16` KV (total `tok/s`):**
 
-| Test | Result | Label |
-|---|---|---|
-| Decode, `1` / `4` / `8` / `16` streams | `260.7` / `528.5` / `607.5` / `689.5 tok/s` | measured |
-| `8` cards, `16` streams (`FP8` weights, `BF16` KV, older build `64565346`) | `2,031` to `2,033 tok/s` | measured |
-| `8` cards `DP4 x TP2` (`FP8` weights, `BF16` KV), `4` streams, `32` streams, `4 x 16K` prefill (public scoreboard, Dec 22, 8:53 PM EST) | `1,042`, `2,515`, `26,474 tok/s` | measured |
-| `16K` prefill with owner rows | `7,628` to `8,859 tok/s` (`+16.1%`), KLD `0.000000` against the same `FP8` build | measured |
-| API test, `479,359`-token prompt | Both test facts found. First token after `89.3 s` (`5,366 tok/s`). A `59,945`-token prompt took `8.8 s` | measured |
+| Model and weights | `1` / `4` / `8` / `16` streams | `16K` prompt | KLD against `BF16` | Context through the API |
+|---|---|---:|---:|---:|
+| Qwen4-35B-A3B, `FP8` experts, `int8` other layers, DFlash2 | `261` / `529` / `608` / `690` | `8,850` | `0.0185` | `479,232` |
+| Muse-Glimmer-1.5-30B, `W8` (`int8` group `32`), `NVFP4` DFlash2 | `56` / `183` / `259` / `399` | `2,295` | `0.0024` | `474,112` |
+| Qwen3.8-27B, `W8` (`int8` group `32`), `INT4` DSpine-b16 | `99` / `269` / `340` / `455` | `2,249` | `0.0044` | `252,928` |
 
-KLD of `FP8` weights against `BF16` weights is not measured.
+- KLD is the mean over prose, code and math. Prose alone is higher: `0.035` to `0.039` for Qwen4 with `FP8` or `INT8` weights and `BF16` KV.
+- Qwen4 owner rows: `16K` prompt `7,628` to `8,859 tok/s` (`+16.1%`, build `596b2bf3`), KLD `0.000000` against the same `FP8` build.
+- Qwen4 `INT4`, `16` streams: `1,085 tok/s` for the normal and `1,089` for the abliterated model. Abliteration does not change the speed.
+- API tests: Qwen4 found both facts in a `479,359`-token prompt, first token after `89.3 s`. Muse did so at `474,003` tokens after `645 s` (before the faster prompt build).
 
-**Muse-Glimmer-1.5-30B, `W8` (int8 group `32`) weights, `BF16` KV, DFlash2, `2` cards:**
+**`8` cards, four servers of `2` cards, `BF16` KV, short prompts, builds from before the merge:**
 
-| Item | Result | Label |
-|---|---|---|
-| `16K` prefill time shares | Weight matrix math `60%`, card sums `28%`, attention `7%` | measured |
-| Fix: split card sums, each card norms its own rows (`ecbb5909`, branch `co/faster-prefill-muse-30b-and-qw-b41a167f`) | `1,368` to `1,616 tok/s` (`+18.1%`), `1,659 tok/s` with `1,024`-row steps (`+21.3%`). **Open:** KLD against `BF16` is not measured | measured |
-| Matrix bench, `1` card | Production body `53 TFLOPS`, best `BF16` body with equal bits `65`, `INT8` body `81` without the activation quantize time. **Open:** not in the engine | measured |
-| `W8` KLD against engine `BF16`, before the prefill split (public scoreboard) | `0.0008` (`BF16` KV), `0.0011` (`INT8` KV) | measured |
-| `W8A8` activation scale | `group` passes (KLD `0.0024` or less). `row` fails (see 6.1) | measured |
-| Build `596b2bf3` against `64565346` | `7` to `8%` slower at `8` and `16` streams. Suspect: `b6cf5410` reads the MLP weights two times above `16` rows. **Open:** fix `d57cc713` is built, not measured | measured |
-| API test, `474,003`-token prompt | Both test facts found. First token after `645 s`. A `59,396`-token prompt took `47.8 s` | measured |
+| Model and weights | `4` / `8` / `16` / `32` streams | Four `16K` prompts | GPU power at `16` streams |
+|---|---|---:|---:|
+| Qwen4-35B-A3B, `FP8` | `1,034` / `1,502` / `1,956` / `2,502` | `31,842` | `1,199 W` |
+| Qwen3.8-27B, `W8` `int8` | `408` / `664` / `1,040` / `1,382` | `8,271` | `1,197 W` |
+| Muse-Glimmer-1.5-30B, `W8` `int8` | `233` / `429` / `762` / `1,007` | `8,708` | `1,193 W` |
 
-**Idle power, one card (card `2`):** `41.6 W` to `5.8 W` (measured by the card's own counter, one run). Do the steps in this order:
+Repeats at `4`, `8` and `16` streams agree within about `1%`. Qwen4 at `16` streams repeated at `1,976`, so it is probably `3` to `4%` below the older build `64565346` (`2,033`).
+
+**Muse prompt work:**
+
+- Time shares of a `16K` prompt before the fix: weight matrix math `60%`, card sums `28%`, attention `7%`.
+- Fix: split the card sums, so that each card norms its own rows (`ecbb5909`, in the merge): `1,368` to `1,616 tok/s` (`+18.1%`), `1,659` with `1,024`-row steps.
+- Matrix bench, `1` card: production body `53 TFLOPS`, best `BF16` body with equal bits `65`, `INT8` body `81` without the activation quantize time. **Open:** not in the engine.
+- `W8A8` activation scale: `group` passes (KLD `0.0024` or less). `row` fails (see 6.1).
+- Build `596b2bf3` was `7` to `8%` slower than `64565346` at `8` and `16` streams. Suspect: `b6cf5410` reads the MLP weights two times above `16` rows. The fix `d57cc713` is in the merge. **Open:** its effect is not measured alone.
+
+**Idle power, one card (card `2`):** `41.6 W` to `5.8 W` (the card's own counter, one run). Do the steps in this order:
 
 1. Set `power/control=on`, so that the card is awake.
 2. Set ASPM L1 on at both ends of the card's three links, upstream port first (`setpci ... CAP_EXP+10.w=0002:0003`). Keep L1.1 and L1.2 off.
 3. Open and close debugfs `forcewake_all` one time.
 
-A sleeping port loses the L1 write when it wakes, so wake the card first. An unload of a model alone saves only `1` to `3 W` for each card (measured). **Open:** the setting is not permanent, and the model speed with L1 on is not measured.
+A sleeping port loses the L1 write when it wakes, so wake the card first. An unload of a model alone saves only `1` to `3 W` for each card. The speed check passed (Qwen4 `FP8`, `2` cards): `1` stream `+1.2%`, `16` streams `-0.6%`, `16K` prompt `-0.3%`. **Open:** the setting is not installed. After one run with L1 on, both cards went from `6 W` back to `42` to `44 W`, cause not proven. See `tools/slot_manager/IDLE_POWER.md`.
 
-**Training, all weights in `BF16`, no KV cache, one card's share, sequence `4,096`:**
+### 5.8 Training on 8 Cards
 
-| Item | Result | Label |
-|---|---|---|
-| Qwen3.8-27B, `8` of `64` layers, `1` card | `1,561` to `1,936 tok/s` | measured |
-| Qwen3.8-27B, `8` cards | `1,430` to `1,520 tok/s` | calculated |
-| Qwen4-35B-A3B, `5` of `40` layers, `1` card, experts in groups | `2,414 tok/s` (the standard expert loop gave `323 tok/s` on a `6`-layer sample) | measured |
-| Qwen4-35B-A3B, `8` cards | `1,680` to `1,750 tok/s` | calculated |
-| `BF16` matmul at `150 W` | `80` to `83 TFLOPS` at about `1,250 MHz`, against `183.5` on the data sheet | measured |
-| CPU AdamW, two sockets | `2.42` and `1.55` billion parameters per second | measured |
-| Transfers | Card to RAM `8.2 GB/s`, RAM to card `14.4 GB/s` | measured |
-| Largest model with full `FP32` AdamW in RAM | About `38B` parameters | calculated |
+**Qwen3.8-27B, full-weight fine-tune, `8` cards** (random tokens, a speed test). `BF16` weights and gradients are on the cards. `FP32` master weights and AdamW state are in system RAM.
 
-The real Qwen4-35B-A3B has `56.83B` parameters: `36.35B` plus an n-gram table of `20.48B` (read from its files).
+| Tokens per step | Microbatches `m` of `4,096` | Step time | `tok/s` | Time for `1B` tokens (`calculated`) |
+|---:|---:|---:|---:|---:|
+| `128K` | `32` | `94.3 s` (optimizer `9.3 s`) | `1,390` | `8.3` days |
+| `64K` | `16` | `57.0 s` | `1,150` | `10.1` days |
 
-PyTorch SYCL extension recipe (`icpx 2026.2`, `torch 2.15+xpu`): use `C++20`, give each kernel a name, and set `-fsycl-range-rounding=disable`.
+- Step time is `19.6 s + 2.33 s x m` (`calculated` from the two runs). `19.6 s` is the fixed part. As `m` grows, the speed limit is about `1,750 tok/s` (`calculated`).
+- Layer split over the cards: `6,9,9,9,9,8,8,6`. All `851` weight tensors changed. No GPU fault. Average power `104` to `130 W` for each card.
+- Memory: peak `28.7 GiB` of `31.89 GiB` on a card at `m=32`. `m=64` was not run. Set the recompute level of each card by its free VRAM.
+- System RAM limit: about `38B` parameters with full `FP32` AdamW (`calculated`). The real Qwen4-35B-A3B has `56.83B` (`36.35B` plus a `20.48B` n-gram table).
+- **Qwen4-35B-A3B:** its `8`-card value is not final. Do not quote one.
+- Part of the model only (`1` card): Qwen3.8 `8` of `64` layers `1,561` to `1,936 tok/s`. Qwen4 `5` of `40` layers `2,414 tok/s` with experts in groups (the standard expert loop: `323` on `6` layers).
+- `BF16` matmul reaches `80` to `83 TFLOPS` at about `1,250 MHz` (data sheet `183.5`). CPU AdamW does `2.42` and `1.55` billion parameters per second on the two sockets. Card to RAM `8.2 GB/s`, RAM to card `14.4 GB/s`.
+- PyTorch SYCL extension (`icpx 2026.2`, `torch 2.15+xpu`): use `C++20`, give each kernel a name, and set `-fsycl-range-rounding=disable`.
+
+### 5.9 Long Context on 2 Cards
+
+The **KV limit** is the KV that fits while all experts stay on the cards. The server log prints it (`KV limit N tokens`). Prompts have `400K` tokens, or `250K` where the row says so. **Fast streams** are separate long prompts at full speed. For Muse it is the number that fits in the KV pool.
+
+| Model, weights | KV | KV limit (tokens) | KLD | Reads the prompt | `1` stream | Fast streams | Total `tok/s` |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Qwen4 `FP8` | `BF16` | `836,800` | `0.0185` | `53.4 s` | `238` | `2` | `352` |
+| Qwen4 `FP8` | `int8` | `1,745,088` | `0.0219` (over `0.02`) | `53.7 s` | `241` | `4` | `440` |
+| Qwen4 `FP8` | `int8` keys, `int4` values | `2,285,312` | `0.0213` (over) | `53.4 s` | `251` | `5` | `475` |
+| Qwen4 `INT8` | `BF16` | `826,624` | `0.0172` | `74.5 s` | `238` | `2` | `317` |
+| Qwen4 `INT4` | `BF16` | `1,697,280` | `0.0394` (over) | `50.3 s` | `297` | `4` | `562` |
+| Qwen4 `INT4` | `int8` keys, `int4` values | `3,957,120` | `0.0410` (over) | `50.4 s` | `269` | `8` | `698` |
+| Muse `W8` | `BF16` | fits `4` prompts | `0.0024` | `381.7 s` | `54` | `4` | not measured |
+| Muse `W8` | `int8` | fits `8` prompts | not measured against `BF16` weights | `378.0 s` | `49` | `8` | not measured |
+| Qwen3.8 `W8`, `250K` | `BF16` | `276,288` | `0.0044` | `232.8 s` | `60` | `1` | `60` |
+| Qwen3.8 `W8` | `int8` | `552,576` | `0.0036` | `399.9 s` | `49` | `1` | `49` |
+| Qwen3.8 abliterated `INT4` (GPTQ) | `int8` | `616,128` | `0.0496` (over) | `345.2 s` | `68` | `2` | not measured |
+
+- **Above the KV limit (Qwen4):** the streams take back the pool pages lent to the experts. Then experts come from system RAM. `FP8` with `BF16` KV writes `45 tok/s` at `5` streams, against `475` with `int8` keys and `int4` values. `INT4` with `BF16` KV writes `69` at `6` streams.
+- `--kv-pool-tokens 819200` makes the extra streams wait: `315 tok/s` in one run with one document. Grep the log for `lent experts given back` first.
+- With `16` streams on one shared prompt: Muse `140` (`BF16` KV) and `145 tok/s` (`int8`), Qwen3.8 `94` (`BF16`), `95` (`int8`) and `105` (abliterated).
+- Muse `int8` KV differs from `BF16` KV by a KLD of `0.0021` or less, with the same weights.
+- Qwen3.8 is trained for `262,144` tokens. Above that length, only two hidden facts were checked, and all answers had both. The abliterated KLD is against the `BF16` weights of the same abliterated model.
+- **`8` cards:** Qwen4 `FP8`, `int8` keys and `int4` values, `16` different `400K` prompts: `1,788 tok/s` total (`112` for each stream), all read in `224 s` (`28,576 tok/s`), facts `16/16`, KLD `0.0213`.
+
+### 5.10 The API Service on `core5`
+
+- Unit `asrock-llm.service` (slice `inference.slice`): an OpenAI-compatible API on port `8000`, tailnet `100.120.145.28:8000`, LAN `192.168.1.51:8000`, and loopback. Calls: `tools/slot_manager/API.md`.
+- Models: `qwen4-35b` (`fp8-bf16` default, `fp8-int8`, `fp8-int8-v4`), `muse-1.5` (`w8-bf16`, `w8-int8`), `qwen38-27b` (`w8-bf16`, `w8-int8`, `w8-int8-v4`), `deepseek-v4.1-flash`.
+- It now serves one model at a time on cards `0` and `1`. A load waits while another program holds those cards. An idle model unloads after `15` minutes.
+- **Key:** `core5:/home/agents/.config/asrock-llm/api.key` (mode `600`). Every call except `GET /health` needs it. Never write the key into a file, a chat or a browser.
+- Do not replace or restart the service without its owner (session `core4/1d4da84a`). It runs `build/xenithium-merge/xenithium-server`, a build from before the rename.
 
 ---
 
@@ -669,12 +713,10 @@ Published `1017` evaluations (`unsloth/DeepSeek-V4.1-Flash-1214-GGUF`, `wiki1100
 | Hang with two queues and the gather off (`fec594ec`) | `2` of `2`, cause not known | Keep one queue |
 | VRAM bandwidth share of decode MoE | Two estimates, `43%` and `90%` (`modeled`) | Log the unique experts of full steps |
 | `kIq3Layers` in the MoE bench | Wrong layer types | Use the table in 5.2 |
-| Muse split card sums (`ecbb5909`) | Speed measured, KLD not measured | Measure KLD against `BF16` |
-| Muse MLP double read fix (`d57cc713`) | Built, not measured | Measure `8` and `16` streams |
+| Muse MLP double read fix (`d57cc713`) | In the merge, not measured alone | Measure `8` and `16` streams |
 | Faster `BF16` / `INT8` matmul body | Bench only | Put it in the engine, then check KLD |
-| Qwen4 `FP8` against `BF16` weights | KLD not measured | Measure it |
-| Idle power with ASPM L1 | One run on one card, not permanent | Make it permanent, then measure model speed |
-| Training | Part of the layers on one card | The `8`-card numbers are calculated only |
+| Idle power with ASPM L1 | Speed check passed, not installed. Cards went back to `42 W` once | Find the cause, then install it |
+| Training, Qwen4-35B-A3B | The `8`-card value is not final | Wait for the measurement |
 
 ### 7.2 Handoff Notes for Upcoming `Qwen4-35B-A3B` and `Ember 1.1` Sessions
 
@@ -682,13 +724,7 @@ Published `1017` evaluations (`unsloth/DeepSeek-V4.1-Flash-1214-GGUF`, `wiki1100
   - `Qwen4-35B-A3B`: `INT4` (`Qwen4-35B-A3B-model-rtn-INT4`, `42–44 GB`, not `NVFP4`), `FP8` (`57 GB`), `DFlash2` (`0.8 GB`). Desktop baselines: `140.2 tok/s` int4 bare / `201.1 tok/s` with `DFlash2` (`seen`).
   - `Qwen3.8-27B`: `NVFP4` (`21 GB`), `FP8` (`29 GB`), `dspine` (`3.8 GB`).
   - `Muse-Glimmer-1.5-30B`: `NVFP4` (`17 GB`), `FP8` (`33 GB`). Note: literal `Ember 1.1` weights were not present on `desktop` (`seen`).
-- **Later on Dec 22:** both models ran on `core5`. See 5.7 for speed and KLD. The table below shows the state before that.
-- **Readiness after DeepSeek:** Both branches contain `6500f3eb`. No compile of either branch is on record, and both wait for `core5`.
-
-  | Task | Branch / SHA | Static review | KLD check (limit `0.02`) |
-  |---|---|---|---|
-  | `884` Qwen4-35B | `origin/qwen4-35b-v2-on-p28` = `36922753` | PASS on `da146f88`, before the merge | Not run |
-  | `885` Muse-Glimmer-1.5 | `origin/muse-glimmer-1.5-v2-on-p28` = `66c50150` | PASS, as the lead reported | `docs/muse-glimmer-kld.md` and `scripts/muse_kld.py` on the branch. Not run on the 30B weights |
+- Both models now run on `core5`. See 5.7 to 5.10.
 
 - **Immediate reuse checklist for Tasks `884` (`Qwen4-35B`) and `885` (`Ember 1.1`):**
   1. Fit the full model on one socket (`DP2 x TP4`, `DP4 x TP2`, or `DP8`) whenever `125 GiB`/socket allows it. That drops cross-socket Hop 3 traffic to `0` (`0` `PCI SERR` risk, `~15–20 us` TP4 barriers, `seen`).
@@ -711,5 +747,5 @@ When a future session proves a new optimization, hardware rule, bug fix, or dead
 **Update rules:**
 1. Keep prose in STE-flavored ASD-STE100 style: active voice, zero semicolons, sentences `<= 25` words, consistent verbs (`check`, `remove`, `start`, `stop`, `show`, `use`, `fix`, `send`, `get`, `change`).
 2. Tag every number as `seen`, `modeled`, or `dead end`. Never promote a `modeled` target to `seen`.
-3. Run `/srv/coordinator/accounts/caizerdev-2/.gemini/config/skills/asd-ste100/scripts/ste-lint.py docs/8xb70-dual-epyc-playbook.md` and fix all hard violations before committing.
+3. Run `/srv/coordinator/data/skills/.claude/skills/asd-ste100/scripts/ste-lint.py docs/8xb70-dual-epyc-playbook.md` and fix all hard violations before committing.
 4. Keep `docs/8xb70-dual-epyc-playbook.md` and `/srv/data/asrock-llm/PLAYBOOK_8xB70_DUAL_EPYC.md` byte-for-byte identical (`sha256sum` match).
