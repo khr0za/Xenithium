@@ -1,0 +1,35 @@
+[Unit]
+Description=Chat site for the local models (local.khromem.com)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/chat-site/server.py /etc/chat-site/config.json
+User=chat-site
+Group=chat-site
+StateDirectory=chat-site
+StateDirectoryMode=0700
+UMask=0077
+Restart=always
+RestartSec=3
+MemoryMax=512M
+CPUQuota=50%
+TasksMax=200
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target

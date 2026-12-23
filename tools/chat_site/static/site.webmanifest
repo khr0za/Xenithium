@@ -1,0 +1,2 @@
+{"name": "Local chat", "short_name": "Local chat", "start_url": "/", "display": "standalone", "background_color": "#14181b", "theme_color": "#14181b",
+ "icons": [{"src": "icon.svg", "sizes": "any", "type": "image/svg+xml"}, {"src": "icon.png", "sizes": "180x180", "type": "image/png"}]}

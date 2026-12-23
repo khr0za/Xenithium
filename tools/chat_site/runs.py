@@ -9,8 +9,8 @@ from api import ApiError
 
 
 class Run:
-    def __init__(self, store, api, chat, message, body):
-        self.store, self.api, self.chat, self.message, self.body = store, api, chat, message, body
+    def __init__(self, store, api, chat, message, make_body):
+        self.store, self.api, self.chat, self.message, self.make_body = store, api, chat, message, make_body
         self.events, self.more = [], threading.Condition()
         self.done, self.stopped, self.stream = False, False, None
 
@@ -35,8 +35,8 @@ class Run:
         text, thinking, stats, error = [], [], {}, None
         began, first = time.monotonic(), None
         try:
+            self.stream = self.api.chat(self.make_body())
             if not self.stopped:
-                self.stream = self.api.chat(self.body)
                 for kind, value in self.stream:
                     if kind in ("text", "thinking"):
                         first = first or time.monotonic()
@@ -66,8 +66,8 @@ class Runs:
         self.store, self.api = store, api
         self.lock, self.live = threading.Lock(), {}
 
-    def start(self, chat, message, body):
-        run = Run(self.store, self.api, chat, message, body)
+    def start(self, chat, message, make_body):
+        run = Run(self.store, self.api, chat, message, make_body)
         with self.lock:
             self.live[chat] = run
         threading.Thread(target=self.work, args=(run,), daemon=True).start()
