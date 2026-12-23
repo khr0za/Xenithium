@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-namespace xenithium::nemochonk {
+namespace xenithium::arch::nemochonk {
 
 inline constexpr int kMaxTreeVerifyRows = 16;
 
@@ -177,4 +177,4 @@ inline void gdp_tree_step_ref(int lh, int key_dim, int val_dim, int updates, int
   }
 }
 
-} // namespace xenithium::nemochonk
+} // namespace xenithium::arch::nemochonk

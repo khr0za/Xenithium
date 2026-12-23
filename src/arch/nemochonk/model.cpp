@@ -339,15 +339,6 @@ struct ExpertW {
   bool mxfp4 = false;
 };
 
-inline uint16_t read_u16_ua(const uint8_t *p) {
-  return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
-}
-
-inline uint32_t read_u32_ua(const uint8_t *p) {
-  return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
-         (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
-}
-
 sycl::event k_cast_f32_to_bf16(sycl::queue &q, const float *in, bf16 *out, size_t count) {
   return q.parallel_for(sycl::range<1>(count), [=](sycl::id<1> i) { out[i] = bf16(in[i]); });
 }
@@ -376,34 +367,6 @@ void k_capture_stream_mean(sycl::queue &q, const float *streams, bf16 *dst, int 
     const size_t sb = static_cast<size_t>(r) * 3 * kDim + static_cast<size_t>(src_col0 + k);
     const float m = (streams[sb] + streams[sb + kDim] + streams[sb + 2 * kDim]) * (1.f / 3.f);
     dst[static_cast<size_t>(r) * static_cast<size_t>(dst_stride) + static_cast<size_t>(dst_col0 + k)] = bf16(m);
-  });
-}
-
-// Per-card row-wise (max, argmax, sum_j exp(logit[j] - max)) for exact full-262K-vocab teacher top1 + logp without D2H logits.
-void k_row_max_sumexp(sycl::queue &q, const float *logits, int rows, int cols, CardTop1 *out) {
-  q.parallel_for(sycl::nd_range<1>(size_t(rows) * 256, 256), [=](sycl::nd_item<1> it) {
-    const int row = static_cast<int>(it.get_group_linear_id());
-    const int tid = static_cast<int>(it.get_local_linear_id());
-    const auto grp = it.get_group();
-    const float *lp = logits + size_t(row) * size_t(cols);
-    float best = -1e30f;
-    int best_i = cols;
-    for (int j = tid; j < cols; j += 256) {
-      const float v = lp[j];
-      if (v > best || (v == best && j < best_i)) {
-        best = v;
-        best_i = j;
-      }
-    }
-    const float gmax = sycl::reduce_over_group(grp, best, sycl::maximum<float>());
-    const int cand_i = (best == gmax) ? best_i : cols;
-    const int gidx = sycl::reduce_over_group(grp, cand_i, sycl::minimum<int>());
-    float se = 0.f;
-    for (int j = tid; j < cols; j += 256)
-      se += sycl::exp(lp[j] - gmax);
-    const float gse = sycl::reduce_over_group(grp, se, sycl::plus<float>());
-    if (tid == 0)
-      out[row] = CardTop1{gmax, gse, gidx < cols ? gidx : 0, 0};
   });
 }
 
@@ -3871,7 +3834,6 @@ void k_ep_mxfp4_prefill_a8_down(sycl::queue &q, ExpertW w, const int *bin_meta, 
 
 
 // ---------- High-Occupancy 128-GRF ESIMD XMX Prefill Kernels for IQ3_S & IQ2_S (rows >= 32) ----------
-constexpr int kIqXmxBin = 32;
 
 void k_ep_reduce_local(sycl::queue &q, const int *ids, const float *weights, const float *values, float *out,
                        int out_stride, int out_off, int rows, int e0, int ne) {
@@ -5365,7 +5327,7 @@ class ModelImpl final : public Model {
         }
         if (prof_ && (prefill || dec_prof_) && !graph_mode) { prof_sync_all(); double t1 = prof_now_ms(); prof_acc_.lat_up += t1 - ar2_t0; ar2_t0 = t1; }
       }
-      double ar2_t0 = (prof_ && (prefill || dec_prof_) && !graph_mode) ? (prof_sync_all(), prof_now_ms()) : 0.0;
+      ar2_t0 = (prof_ && (prefill || dec_prof_) && !graph_mode) ? (prof_sync_all(), prof_now_ms()) : 0.0;
       for (int c = 0; c < C_; ++c) {
         auto &S = cs_[static_cast<size_t>(c)];
         auto &b = S.blocks[static_cast<size_t>(i)];
@@ -5528,7 +5490,6 @@ class ModelImpl final : public Model {
     ensure(has_mtp_ && depth_ > 0 && slot >= 0 && slot < num_slots_, "invalid mtp_propose");
     const int p = slot_pos_[static_cast<size_t>(slot)];
     ensure(p > 0 && count >= 0 && count <= depth_, "invalid mtp count");
-    const auto t0 = std::chrono::steady_clock::now();
     std::vector<int32_t> res;
     for (int step_i = 0; step_i < count && p + step_i + 1 < ctx_; ++step_i) {
       const int mpos = p - 1 + step_i;
@@ -6118,7 +6079,6 @@ public:
         tree_parents_(static_cast<size_t>(std::clamp(cfg.slots, 1, kMaxSlots))) {
     ensure(C_ == 1 || C_ == 2 || C_ == 4, "TP width must be 1, 2, or 4");
     ensure(ctx_ >= 128 && ctx_ <= kMaxContext, "a context of " + std::to_string(ctx_) + " tokens (128 to " + std::to_string(kMaxContext) + ")");
-    model_dir_ = cfg.dir;
     vpc_ = kVocab / C_;
     chunk_ = cfg.chunk > 0 ? cfg.chunk : env_int("XEN_NEMO_CHUNK", 4096, 128, 16384);
     max_head_rows_ = std::max({num_slots_, 16});
