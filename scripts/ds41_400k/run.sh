@@ -5,16 +5,16 @@ set -uo pipefail
 R=$(cd "$(dirname "$0")" && pwd); A=$(cd "$R/../.." && pwd); M=$A/models
 taskset -pc 0-23,48-71,96-119,144-167 $$ >/dev/null
 set +u; source /opt/intel/oneapi/setvars.sh --force >/dev/null 2>&1; set -u
-NEW=$A/build/xenithium-ds400k; OLD=$A/build/xenithium-unified
+NEW=$A/build/ds41-merged; OLD=$A/build/xenithium-unified
 OAPI=/opt/intel/oneapi/dnnl/latest/lib:/opt/intel/oneapi/compiler/latest/lib:/opt/intel/oneapi/mkl/latest/lib:${LD_LIBRARY_PATH:-}
 PACK=/dev/shm/ds41_400k_iq3; PORT=8100; SRV=""; PWR=""; T0=$(date '+%F %T'); BOOT=$(cat /proc/sys/kernel/random/boot_id)
 BDF="03 07 25 29 83 87 a3 a7"; mkdir -p $R/logs $R/out; exec > >(tee -a $R/run.log) 2>&1
 say() { echo "[$(TZ=America/New_York date '+%I:%M:%S %p %Z')] $*"; }
 stop_server() {
   [ -n "$SRV" ] || return 0
-  kill -TERM $SRV 2>/dev/null; for _ in $(seq 120); do kill -0 $SRV 2>/dev/null || break; sleep 1; done
+  local t=$(date +%s); kill -TERM $SRV 2>/dev/null; for _ in $(seq 120); do kill -0 $SRV 2>/dev/null || break; sleep 1; done
   kill -0 $SRV 2>/dev/null && { say "SERVER_KILL after 120 s"; kill -KILL $SRV; }
-  wait $SRV 2>/dev/null; SRV=""; sleep 3
+  wait $SRV 2>/dev/null; SRV=""; say "SERVER_STOPPED in $(( $(date +%s) - t )) s"; sleep 3
 }
 finish() { trap - EXIT; [ -n "${CL:-}" ] && kill $CL 2>/dev/null; stop_server; [ -n "$PWR" ] && kill $PWR 2>/dev/null; rm -rf $PACK; say "CLEAN_STOP rc=$1"; exit $1; }
 trap 'finish $?' EXIT; trap 'say SIGNAL; finish 130' INT TERM HUP
@@ -42,6 +42,8 @@ server() {  # <name> <build> <binary> <env...> -- <args...>
     [ $(( $(date +%s) - t )) -lt 480 ] || { say "SERVER_TIMEOUT $name"; stop_server; return 1; }; sleep 1; done
   say "SERVER_READY $name in $(( $(date +%s) - t )) s"
   grep -q "$b/libxenithium_kernels_xl.so" /proc/$SRV/maps || { say "wrong kernel library"; finish 8; }
+  { tr '\0' '\n' < /proc/$SRV/environ | grep ^XEN_ | sort; tr '\0' ' ' < /proc/$SRV/cmdline; echo; } > $R/out/$name.start
+  say "RAM $name: $(awk '/VmRSS|RssAnon|RssShmem/{printf "%s %.0f GiB  ", $1, $2/1048576}' /proc/$SRV/status) $(awk '/MemAvailable/{printf "available %.0f GiB", $2/1048576}' /proc/meminfo)"
   grep -hE "split plan|model loaded|stage 1 loaded|prompt group on|tiering|KV pool|cold [0-9]" $R/logs/$name.log | cut -c1-330; vram $SRV
 }
 client() {  # <seconds> <args...>: the client has the time limit; the server ends its work and stops by TERM
@@ -75,15 +77,18 @@ p_one() { server one $NEW $SB "${TP8[@]}" -- --slots 1 --context 409600 --kv-poo
   client 700 one $R/source.txt $R/out/one.json 402500 600; local rc=$?; end one; return $rc; }
 # The 16-stream bench of 685.7 tok/s (Wave 8) again, with its prompts, and now with its texts: that build had the page error.
 # In the background, so that a stop signal works at once.
-short16() { BENCH_OMIT_REASONING_EFFORT=1 timeout 330 python3 $A/results/task789-deepseek-v6p20/fasttrack/tools/sync_b16_probe_v2.py --url http://127.0.0.1:$PORT/v1/chat/completions --timeout 300 \
-    --prompt-tokens 2048 --max-tokens 512 --concurrency 16 --workload code --quant iq3_xxs --seed v6p28w8_pp2d3_1797965629 --distinct-prompts --ignore-eos \
+short16() {  # <label> [streams]
+  BENCH_OMIT_REASONING_EFFORT=1 timeout 330 python3 $A/results/task789-deepseek-v6p20/fasttrack/tools/sync_b16_probe_v2.py --url http://127.0.0.1:$PORT/v1/chat/completions --timeout 300 \
+    --prompt-tokens 2048 --max-tokens 512 --concurrency ${2:-16} --workload code --quant iq3_xxs --seed v6p28w8_pp2d3_1797965629 --distinct-prompts --ignore-eos \
     --prewarm-prompts --require-all-cached --temperature 0.0 --label $1 --out-json $R/out/$1.json --dump-texts $R/out/$1.texts > $R/logs/$1.log 2>&1 & CL=$!
   wait $CL; local rc=$?; CL=""; say "SHORT16 $1 rc=$rc $(grep -oE "SYNC_B=.*" $R/logs/$1.log | tail -1 | cut -c1-300)"; }
 p_shared() { server shared $NEW $SB "${PP2[@]}" -- --slots 16 --context 409600 --kv-pool-tokens 507904 --reserve 0.8 --graphs 1 --prefix-cache 1 --prefix-cache-gib 64 --mtp $PACK/dspark_pinned || return 1
   # Another program's card memory during the load can take the room of the fast prompt path: 870 tok/s in place of 2,000.
   grep -q "prompt group off" $R/logs/shared.log && { say "prompt group off: no free card memory"; return 1; }
   short16 short16
-  client 1100 shared $R/source.txt $R/out/shared.json 402500 900 16; local rc=$?
+  client 1100 shared $R/source.txt $R/out/shared.json 402500 900 16; local rc=$? n
+  # For the API entry: the speeds at fewer streams, and one everyday question with the server's own sampling defaults.
+  for n in 1 4 8; do short16 short$n $n; done; client 120 chat - $R/out/chat.json
   end shared; return $rc; }
 # The same bench on the build before the corrections of the order (31550374), for their cost.
 p_before() { server before $NEW-before $NEW-before/xenithium-server "${PP2[@]}" -- --slots 16 --context 409600 --kv-pool-tokens 507904 --reserve 0.8 --graphs 1 --prefix-cache 1 --prefix-cache-gib 64 --mtp $PACK/dspark_pinned || return 1
@@ -100,7 +105,7 @@ $OLD/xenithium-bake.v6p20-clean gguf-pack-ds41 --gguf $M/DeepSeek-V4.1-Flash-121
 E=$M/DeepSeek-V4.1-Flash-1214-engram/DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file; ln -sf $E $PACK/; mkdir -p $PACK/dspark_pinned
 ln -sf $M/DeepSeek-V4.1-Flash-1214-GGUF/dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf $PACK/dspark_pinned/
 bad=0
-declare -A NEED=([gate]=3 [repeat]=6 [before]=4 [kld]=7 [one]=8 [shared]=11 [max]=8)  # minutes a phase may take; no start when less is left
+declare -A NEED=([gate]=3 [repeat]=6 [before]=4 [kld]=7 [one]=8 [shared]=13 [max]=8)  # minutes a phase may take; no start when less is left
 for p in "$@"; do left=$(( (${DEADLINE:-$(( $(date +%s) + 4200 ))} - $(date +%s)) / 60 ))
   [ $left -ge ${NEED[$p]} ] || { say "phase $p needs ${NEED[$p]} min, $left min are left: not started"; bad=1; continue; }
   [ -e $R/SKIP.$p ] && { say "$p is left out (SKIP.$p)"; continue; }

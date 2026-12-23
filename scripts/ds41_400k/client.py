@@ -1,4 +1,4 @@
-# DeepSeek 400K client. python3 -I client.py <mode> ... ; modes: kld, one, shared, compare. Greedy, streamed, stdlib only.
+# DeepSeek 400K client. python3 -I client.py <mode> ... ; modes: kld, repeat, one, shared, chat, compare. Greedy, streamed, stdlib only.
 import http.client, json, math, re, sys, threading, time
 from pathlib import Path
 HOST, PORT = "127.0.0.1", 8100
@@ -49,14 +49,14 @@ def fit(lines, want, facts=True):
         n = min(hi - 1, max(lo + 1, n + int((want - t) * len(lines) / tot))) if hi - lo > 1 else lo
     return make(lo), count(make(lo), ASK)
 
-def stream(doc, ask, n, timeout, start=None, out=None, i=None, **kw):
+def stream(doc, ask, n, timeout, start=None, out=None, i=None, raw=None, **kw):
     if start: start.wait()
     t0 = time.monotonic(); ev, txt, usage, done, err, fin = [], [], {}, False, None, None
     try:
-        c, r = post(body(doc, ask, n, stream=True, stream_options={"include_usage": True}, **kw), timeout)
+        c, r = post(raw or body(doc, ask, n, stream=True, stream_options={"include_usage": True}, **kw), timeout)
         if r.status != 200: raise RuntimeError(f"HTTP {r.status} {r.read(300)!r}")
-        for raw in r:
-            s = raw.decode("utf-8", "replace").strip()
+        for line in r:
+            s = line.decode("utf-8", "replace").strip()
             if s == "data: [DONE]": done = True; break
             if not s.startswith("data: "): continue
             d = json.loads(s[6:]); usage = d.get("usage") or usage
@@ -106,6 +106,10 @@ def main():
                 n, tot, kl, mx, same = cmp(a, b)
                 print(f"KLD {name}: identical={same} positions={n}/{tot} mean_kld={kl:.6f} max_logprob_diff={mx:.6f}")
         return
+    if mode == "chat":
+        q = {"model": "default", "messages": [{"role": "user", "content": "How do I keep basil alive on a kitchen windowsill in winter?"}], "max_tokens": 1500, "stream": True,
+             "stream_options": {"include_usage": True}, "chat_template_kwargs": {"enable_thinking": True}}
+        r = stream(None, None, 0, 100, raw=q); out.write_text(json.dumps(r)); summary("chat", r, False); print(f"CHAT finish={r['finish']} end={r['text'][-200:]!r}"); return
     lines = Path(src).read_text(errors="replace").splitlines()
     if mode == "kld":
         res = {}
