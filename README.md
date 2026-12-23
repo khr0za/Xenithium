@@ -90,7 +90,7 @@ The native context of Qwen3.8-27B is 262,144 tokens. Above that length we checke
 git clone https://github.com/khr0za/blueshift
 cd blueshift
 scripts/install-deps.sh                      # once, with sudo: compiler, GPU runtime, oneDNN, build tools
-scripts/build-host.sh blueshift-server       # about 20 minutes on 16 CPU cores
+scripts/build-host.sh blueshift-server       # about 25 minutes on 16 CPU cores
 sudo usermod -aG render,video "$USER"        # access to the cards; then log out and in again
 ```
 
