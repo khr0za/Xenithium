@@ -2034,10 +2034,11 @@ void Model::run_graph(int rows, int seg_rows, int pb) {
   int64_t bound = static_cast<int64_t>(cap_);
   if (pb >= 0 && !fl) {
     // the attention kernel's variant thresholds (gqa.cpp gqa_attn_group / pf_seg): record at the class's top value
-    constexpr int64_t kCls[] = {32768, 65536, 131072, 196608};
+    // (8192: arch muse's 4-row groups; the other archs have no variant there and would only record more graphs)
+    constexpr int64_t kCls[] = {8192, 32768, 65536, 131072, 196608};
     bound = static_cast<int64_t>(cap_);
     for (const int64_t t : kCls)
-      if (pb < t) { bound = std::min<int64_t>(t - 1, static_cast<int64_t>(cap_)); break; }
+      if (pb < t && (t != 8192 || cfg_.muse)) { bound = std::min<int64_t>(t - 1, static_cast<int64_t>(cap_)); break; }
   }
   // the GDN replay bound as the core's template classes (a larger bound is exact): 1, 4, 8, 16, at most rows_max_
   const int acc_true = gdn_accept_max_;
