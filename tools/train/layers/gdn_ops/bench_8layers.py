@@ -137,32 +137,44 @@ def speed(a, path):
 
 
 def check(a):
-    """Loss (cross-entropy on 512 classes), input gradient and all weight gradients against the first variant."""
+    """Loss (cross-entropy on 512 classes), input gradient and all weight gradients, against the first
+    variant. With --ref32: against the transformers code in FP32 on the same weights. This shows which
+    BF16 form is nearer to the exact gradient; two BF16 forms differ from each other by rounding."""
     import torch
     F = torch.nn.functional
     dt = getattr(torch, a.dtype)
     mm = Model(a.layers, dt)
-    torch.manual_seed(1)
     D = mm.cfg.hidden_size
-    x = (torch.randn(1, a.seq, D, device="xpu", dtype=dt) * 0.02).requires_grad_()
-    head = torch.randn(D, 512, device="xpu") * 0.02
-    ids = torch.randint(0, 512, (a.seq,), device="xpu")
     names = ["input"] + [n for n, _ in mm.m.layers.named_parameters()]
-    ref = None
-    for v in a.variants:
-        mm.use(v)
-        x.grad = None
+
+    def grads(variant, x, head, ids):
+        mm.use(variant)
+        x = x.detach().requires_grad_()
         mm.m.zero_grad(set_to_none=True)
         loss = F.cross_entropy(mm.m(inputs_embeds=x, use_cache=False).last_hidden_state[0].float() @ head, ids)
         loss.backward()
         got = [x.grad.cpu()] + [p.grad.cpu() for p in mm.m.layers.parameters()]
-        if ref is None:
-            ref, loss0 = got, loss.item()
-        e = [((p.float() - q.float()).norm() / (q.float().norm() + 1e-30)).item() for p, q in zip(got, ref)]
-        w = max(range(len(e)), key=e.__getitem__)
-        emit(part="check", variant=v, ref=a.variants[0], dtype=a.dtype, layers=a.layers, seq=a.seq, loss=loss.item(),
-             loss_diff=loss.item() - loss0, n_grads=len(e), exact=sum(i == 0 for i in e), worst=names[w], worst_err=e[w],
-             median_err=sorted(e)[len(e) // 2])
+        mm.m.zero_grad(set_to_none=True)
+        return loss.item(), got
+
+    for seed in range(1, a.seeds + 1):
+        torch.manual_seed(seed)
+        x = torch.randn(1, a.seq, D, device="xpu", dtype=dt) * 0.02
+        head = torch.randn(D, 512, device="xpu") * 0.02
+        ids = torch.randint(0, 512, (a.seq,), device="xpu")
+        if a.ref32:
+            mm.m.float()
+            loss0, ref = grads("nr:hf", x.float(), head, ids)
+            mm.m.to(dt)
+        else:
+            loss0, ref = grads(a.variants[0], x, head, ids)
+        for v in a.variants:
+            loss, got = grads(v, x, head, ids)
+            e = [((p.float() - q.float()).norm() / (q.float().norm() + 1e-30)).item() for p, q in zip(got, ref)]
+            w = max(range(len(e)), key=e.__getitem__)
+            emit(part="check", variant=v, ref="nr:hf FP32" if a.ref32 else a.variants[0], seed=seed, dtype=a.dtype, layers=a.layers,
+                 seq=a.seq, loss=loss, loss_diff=loss - loss0, n_grads=len(e), exact=sum(i == 0 for i in e), worst=names[w],
+                 worst_err=e[w], median_err=sorted(e)[len(e) // 2], input_err=e[0])
 
 
 def train(a):
@@ -225,6 +237,8 @@ def main():
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--secs", type=float, default=15)
     ap.add_argument("--check", action="store_true")
+    ap.add_argument("--ref32", action="store_true", help="--check against the transformers code in FP32")
+    ap.add_argument("--seeds", type=int, default=1, help="for --check")
     ap.add_argument("--core", action="store_true")
     ap.add_argument("--loss", action="store_true")
     ap.add_argument("--steps", type=int, default=12, help="for --loss")
