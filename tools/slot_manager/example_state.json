@@ -38,7 +38,7 @@
    "slot": 0,
    "pci": "0000:07:00.0",
    "state": "quiet",
-   "activity": null,
+   "activity": "quiet",
    "model": "qwen4-35b:fp8-bf16",
    "used_by": {
     "kind": "model",

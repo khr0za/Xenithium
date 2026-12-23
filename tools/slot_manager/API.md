@@ -113,6 +113,7 @@ One entry for each variant. The site can group them by `root`.
   - `held`: a hold has it. `still_in_use`: the hold is over, but its program still has the card
   - `held_by_script`: a program has the old lock file of this slot. `in_use_without_hold`: a program has memory on the card, but no hold and no lock
   - `reserved`: kept for somebody, see `note` of the slot. `free`: nobody has it (see `asleep`)
+  - A card in a reserved slot stays `reserved` when a program works on it. `used_by` and `activity` then show the program.
 - `activity` of a card, also for cards of holds and other programs: `working`, `quiet`, `asleep`, or `null` (not known). It comes from the interrupt count of the card, and that wakes nothing.
 - `used_by`: who has the card, or `null`. `kind`: `model`, `hold`, `script`, `program`, `reserved`. `ends_at_ms`: the end of the hold.
 - **Each measured value has its time** (`vram_at_ms`, `watts_at_ms`, `temp_at_ms`). The service reads a card only while it works, and one time after that. For a quiet card, the values are the last ones: show them with their time, or do not show them.
