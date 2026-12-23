@@ -153,6 +153,11 @@ void Mlp::gate_up_unfused(int c, int lo, int rows, const bf16 *x, const MlpWeigh
   Rows &r = rows_[static_cast<size_t>(c)];
   Events &ev = ev_[static_cast<size_t>(c)];
   auto &q = fab_.compute(static_cast<size_t>(c));
+  if (w.dense() && !w.lora && kernels::w8g32_pf_swiglu_fits(rows, w.gate_up_d, x + static_cast<size_t>(lo) * hidden_, hidden_)) {
+    ev.gu = ev.silu = kernels::w8g32_pf_swiglu(q, rows, w.gate_up_d, x + static_cast<size_t>(lo) * hidden_, hidden_, cards_[static_cast<size_t>(c)].silu,
+                                               r.h + static_cast<size_t>(lo) * ipc_, ipc_);
+    return;
+  }
   if (!r.gu) r.gu = static_cast<float *>(fab_.alloc(static_cast<size_t>(c), card_alloc_bytes(gate_up_bytes(rows_max_, ipc_))));
   const bf16 *xr = x + static_cast<size_t>(lo) * hidden_;
   float *gu = r.gu + static_cast<size_t>(lo) * 2 * ipc_;

@@ -30,6 +30,12 @@ sycl::event w8g32_gemm_swiglu(sycl::queue &q, int rows, const sycl::ext::oneapi:
 sycl::event w8g32_pf(sycl::queue &q, int m, const DenseWeights &w, const sycl::ext::oneapi::bfloat16 *a, int lda, const PfOut &out,
                      const PfA8 *a8 = nullptr);
 
+// w8g32_gemm_swiglu for a prefill call: h [m][ldh] = kernels::swiglu of w8g32_pf's [gate | up] bit for bit, in one launch. Only where
+// _fits says so (many rows, whole 128-k groups, bf16 activations).
+bool w8g32_pf_swiglu_fits(int m, const DenseWeights &w, const sycl::ext::oneapi::bfloat16 *a, int lda);
+sycl::event w8g32_pf_swiglu(sycl::queue &q, int m, const DenseWeights &w, const sycl::ext::oneapi::bfloat16 *a, int lda, const float *silu_tab,
+                            sycl::ext::oneapi::bfloat16 *h, int ldh);
+
 // The activation codes of the calls that bring no PfA8 (process-wide). XEN_W8_PF_A8 = off | row | group sets the start
 // value (unset: off, any other value throws). off: bf16 activations. row: one scale per row over the whole k (k <= 10,240).
 // group: one scale per (row, 128 k), closer to the bf16 activations. The scratch is the kernel's own, m x k bytes of the

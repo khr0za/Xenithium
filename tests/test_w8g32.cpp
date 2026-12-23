@@ -109,6 +109,20 @@ void run(sycl::queue &q, int n, int kk) {
     expect(same, "w8g32_gemm_swiglu == dense_gemm + swiglu, bit for bit", n, kk);
     expect(kept, "the fused launch writes the live rows only", n, kk);
   }
+  for (int m : {256, M})
+    if (k::w8g32_pf_swiglu_fits(m, W, dx, kk)) {
+      const size_t live = static_cast<size_t>(m) * (n / 2);
+      std::vector<uint16_t> h(mn), f(mn);
+      k::pf_dense(q, m, W, dx, kk, k::PfOut{dy, nullptr, 0});
+      k::swiglu(q, m, n / 2, dy, db).wait();
+      q.memcpy(h.data(), db, live * 2).wait();
+      q.memset(db, 0xff, mn * 2).wait();
+      k::w8g32_pf_swiglu(q, m, W, dx, kk, tab, db, n / 2).wait();
+      q.memcpy(f.data(), db, mn * 2).wait();
+      bool kept = true;
+      for (size_t i = live; i < mn; ++i) kept &= f[i] == 0xffff;
+      expect(kept && std::memcmp(h.data(), f.data(), live * 2) == 0, "w8g32_pf_swiglu == pf_dense + swiglu, bit for bit", n, kk);
+    }
   sycl::free(tab, q);
   // W8A8 prefill against the host's sums over the same activation codes and scales
   auto *aq = sycl::aligned_alloc_device<int8_t>(4096, mk, q);
