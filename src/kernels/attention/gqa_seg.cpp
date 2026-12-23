@@ -91,6 +91,7 @@ sycl::event gqa_attn_seg_xl(sycl::queue &q, const GqaShape &s, int rows, const G
   XEN_SEG(8, 2, 128)
   XEN_SEG(8, 4, 128)
   XEN_SEG(8, 8, 128)
+  XEN_SEG(16, 4, 128)  // arch muse (32 q / 2 kv heads x 128)
 #undef XEN_SEG
   throw std::invalid_argument("gqa_attn_seg_xl: groups of 1 / 2 / 4 / 8 rows (grp 6, grp 7 at head_dim 128) or 1 / 2 / 4 (grp 12)");
 }

@@ -192,6 +192,10 @@ sycl::event attn_seg(sycl::queue &q, const GqaShape &s, int rows, const GqaCache
   constexpr int HPI = (NH + kI - 1) / kI;                                      // heads an item owns (sums, softmax)
   constexpr int kHC = seg_hc(NH);                                              // heads per pass of the final tq sum
   static_assert(NH % kHC == 0 && NH <= 64, "at most 64 q heads per work-group");
+  // arch muse at 4 rows (64 heads): o alone is half the 256-GRF file, so q stays in memory and q.k / P.V walk
+  // blocks of 8 heads, one block's operands live at a time; per head the same DPAS calls in the same order (the same bits)
+  constexpr bool kBlk8 = G == 16 && RM == 4;
+  static_assert(!kBlk8 || (D == 128 && QK == 0 && LO && !V4 && !Sel && !TR && Lib == 1), "64 q heads: head_dim 128, exact numerics, dense walk, 256 GRF");
   constexpr int kSpN = kTQ * kDQ * NH * 16;  // score partials [tq][dq][NH][16]
   constexpr int kRedN = kI * kHC * kDW;      // final sum [item][kHC][64]
   constexpr int kAOff = 0, kAN = kSpN > kRedN ? kSpN : kRedN;
@@ -323,11 +327,13 @@ sycl::event attn_seg(sycl::queue &q, const GqaShape &s, int rows, const GqaCache
     const int lo_g = win > 0 ? lot[0] : 0;  // the group's lowest token (its first row's)
     auto so = [](int f) SYCL_ESIMD_FUNCTION { return static_cast<uint32_t>(f * 4); };
     // q of every row's heads for this item's 64 dims: [chunk][NH][16]
-    esimd::simd<bf16, QK ? 16 : kDc * NH * 16> qa;
+    esimd::simd<bf16, QK || kBlk8 ? 16 : kDc * NH * 16> qa;
     // QK > 0: s8 codes [call][NH][32 dims] (hi; QK 2: lo beside), the head's scale s_q x the q.k factor per owned head
     esimd::simd<int8_t, QK ? kC8 * NH * 32 : 32> qa8, ql8;
     float qsc[HPI];
-    if constexpr (QK == 0) {
+    if constexpr (kBlk8) {
+      // q_block() reads q at each tile
+    } else if constexpr (QK == 0) {
 #pragma unroll
       for (int p = 0; p < RM; ++p) {
         const int r = r_lo + p < r_hi ? r_lo + p : r_lo;  // dead rows: any finite q
@@ -385,6 +391,18 @@ sycl::event attn_seg(sycl::queue &q, const GqaShape &s, int rows, const GqaCache
       }
       esimd::barrier();  // the amax words are read before the loop's partials reuse the SLM
     }
+    // kBlk8: q of heads [8 b, 8 b + 8) of the group for this item's 32 dims: [chunk][8][16]
+    auto q_block = [&](int b) SYCL_ESIMD_FUNCTION {
+      const int p = b * 8 / G, r = r_lo + p < r_hi ? r_lo + p : r_lo;  // dead rows: any finite q
+      esimd::simd<bf16, 256> qv;
+#pragma unroll
+      for (int h = 0; h < 8; ++h) {
+        esimd::simd<bf16, 32> v = esimd::block_load<bf16, 32>(qb + (static_cast<size_t>(r) * hq + kvh * G + b * 8 % G + h) * kD + dq * 32);
+        qv.template select<16, 1>(h * 16) = v.template select<16, 1>(0);
+        qv.template select<16, 1>(128 + h * 16) = v.template select<16, 1>(16);
+      }
+      return qv;
+    };
     // this item's 16 tokens x 64 dims of a tile as bf16, chunk dc = [16 tokens][16 dims] at dc * 256
     auto load_tile = [&](const uint8_t *base) SYCL_ESIMD_FUNCTION {
       esimd::simd<bf16, kTW * kDW> out;
@@ -547,8 +565,25 @@ sycl::event attn_seg(sycl::queue &q, const GqaShape &s, int rows, const GqaCache
       // ---- q.k partials over this item's 64 dims: [NH][16 tokens] ----
       esimd::simd<bf16, kTW * kDW> vt;
       if (mine) {
-        esimd::simd<float, NH * 16> spd(0.f);
-        if constexpr (QK == 0) {
+        esimd::simd<float, kBlk8 ? 16 : NH * 16> spd(0.f);
+        if constexpr (kBlk8) {
+          esimd::simd<bf16, 512> bk;
+          {
+            esimd::simd<bf16, kTW * kDW> kt = load_tile(kp + slot * kD * kEB);
+            vt = load_tile(vp + slot * kD * kEB);
+            bk.template select<256, 1>(0) = seg_k_operand(kt.template select<256, 1>(0));
+            bk.template select<256, 1>(256) = seg_k_operand(kt.template select<256, 1>(256));
+          }
+#pragma unroll
+          for (int b = 0; b < NH / 8; ++b) {
+            esimd::simd<bf16, 256> qv = q_block(b);
+            esimd::simd<float, 128> sp(0.f);
+            dpas_rows<8, 256>(sp, bk.template select<256, 1>(0).read(), qv, 0);
+            dpas_rows<8, 256>(sp, bk.template select<256, 1>(256).read(), qv, 128);
+#pragma unroll
+            for (int c = 0; c < 4; ++c) esimd::slm_block_store<float, 32>(so(kAOff + ((tq * kDQ + dq) * NH + b * 8) * 16 + c * 32), sp.template select<32, 1>(c * 32));
+          }
+        } else if constexpr (QK == 0) {
           esimd::simd<bf16, kTW * kDW> kt;
           // TR: a side work-group's quarter that holds lanes of its row's path is built row by row from the lanes' slots
           // (lane_slots; a lane off the path reads its own slot: the bytes load_tile gives it), each table's 16 row loads
@@ -731,7 +766,7 @@ sycl::event attn_seg(sycl::queue &q, const GqaShape &s, int rows, const GqaCache
           spd = si.template bit_cast_view<float>();  // int32 bits through SLM: the quarters summed exactly
         }
 #pragma unroll
-        for (int b = 0; b < NH / 2; ++b)
+        for (int b = 0; b < (kBlk8 ? 0 : NH / 2); ++b)
           esimd::slm_block_store<float, 32>(so(kAOff + (tq * kDQ + dq) * NH * 16 + b * 32), spd.template select<32, 1>(b * 32));
         if constexpr (NH % 2)  // odd NH (grp 7 at one row): the last head's 16 partials
           esimd::slm_block_store<float, 16>(so(kAOff + (tq * kDQ + dq) * NH * 16 + (NH - 1) * 16), spd.template select<16, 1>((NH - 1) * 16));
@@ -857,7 +892,33 @@ sycl::event attn_seg(sycl::queue &q, const GqaShape &s, int rows, const GqaCache
         }
       }
       // ---- P . V over this item's 16 tokens for its 64 dims ----
-      if (mine) {
+      if constexpr (kBlk8) {
+        if (mine) {
+          const int live = nt - tq * kTW;
+          esimd::simd<bf16, 512> bv;
+#pragma unroll
+          for (int dc = 0; dc < 2; ++dc) {
+            esimd::simd<bf16, 256> v = vt.template select<256, 1>(dc * 256);
+            if constexpr (!I8) v.merge(esimd::simd<bf16, 256>(0.f), (rowi >= live) | (rowi < lo_g - t0 - tq * kTW));  // unwritten slots may hold NaN bits
+            bv.template select<256, 1>(dc * 256) = seg_v_operand(v);
+          }
+#pragma unroll
+          for (int b = 0; b < NH / 8; ++b) {
+            esimd::simd<float, 128> pw;
+#pragma unroll
+            for (int h = 0; h < 8; ++h) pw.template select<16, 1>(h * 16) = esimd::slm_block_load<float, 16>(so(kPvOff + (b * 8 + h) * kTile + tq * kTW));
+            esimd::simd<bf16, 128> ph = pw;
+            esimd::simd<bf16, 128> pl = pw - esimd::simd<float, 128>(ph);
+#pragma unroll
+            for (int dc = 0; dc < 2; ++dc) {
+              esimd::simd<float, 128> oc = oa.template select<128, 1>((dc * NH + b * 8) * 16);
+              dpas_rows<8, 128>(oc, bv.template select<256, 1>(dc * 256).read(), ph, 0);
+              dpas_rows<8, 128>(oc, bv.template select<256, 1>(dc * 256).read(), pl, 0);
+              oa.template select<128, 1>((dc * NH + b * 8) * 16) = oc;
+            }
+          }
+        }
+      } else if (mine) {
         esimd::simd<float, NH * 16> pw;
 #pragma unroll
         for (int h = 0; h < NH; ++h) pw.template select<16, 1>(h * 16) = esimd::slm_block_load<float, 16>(so(kPvOff + h * kTile + tq * kTW));

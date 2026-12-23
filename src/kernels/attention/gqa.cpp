@@ -817,7 +817,7 @@ sycl::event attn_seg128(sycl::queue &q, const GqaShape &s, int rows, const GqaCa
   XEN_SEG(8, 2, 128)
   XEN_SEG(8, 4, 128)
   XEN_SEG(8, 8, 128)
-  XEN_SEG(16, 1, 128)  // arch muse: 16 q heads per group, as (8, 2, 128); wider groups are not built (registers)
+  XEN_SEG(16, 1, 128)  // arch muse: 16 q heads per group, as (8, 2, 128); 4 rows: gqa_seg.cpp (256 GRF)
 #undef XEN_SEG
   throw std::invalid_argument("gqa_decode: attention groups of 1 / 2 / 4 / 8 rows (grp 6, grp 7 / 8 at head_dim 128), 1 / 2 / 4 (grp 12) or 1 (grp 16 at head_dim 128)");
 }
@@ -874,7 +874,11 @@ GqaGroup gqa_attn_group(const GqaShape &s, int seg, int pos_bound) {
     if (seg <= 1 || (s.window > 0 && seg <= 4)) return {1, 128};
     return {2, 128};
   }
-  if (s.head_dim == 128 && s.grp() == 16) return {1, 128};  // muse: one row = 16 q heads per group (flint's 2-row size), no spill
+  if (s.head_dim == 128 && s.grp() == 16) {
+    // muse: one row = 16 q heads (flint's 2-row size) at 128 GRF; a verify segment from 8K reads each K / V tile once per 4 rows
+    if (seg >= 4 && pos_bound >= 8192) return {4, 256};
+    return {1, 128};
+  }
   if (s.head_dim == 128) {  // llama (grp 7): o is half the size of qwen35's at the same rows
     if (seg <= 1) return {1, pos_bound >= 32768 ? 256 : 128};
     if (seg <= 2) return {2, 256};
