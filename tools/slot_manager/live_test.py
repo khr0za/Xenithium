@@ -25,6 +25,7 @@ ap.add_argument("--other", help="idle: a second computer that also asks for an a
 ap.add_argument("--wait", type=int, default=0, help="seconds to wait for gpu.lock. The 10 minutes start when the step gets it")
 ap.add_argument("--hold", type=int, default=600, help="seconds that the step may hold gpu.lock")
 ap.add_argument("--reserve", help="context: this memory reserve in GiB in place of the model's --reserve")
+ap.add_argument("--shared", action="store_true", help="take gpu.lock as a shared lock, next to another holder of a shared lock on other cards")
 A = ap.parse_args()
 if A.step == "context" and len(A.rest) != 2:
     ap.error("context needs MODEL and N")
@@ -178,7 +179,7 @@ def start(**change):
         "c.update(o); json.dump(c,open(sys.argv[3],'w'))") +
         f" {A.serve}/models.json {shlex.quote(over)} {A.serve}/run-manager/live_models.json")
     PID = ssh(f"cd {A.serve}; : >logs/manager.log; PORT={A.port} setsid nohup "
-              + (f"flock --no-fork -w {A.wait} -E 75 {A.lock} " if ONLY else "")
+              + (f"flock {'-s ' if A.shared else ''}--no-fork -w {A.wait} -E 75 {A.lock} " if ONLY else "")
               + ("" if 2 not in ONLY else f"flock --no-fork -w 300 -E 75 {A.lock4} ") + f"timeout {A.hold} "
               "./start_manager.sh run-manager/live_models.json >logs/manager.log 2>&1 </dev/null & echo $!")
     print(f"PID {PID} on core5 waits for the lock, {A.wait} s at most", flush=True)
