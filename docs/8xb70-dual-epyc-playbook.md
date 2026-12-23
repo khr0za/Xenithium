@@ -3,7 +3,7 @@
 **Platform:** `8x Intel Arc Pro B70` (`BMG-G31`) + Dual `AMD EPYC 7R13` + `ASRock Rack ROME2D32GM-2T` + `1.0 TiB` DDR4-2933
 **Engine:** Blueshift (named Dec 23, 2026, merge `2b5e92bc` in `prod-8xb70-unified`). The build program is `build/blueshift-server`. The repository stays `khr0za/Xenithium`. `XEN_...` settings, `libxenithium_...` libraries and old paths keep their names, and `build/xenithium-*` are links (copy them with `cp -L`)
 **Repository history:** `origin/v6-pass1` through `origin/v6-pass28-*` hold the DeepSeek work. The newest tested DeepSeek build of those is `6500f3eb` (Wave 8). Sections that name `529753fe` or `e459a226` describe the state before Wave 2c
-**Snapshot date:** Dec 23, 2026, 7:14 AM EST (`2026-12-23T12:14:00Z`). Sections 5.7 to 5.10 have the results of the three smaller models, training, long context and the API service. The Wave 8 items in 7.1 stay open
+**Snapshot date:** Dec 23, 2026, 8:03 AM EST (`2026-12-23T13:03:00Z`). Sections 5.7 to 5.10 have the results of the three smaller models, training, long context and the API service. The Wave 8 items in 7.1 stay open
 **Audience:** Any human or agent building or optimizing an LLM inference engine on this hardware stack, including `Qwen4-35B-A3B` and `Ember 1.1` / `Muse-Glimmer-1.5`
 
 **Measurement tags used across this document:**
@@ -585,7 +585,19 @@ A sleeping port loses the L1 write when it wakes, so wake the card first. An unl
 - Layer split over the cards: `6,9,9,9,9,8,8,6`. All `851` weight tensors changed. No GPU fault. Average power `104` to `130 W` for each card.
 - Memory: peak `28.7 GiB` of `31.89 GiB` on a card at `m=32`. `m=64` was not run. Set the recompute level of each card by its free VRAM.
 - System RAM limit: about `38B` parameters with full `FP32` AdamW (`calculated`). The real Qwen4-35B-A3B has `56.83B` (`36.35B` plus a `20.48B` n-gram table).
-- **Qwen4-35B-A3B:** its `8`-card value is not final. Do not quote one.
+
+**Qwen4-35B-A3B, full-weight training** (complete model with the hyper-connection). `BF16` weights and gradients are on the cards. The optimizer is in system RAM. Each step has `128K` random tokens, at `150 W` for each card.
+
+| Run | `tok/s` | Status |
+|---|---:|---|
+| Half of the layers on `4` cards, n-gram table frozen | `1,474` | `measured` |
+| Half of the layers on `4` cards, n-gram table trained (only the used rows) | `1,485` | `measured` |
+| Complete model on `8` cards | about `1,350` | `calculated` from the `4`-card run |
+
+- The `8`-card value is about `8.6` days for `1B` tokens (`calculated`). The measurement is at 3:00 AM EST on Dec 24.
+- `5` layers on each card. Peak memory `29.2 GiB` on a card. No GPU fault. Training of the table costs no measurable speed.
+- A `4`-card value has only half of the model. Do not compare it with the `8`-card value of the 27B.
+
 - Part of the model only (`1` card): Qwen3.8 `8` of `64` layers `1,561` to `1,936 tok/s`. Qwen4 `5` of `40` layers `2,414 tok/s` with experts in groups (the standard expert loop: `323` on `6` layers).
 - `BF16` matmul reaches `80` to `83 TFLOPS` at about `1,250 MHz` (data sheet `183.5`). CPU AdamW does `2.42` and `1.55` billion parameters per second on the two sockets. Card to RAM `8.2 GB/s`, RAM to card `14.4 GB/s`.
 - PyTorch SYCL extension (`icpx 2026.2`, `torch 2.15+xpu`): use `C++20`, give each kernel a name, and set `-fsycl-range-rounding=disable`.
@@ -737,7 +749,7 @@ Published `1017` evaluations (`unsloth/DeepSeek-V4.1-Flash-1214-GGUF`, `wiki1100
 | Muse MLP double read fix (`d57cc713`) | In the merge, not measured alone | Measure `8` and `16` streams |
 | Faster `BF16` / `INT8` matmul body | Bench only | Put it in the engine, then check KLD |
 | Idle power with ASPM L1 | Speed check passed. The low state does not hold, so it is not installed | Find why the cards wake after an unload |
-| Training, Qwen4-35B-A3B | The `8`-card value is not final | Wait for the measurement |
+| Training, Qwen4-35B-A3B | The `8`-card value is `calculated` | Measure it at 3:00 AM EST on Dec 24 |
 
 ### 7.2 Handoff Notes for Upcoming `Qwen4-35B-A3B` and `Ember 1.1` Sessions
 
