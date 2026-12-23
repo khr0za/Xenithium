@@ -147,6 +147,11 @@ class HoldsTest(unittest.TestCase):
     def do(self, h, step, **more):
         return self.call("POST", f"/manager/holds/{h['id']}/{step}", {"secret": h["secret"], **more})
 
+    def load_quietly_used(self, model):
+        """A model that only an agent used, so that a hold can have its cards."""
+        self.assertEqual(self.chat(model, priority="agent")[0], 200)
+        self.until(lambda: not self.m.replicas[0].inflight)
+
     def becomes(self, h, state, limit=8):
         self.until(lambda: self.get(h)["state"] == state, limit)
         return self.get(h)
@@ -329,6 +334,57 @@ class HoldsTest(unittest.TestCase):
         self.assertEqual(self.do(h, "release")[1]["why"], "cancelled")
         self.assertEqual((self.m.on_slot(0).give_up, self.m.holds.promised), (False, set()))
         self.assertEqual(self.chat("a", priority="agent")[1]["cards"], "0,1")
+
+    def slow_stop(self, seconds=1):
+        stop = self.m.finish_stop
+        self.m.finish_stop = lambda r: (time.sleep(seconds), stop(r))
+
+    def test_a_program_takes_the_card_while_the_model_leaves(self):
+        self.load_quietly_used("a")
+        self.slow_stop()
+        h = self.ask([0, 1], want="queued")
+        p = self.process("sleep", "60")
+        self.programs = {0: {p.pid}}
+        self.until(lambda: self.slots()[0] != "a")
+        self.until(lambda: "without a hold" in (self.get(h)["detail"] or ""))
+        self.assertEqual(self.get(h)["state"], "queued")
+        self.programs = {}
+        self.becomes(h, "active")
+
+    def test_a_chat_goes_before_a_hold_whose_model_still_leaves(self):
+        self.load_quietly_used("a")
+        for s in (1, 2, 3):
+            self.script(s)
+        self.slow_stop()
+        h = self.ask([0, 1], want="queued", yield_to_chats=True)
+        status, _ = self.chat("b")
+        self.assertEqual((status, self.slots()[0], self.get(h)["state"]), (200, "b", "queued"))
+
+    def test_a_hold_keeps_its_place_on_half_a_slot(self):
+        other = self.ask([1], want="active")
+        self.assertEqual(self.chat("a", priority="agent")[0], 200)
+        there = self.slots().index("a")
+        self.slow_stop()
+        h = self.ask([0, 2 * there], want="queued")
+        self.do(other, "release")
+        self.assertIn(0, self.m.claims)  # So no chat loads a model there now.
+        self.becomes(h, "active")
+        self.assertEqual(self.m.claims, {})
+
+    def test_a_load_for_other_cards_leaves_a_hold_alone(self):
+        self.script(0)
+        h = self.ask([4, 5], want="active", yield_to_chats=True)
+        self.call("POST", "/manager/load", {"model": "a", "slot": 0, "wait_for_cards": True})
+        time.sleep(0.6)
+        self.assertIsNone(self.get(h)["handoff"])
+        self.ask([6, 7], want="active", yield_to_chats=True)  # It also blocks no hold on free cards.
+        self.call("POST", "/manager/cancel", {"model": "a"})
+
+    def test_an_error_at_the_start_of_a_hold(self):
+        with mock.patch.object(holds.os, "open", side_effect=PermissionError):
+            h = self.ask([0, 1], want="queued")
+        self.assertIn("PermissionError", h["detail"])
+        self.becomes(h, "active")
 
     def test_a_load_that_waits_is_a_request_for_the_cards(self):
         a = self.ask([0, 1], "active")
