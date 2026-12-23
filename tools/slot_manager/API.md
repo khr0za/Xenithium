@@ -37,17 +37,34 @@ One entry for each variant. The site can group them by `root`.
   "root": "qwen4-35b", "name": "Qwen4-35B-A3B", "variant": "fp8-bf16", "default": true, "aliases": ["qwen4"],
   "weight_quant": "FP8", "kv_format": "bf16",
   "context": 479232, "context_max": 479232, "context_note": null, "max_model_len": 479232, "drafter": true,
-  "cards_needed": 2, "slots_needed": 1, "images": false,
+  "cards_needed": 2, "slots_needed": 1, "images": false, "tools": true, "abliterated": false, "kv_store": true,
   "kld": {"value": 0.0185, "unit": "nats per token", "note": "code 0.004, prose 0.039"},
   "speed": {"unit": "tokens/s", "streams": {"1": 261, "4": 529, "8": 608, "16": 690}, "normal_chat": 235, "prompt": 8850, "note": null},
   "long_chats": {"tokens_each": 400000, "count": 2, "note": null}, "kv_limit_tokens": 819200,
   "available": true, "unavailable_reason": null, "loads_on_request": true,
-  "state": "loading",
+  "state": "loading", "load_state": "loading",
   "progress": {"stage": "loading", "percent": 42, "elapsed_s": 11, "left_s": 16, "detail": null},
   "slots": [0], "running": 0, "waiting": 1, "last_error": null
 }]}
 ```
 
+**Facts for a program that chooses a model**, all in this list:
+
+| fact | field |
+|---|---|
+| takes images | `images` |
+| takes tools (`tools` in a chat request) | `tools`. `false` also means "not tested" |
+| abliterated: its refusals are removed | `abliterated`. True for Muse: its folder is `Muse-Glimmer-1.5-30B-Uncensored`, and its model card has the tag `abliterated` |
+| keeps chats after an unload | `kv_store`. `keep_days` of `GET /manager/sessions` says how long |
+| context in tokens | `context_max`, and `context` of the loaded copy |
+| formats | `weight_quant`, `kv_format` |
+| tokens per second with one stream | `speed.streams["1"]`, and `speed.normal_chat` for an everyday question |
+| can answer now | `load_state` |
+
+- `load_state` says what a new agent request gets: `loaded`, `loading`, `free_to_load` (it can load at once: a slot is free, or a model that no person uses makes room), `waits` (no cards at the moment), `unavailable`.
+  A chat of a person can get cards more often than this field says (see "Chats and agents").
+- **Images are off for all models now.** The engine loads the image encoder only with `XEN_VISION=1`, and the default is 0. The encoder takes about 1.1 GiB of each card: from the KV memory of Qwen3.8, and from the experts of Qwen4 on the cards.
+  To turn them on: set `"XEN_VISION": "1"` in `env` and `"images": true` for a variant in `models.json`, then measure its speed, its KLD and its KV limit again, because each of them can change. Qwen3.8 has an encoder in this engine. For Muse, the engine does not load the encoder of the model, so it needs an engine change. For Qwen4, nobody tested it here.
 - `state`: `unloaded`, `loading`, `ready` (loaded), `stopping`. With two copies, the best state wins.
 - `progress` is `null` except in `loading`. `stage`: `waiting_for_cards` (a load with `wait_for_cards` waits for another program; `detail` has the cause), `waiting` (running requests must end first), `unloading` (another model leaves the cards), `loading`.
   `percent` and `left_s` come from the time that the last load of this variant took, so they are estimates. `percent` stays at 99 or less until the model is ready. In `waiting` and `unloading`, `left_s` is `null` and `detail` says what the load waits for.
@@ -164,7 +181,27 @@ All options that a request or a load can set. `?model=<id>` gives only the optio
 - `default: null` means that the server sets nothing, for example no seed.
 - Without `?model=`, an option can have `defaults`, one value for each model name, and `models`, the only model names that take it.
 
+## Chats and agents
+
+A chat request has a class: `"priority": "chat"` (the default, a person) or `"priority": "agent"` (a program), in the body or in the header `X-Priority`. A program must send `agent`. Chats go first:
+
+1. An agent request loads its model on a free slot, or in place of a model that no person used in the last 15 minutes. A chat and a `POST /manager/load` count as a person.
+2. An agent request that waits never makes `api_waits.sh` give 0, so no test stops for it. Agents also start no second copy of a model.
+3. In each queue, chats are before agents. Agents get at most 12 streams of one copy, and at most 75% of its KV memory. One agent request alone can use more.
+4. If a chat needs cards, and a slot has only requests of agents: no new agent request starts there, and the running ones get 60 seconds. Then they end with the error below, and the model of the chat loads.
+   The same 60 seconds count for agents when a person unloads or replaces a model.
+5. An agent request that waits longer than 10 minutes ends with the same error.
+
+The error is **503 `try_again`**, with the header `Retry-After`: `{"error": {"message": "...", "type": "try_again", "code": 503, "retry_after": 60}}`. In a stream that already started, it is the last event: `data: {"error": {...}}`, and no `[DONE]` follows.
+Send the same request again after that many seconds.
+
+The numbers are in `agents` in `models.json`: `chat_minutes`, `streams`, `kv_share`, `end_s`, `wait_minutes`.
+
+When the KV store is full, the chats of agents go first. The engine does this, and it needs the release after `fb30b631`. Until then, the oldest chat goes first.
+
 ## POST /v1/chat/completions
+
+**Images:** OpenAI's form, `{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}` as a part of `content`. A model with `images: false` answers 400 `images_not_supported`.
 
 OpenAI's call, streamed or not. `/v1/completions` works too. Send `"stream": true` and `"stream_options": {"include_usage": true}`.
 The keys from `/manager/options` are extra fields. One is not OpenAI's: `"thinking": true | false` turns the model's thinking on or off.
@@ -230,6 +267,7 @@ The queue is fair between sessions: a session with many requests cannot hold bac
 |---|---|---|
 | 400 | `invalid_request_error` | a bad field or body |
 | 400 | `unknown_model` | no such model |
+| 400 | `images_not_supported` | this model takes only text |
 | 401 | `authentication_error` | no key, or a wrong key |
 | 404 | `not_found` | no such call or session |
 | 409 | `confirm_needed` | see `must_unload` |
@@ -241,6 +279,7 @@ The queue is fair between sessions: a session with many requests cannot hold bac
 | 503 | `gpus_locked` | a benchmark holds the cards |
 | 503 | `model_not_available` | the model is not installed yet |
 | 503 | `stopping` | the server stops |
+| 503 | `try_again` | only for agents: no room, or a chat needed the cards. See `retry_after` |
 | 504 | `timeout` | a load or an answer took too long |
 
 ## Other calls
@@ -268,6 +307,7 @@ The manager writes one line for each event to the journal of its service: `journ
 |---|---|
 | `id` | the `X-Request-Id` of the client, else a new one |
 | `model` | the variant. In a refused request, the name that the client sent, with only the characters `A-Z a-z 0-9 . _ : @ / -` and at most 80 of them |
+| `priority` | `chat` or `agent` |
 | `session` | the first 12 hex characters of the SHA-256 of `session_id` |
 | `slot`, `streams` | the slot, and the requests that run on this copy at the start, with this one |
 | `status` | the HTTP status. A stream that failed after its start has the status of the error, or 200 if the engine stopped it |
@@ -288,6 +328,7 @@ The manager passes `session_id` in the request body to the engine, unchanged, an
 
 - `GET /xenithium/v1/sessions`: `{"sessions": [{"id", "tokens", "bytes", "level", "last_used_at_ms", "expires_at_ms", ...}]}`, all sessions of this model that the engine can continue, from any slot.
 - `DELETE /xenithium/v1/sessions/<id>`: 200, or 404 if it has no such session. The manager sends it to each loaded copy.
+- `session_class` in the request body, `chat` or `agent`, for the KV store. An engine that does not know it ignores it.
 - `GET /xenithium/v1/status`: `kv.full_speed_tokens`, the limit for the queue. Without it, the manager uses `kv_limit_tokens` of `models.json`.
 
 The store itself is `docs/kv-store.md` in the engine's branch. The manager turns it on with `kv_store_dir` in `models.json` (the folder) and `kv_store_disk_gib` (its limit; then the chat that was used least recently goes first), for each variant with `"kv_store": true`. The model list shows `kv_store`. It is on for all variants of Qwen4, Muse and Qwen3.8.

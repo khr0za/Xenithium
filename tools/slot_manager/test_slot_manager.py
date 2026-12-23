@@ -829,7 +829,7 @@ class SlotManagerTest(unittest.TestCase):
     def test_class_and_images_of_a_request(self):
         for more, want in (({}, "chat"), ({"priority": "chat"}, "chat"), ({"priority": "agent"}, "agent")):
             status, data = self.chat("a", **more)
-            self.assertEqual((status, data["request"]["priority"]), (200, want))
+            self.assertEqual((status, data["request"]["session_class"], "priority" in data["request"]), (200, want, False))
         self.assertEqual(self.chat("a", priority="high")[0], 400)
         image = [{"role": "user", "content": [{"type": "text", "text": "What is this?"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}]
         status, data = self.call("POST", "/v1/chat/completions", {"model": "a", "messages": image})

@@ -202,14 +202,14 @@ class ManagedHandler(Handler):
         if session:
             req["session_id"] = session
         agent = self.is_agent(req)
-        req["priority"] = "agent" if agent else "chat"  # For the KV store of the engine.
+        req["session_class"] = "agent" if agent else "chat"  # For the KV store of the engine: when it is full, the chats of agents go first.
         self.check_images(req, m.specs[model])
         self.set_thinking(req, m.specs[model])
         limits = [n for k in ("max_tokens", "max_completion_tokens") if type(n := req.get(k)) is int and n > 0]
         tokens = len(body) // BYTES_PER_TOKEN + min([ANSWER_TOKENS, *limits])
         user = session or session_key(self.headers, body)
         self.stream, self.streaming = req.get("stream") is True, False
-        self.note = {"id": self.request_id, "model": model, "priority": req["priority"], "session": hashlib.sha256(session.encode()).hexdigest()[:12] if session else None,
+        self.note = {"id": self.request_id, "model": model, "priority": req["session_class"], "session": hashlib.sha256(session.encode()).hexdigest()[:12] if session else None,
                      "slot": None, "streams": None, "status": None, "wait_ms": None}
         t = None
         try:
