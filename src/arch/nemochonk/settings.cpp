@@ -23,7 +23,7 @@ settings::Profile settings_profile(const model::ModelConfig *cfg) {
   }
   p.has = {settings::Capability::drafter_switch, settings::Capability::two_stage_head};
   // Keys whose capability (dense_runtime_cards, step_graphs, expert_tiering, ...) would also claim settings it has not.
-  p.reads = {"XEN_TP", "XEN_GRAPHS", "XEN_WIRE", "XEN_GDN_W4", "XEN_LM_HEAD", "XEN_HOT"};
+  p.reads = {"XEN_TP", "XEN_GRAPHS", "XEN_WIRE", "XEN_GDN_W4", "XEN_LM_HEAD", "XEN_HOT", "XEN_VISION", "XEN_VISION_MAX_PIXELS", "XEN_MEDIA_URLS"};
   // Values the runtime has no path for are refused, never replaced by one it has.
   p.narrow = {
       {.key = "XEN_TP", .without = {"1"}, .why = "nemochonk runs on two or four cards"},

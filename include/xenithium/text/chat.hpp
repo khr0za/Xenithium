@@ -117,6 +117,9 @@ class ChatFormat {
     (void)kwargs;
     return thinking_with_effort(enable_thinking, reasoning_effort);
   }
+  // Does the model write the opening token of its reasoning itself (thinking_of is false: the prompt does not open it)? Then a
+  // constrained answer may begin with the reasoning.
+  virtual bool opens_thinking() const { return false; }
   virtual std::unique_ptr<OutputParser> parser(bool thinking, bool tools) const = 0;
   // Same, given the request's `tools` array (nullptr = the request has none). Prefer this one:
   // each parsed argument is coerced to the type its parameter schema declares

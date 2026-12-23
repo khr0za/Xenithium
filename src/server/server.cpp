@@ -705,6 +705,7 @@ struct Server::Impl final : core::EventSink {
     for (const char* m : {"<think>", "</think>", "<tool_call>", "</tool_call>", "<|message_model|>", "<|content_thinking|>", "<|content_text|>",
                           "<|end_message|>", "<|start|>", "<|message|>", "<|eom|>", "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "[CALL_ID]"})
       if (const int32_t id = tok.token_id(m); id >= 0 && tok.is_special(id)) parser_markup.push_back(id);
+    tool_call = tok.token_id("[TOOL_CALLS]"), tool_args = tok.token_id("[ARGS]");
     im_start = tok.token_id("<|im_start|>");
     if (im_start < 0) im_start = tok.token_id("<|assistant|>");  // role-marker templates (flint): the generation prompt's header
   }
@@ -714,25 +715,44 @@ struct Server::Impl final : core::EventSink {
   std::shared_ptr<const text::ConstraintVocab> cvocab;
   std::unordered_map<std::string, std::shared_ptr<const core::ConstraintSpec>> specs;
   int32_t think_end = -1, think_begin = -1;
+  int32_t tool_call = -1, tool_args = -1;  // [TOOL_CALLS]name[ARGS]{json}: the arguments follow the tool's schema
   std::vector<int32_t> parser_markup;  // special tokens a chat output parser reads as text (Detokenizer::keep_special)
   int32_t im_start = -1;  // a chat prompt's last message header (<|im_start|>, flint: <|assistant|>) = the prefix cache's mark
   core::Histogram prepare_hist;  // loop thread only
 
   std::mutex spec_mu;  // cvocab and specs: the prepare threads share them
   core::PrefixAnchorCache prefix_anchors;  // byte-level BPE respelling for stable prefix-cache hits
-  std::shared_ptr<const core::ConstraintSpec> constraint_for(const Value& schema, bool raw, int32_t start_after, std::string& err) {
+  std::shared_ptr<const core::ConstraintSpec> constraint_for(const Value& schema, bool raw, int32_t start_after, std::string& err, bool any_order = false, int32_t opener = -1) {
     std::lock_guard<std::mutex> lk(spec_mu);
     if (!cvocab) {
       const int64_t v = cfg.vocab > 0 ? cfg.vocab : tok.vocab_size();
       cvocab = text::ConstraintVocab::build(tok, v, cfg.eos_ids);
     }
-    std::string key = (raw ? "c" : "s") + std::to_string(start_after) + ":" + json::dump(schema);
+    std::string key = (raw ? "c" : any_order ? "a" : "s") + std::to_string(start_after) + (opener < 0 ? ":" : "o:") + json::dump(schema);
     if (const auto it = specs.find(key); it != specs.end()) return it->second;
-    auto spec = text::compile_json_constraint(schema, raw, cvocab, start_after, err);
+    auto spec = text::compile_json_constraint(schema, raw, cvocab, start_after, err, any_order, opener);
     if (!spec) return nullptr;
     if (specs.size() >= 64) specs.clear();
     specs.emplace(std::move(key), spec);
     return spec;
+  }
+
+  // The constraint of a chat with tools (tool_calls_constraint). A schema that the grammar cannot express: any JSON object.
+  std::shared_ptr<const core::ConstraintSpec> tool_constraint(const Value& tools) {
+    std::string err;
+    Value object = Value::object();
+    object.set("type", Value::string("object"));
+    const auto any = constraint_for(object, false, -1, err);
+    text::ToolArgs specs_of;
+    for (const Value& t : tools.arr) {
+      const Value* f = t.get_object("function");
+      const std::string* name = f ? f->get_string("name") : nullptr;
+      const Value* params = f ? f->get_object("parameters") : nullptr;
+      if (!name || !params) continue;
+      auto spec = constraint_for(*params, false, -1, err, true);
+      specs_of.emplace(*name, spec ? std::move(spec) : any);
+    }
+    return text::tool_calls_constraint(std::move(specs_of), any, cvocab, tool_call, tool_args);
   }
 
   ~Impl() override {
@@ -2666,9 +2686,12 @@ struct Server::Impl final : core::EventSink {
     if (constrained) {  // a thinking chat is constrained after its reasoning ends (</think>)
       std::string cerr;
       const Value& s = raw_choice ? *constraint_schema.get("enum") : constraint_schema;
-      sp.constraint = constraint_for(s, raw_choice, chat && thinking ? think_end : -1, cerr);
+      const bool opens = chat && !thinking && think_begin >= 0 && think_end >= 0 && chat_fmt->opens_thinking();
+      sp.constraint = constraint_for(s, raw_choice, chat && (thinking || opens) ? think_end : -1, cerr, false, opens ? think_begin : -1);
       if (!sp.constraint)
         return send_error({400, "structured output: " + cerr, "BadRequestError", raw_choice ? "guided_choice" : "response_format"});
+    } else if (tools_on && !no_tool_parse && tool_call >= 0 && tool_args >= 0) {
+      sp.constraint = tool_constraint(tools_val);
     }
     bool& echo = p.echo;
     bool& token_ids = p.token_ids;
