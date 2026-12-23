@@ -14,6 +14,8 @@ import time
 import unittest
 
 import dp4_router
+import slot_manager
+from manager_http import managed_handler
 from slot_manager import Manager
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -30,14 +32,17 @@ class SlotManagerTest(unittest.TestCase):
     def boot(self, idle_minutes=15, tmp=None, config_extra=(), **env):
         self.tmp = tmp or tempfile.mkdtemp()
         SlotManagerTest.base_port += 10
-        spec = lambda **k: {**SMALL, "env": env, **k}
+        env = {"MOCK_KV_TOKENS": "1000000", "MOCK_STORE": os.path.join(self.tmp, "store"), **env}
+        spec = lambda **k: {**SMALL, **k, "env": {**env, **k.get("env", {})}}
+        two = {"weight_quant": "W8", "drafter_off": {"args": ["--drafter", "0"]}, "context": 9000,
+               "variants": {"w8-bf16": {"kv_format": "bf16"}, "w8-int8": {"kv_format": "int8", "args": ["--pool", "7"]}}}
         config = {"server": [sys.executable, os.path.join(HERE, "mock_server.py")], "pin": False,
                   "idle_minutes": idle_minutes, "load_timeout_s": 20, "gpu_lock": os.path.join(self.tmp, "gpu.lock"), "base_port": self.base_port,
-                  "models": {"a": spec(aliases=["Alias-A"]), "b": spec(), "c": spec(), "d": spec(), "e": spec(),
+                  "models": {"a": spec(aliases=["Alias-A"]), "b": spec(), "c": spec(), "d": spec(), "e": spec(), "two": spec(**two),
                              "bad": spec(env={"MOCK_FAIL": "1"}), "big": spec(slots=4),
                              "gone": spec(path="/missing"), "soon": spec(slots=4, unavailable="no pack")}, **dict(config_extra)}
         self.m = Manager(config, os.path.join(self.tmp, "run"))
-        self.server = dp4_router.Server(("127.0.0.1", 0), dp4_router.managed_handler(self.m, KEY))
+        self.server = dp4_router.Server(("127.0.0.1", 0), managed_handler(self.m, KEY))
         threading.Thread(target=self.server.serve_forever, args=(0.05,), daemon=True).start()
 
     def tearDown(self):
@@ -54,19 +59,23 @@ class SlotManagerTest(unittest.TestCase):
         conn.close()
         return resp.status, data
 
-    def chat(self, model, hold_s=0, text="x"):
-        return self.call("POST", "/v1/chat/completions",
-                         {"model": model, "hold_s": hold_s, "messages": [{"role": "user", "content": text}]})
+    def chat(self, model, hold_s=0, text="x", **more):
+        """The answer. On success, with what the mock server got from the manager."""
+        status, data = self.call("POST", "/v1/chat/completions", {"model": model, "hold_s": hold_s, "messages": [{"role": "user", "content": text}], **more})
+        return status, {**data, **data.pop("mock", {})}
 
-    def hold(self, model, hold_s=1.5, text="x"):
+    def hold(self, model, hold_s=1.5, text="x", **more):
         out = []
-        t = threading.Thread(target=lambda: out.append(self.chat(model, hold_s, text)))
+        t = threading.Thread(target=lambda: out.append(self.chat(model, hold_s, text, **more)))
         t.start()
         self.addCleanup(t.join)
         return t, out
 
     def slots(self):
         return [s.get("model") or s["state"] for s in self.call("GET", "/manager/status")[1]["slots"]]
+
+    def model(self, i):
+        return next(d for d in self.call("GET", "/v1/models")[1]["data"] if d["id"] == i)
 
     def until(self, check, limit=8):
         end = time.time() + limit
@@ -101,7 +110,7 @@ class SlotManagerTest(unittest.TestCase):
     def test_listeners_follow_the_addresses(self):
         port, servers = self.base_port + 9, {}
         loopback = {ipaddress.ip_network("127.0.0.0/8")}
-        handler = dp4_router.managed_handler(self.m, KEY)
+        handler = managed_handler(self.m, KEY)
         for want in ({"127.0.0.1", "127.0.0.2"}, {"127.0.0.1", "127.0.0.3"}):
             dp4_router.follow_addresses(servers, port, handler, lambda: (want, loopback))
             for ip in ("127.0.0.1", "127.0.0.2", "127.0.0.3"):
@@ -137,7 +146,7 @@ class SlotManagerTest(unittest.TestCase):
         self.assertEqual(self.chat("e")[0], 200)
         self.assertEqual(sorted(self.slots()), ["a", "c", "d", "e"])
         held = [self.hold(m) for m in "acde"]
-        self.until(lambda: all(self.m.demand[m] for m in "acde"))
+        self.until(lambda: all(self.m.demand(m) for m in "acde"))
         status, data = self.chat("b")
         self.assertEqual((status, data["error"]["type"]), (503, "slots_busy"))
         self.assertEqual(self.call("POST", "/manager/unload", {"model": "a"})[0], 409)
@@ -147,7 +156,7 @@ class SlotManagerTest(unittest.TestCase):
 
     def test_second_pair_above_four_streams(self):
         held = [self.hold("a", 1.5, f"s{i}") for i in range(4)]
-        self.until(lambda: self.m.demand["a"] == 4 and "a" in self.slots())
+        self.until(lambda: self.m.demand("a") == 4 and "a" in self.slots())
         time.sleep(0.6)
         self.assertEqual(self.slots().count("a"), 1)
         held.append(self.hold("a", 1.5, "s4"))
@@ -161,7 +170,7 @@ class SlotManagerTest(unittest.TestCase):
         keep = self.hold("a", 1.5)
         for m in "bc":
             self.hold(m)
-        self.until(lambda: all(self.m.demand[m] == 1 for m in "abc"))
+        self.until(lambda: all(self.m.demand(m) == 1 for m in "abc"))
         self.assertEqual(self.chat("d")[0], 200)
         self.assertEqual(sorted(self.slots()), ["a", "b", "c", "d"])
         keep[0].join()
@@ -170,11 +179,15 @@ class SlotManagerTest(unittest.TestCase):
     def test_big_model_loads_only_on_request_and_drains(self):
         self.assertEqual(self.chat("big")[1]["error"]["type"], "model_not_loaded")
         t, out = self.hold("a", 1.5)
-        self.until(lambda: "a" in self.slots() and sum(self.m.pools["a"].inflight.values()))
+        self.until(lambda: "a" in self.slots() and sum(r.inflight for r in self.m.replicas))
+        status, data = self.call("POST", "/manager/load", {"model": "big"})
+        self.assertEqual((status, data["error"]["type"], data["must_unload"]), (409, "confirm_needed", [{"id": "a", "slots": [0], "running": 1, "waiting": 0}]))
+        self.assertEqual(self.slots()[0], "a")
         got = []
-        loader = threading.Thread(target=lambda: got.append(self.call("POST", "/manager/load", {"model": "big"})))
+        loader = threading.Thread(target=lambda: got.append(self.call("POST", "/manager/load", {"model": "big", "confirm": True})))
         loader.start()
-        self.until(lambda: self.m.draining == "big")
+        self.until(lambda: self.m.claims == dict.fromkeys(range(4), "big"))
+        self.assertEqual(self.model("big")["progress"]["stage"], "waiting")
         self.assertEqual(self.chat("b")[0], 503)
         t.join()
         loader.join()
@@ -204,7 +217,7 @@ class SlotManagerTest(unittest.TestCase):
         self.m.foreign = lambda: {3: [os.getpid(), 2 ** 30]}  # The second PID cannot exist.
         self.assertEqual(self.chat("a")[1]["cards"], "4,5")
         code, answer = self.call("POST", "/manager/load", {"model": "big"})
-        self.assertEqual(code, 409)
+        self.assertEqual(code, 503)
         with open("/proc/self/comm") as f:
             self.assertIn(f"cards held by PID {os.getpid()} ({f.read().strip()}, {os.getcwd()}), {2 ** 30}", json.dumps(answer))
         self.chat("b")
@@ -229,6 +242,165 @@ class SlotManagerTest(unittest.TestCase):
         self.assertEqual(self.m.replicas, [])
         self.assertEqual(self.call("POST", "/manager/load", {"model": "big"})[0], 200)
         self.until(lambda: self.slots() == ["free"] * 4)  # the idle time also unloads a 4-slot model
+
+    def test_variants_and_load_options(self):
+        load = lambda **k: self.call("POST", "/manager/load", {"model": "two", **k})
+        self.assertEqual(load(kv_format="INT8", context=5000, drafter=False)[1]["id"], "two:w8-int8")
+        status, data = self.chat("two", session_id="s1")  # The bare name means the variant that is loaded.
+        self.assertEqual((status, data["served"]), (200, "two:w8-int8"))
+        for part in (["--context", "5000"], ["--kv", "int8"], ["--pool", "7"], ["--drafter", "0"]):
+            self.assertIn(part, [data["args"][i:i + 2] for i in range(len(data["args"]))])
+        m = self.model("two:w8-int8")
+        self.assertEqual((m["state"], m["context"], m["drafter"], m["max_model_len"]), ("ready", 5000, False, 5000))
+        # Another context needs a new start of the same variant. The other variant takes a free slot.
+        status, data = load(kv_format="int8")
+        self.assertEqual((status, data["must_unload"][0]["id"]), (409, "two:w8-int8"))
+        self.assertEqual(load(kv_format="int8", confirm=True)[0], 200)
+        self.assertEqual(self.model("two:w8-int8")["context"], 9000)
+        self.assertEqual(self.chat("two:w8-bf16")[1]["served"], "two:w8-bf16")
+        for bad in ({"kv_format": "int3"}, {"context": 9001}, {"context": 10}, {"slot": 4}, {"slots": 3}, {"drafter": 1}, {"confirm": "yes"}):
+            self.assertEqual(load(**bad)[1]["error"]["type"], "invalid_request_error", bad)
+        self.assertEqual(self.call("POST", "/manager/unload", {"model": "two"})[1]["slots"], [0, 2])  # both variants
+
+    def test_load_on_a_slot_waits_for_the_running_request(self):
+        t, out = self.hold("a", 1.5)
+        self.until(lambda: any(r.inflight for r in self.m.replicas))
+        dry = self.call("POST", "/manager/load", {"model": "b", "slot": 0, "dry_run": True})
+        self.assertEqual((dry[0], dry[1]["must_unload"][0]["id"]), (200, "a"))
+        self.assertEqual(self.call("POST", "/manager/load", {"model": "b", "slot": 0, "confirm": True, "wait": False})[0], 202)
+        self.assertEqual(self.call("GET", "/manager/state")[1]["slots"][0]["state"], "draining")
+        self.assertEqual(self.chat("a")[1]["cards"], "2,3")  # A new request does not wait for the old slot.
+        t.join()
+        self.assertEqual(out[0][0], 200)
+        self.until(lambda: self.model("b")["state"] == "ready")
+        self.assertEqual(self.slots(), ["b", "a", "free", "free"])
+
+    def test_unload_with_confirm(self):
+        t, out = self.hold("a", 1.5)
+        self.until(lambda: any(r.inflight for r in self.m.replicas))
+        self.assertEqual(self.call("POST", "/manager/unload", {"slot": 0})[1]["error"]["type"], "confirm_needed")
+        self.assertEqual(self.call("POST", "/manager/unload", {"slot": 0, "confirm": True})[1], {"result": "unloaded", "slots": [0]})
+        t.join()
+        self.assertEqual((out[0][0], self.slots()), (200, ["free"] * 4))
+        self.assertEqual(self.call("POST", "/manager/unload", {"model": "a"})[1]["result"], "not_loaded")
+
+    def test_failed_load_in_the_background_shows_its_error(self):
+        self.assertEqual(self.call("POST", "/manager/load", {"model": "bad", "wait": False})[0], 202)
+        self.until(lambda: self.model("bad")["last_error"])
+        self.assertIn("exited", self.model("bad")["last_error"]["message"])
+
+    def stream(self, body):
+        """Send a streamed request and return the connection, before its answer."""
+        conn = http.client.HTTPConnection(*self.server.server_address, timeout=40)
+        conn.request("POST", "/v1/chat/completions", json.dumps({"stream": True, **body}), {"Authorization": f"Bearer {KEY}"})
+        self.addCleanup(conn.close)
+        return conn
+
+    def test_queue_is_fair_and_shows_the_place(self):
+        self.tearDown()
+        self.boot(MOCK_KV_TOKENS="100")  # One request with 60 tokens at a time.
+        self.call("POST", "/manager/reserve", {"slots": [1, 2, 3]})
+        ask = lambda sid, hold=0.8: {"model": "a", "session_id": sid, "hold_s": hold, "max_tokens": 60, "messages": [{"role": "user", "content": sid}]}
+        self.call("POST", "/manager/load", {"model": "a"})
+        order, threads = [], []
+        def run(sid):
+            data = self.stream(ask(sid)).getresponse().read()
+            order.append(sid)
+            self.assertTrue(data.endswith(b"data: [DONE]\n\n"), data)
+            answers.append(data)
+        answers = []
+        for n, sid in enumerate(["busy", "busy", "busy", "other"]):
+            threads.append(threading.Thread(target=run, args=(sid,)))
+            threads[-1].start()
+            self.until(lambda: self.m.demand("a") == n + 1)
+        line = self.call("GET", "/manager/state")[1]["queue"]
+        self.assertEqual([(q["session_id"], q["place"], q["of"]) for q in line], [("other", 1, 3), ("busy", 2, 3), ("busy", 3, 3)])
+        for t in threads:
+            t.join()
+        self.assertEqual(order, ["busy", "other", "busy", "busy"])
+        self.assertIn(b': status {"state": "queued", "model": "a", "place": 1, "of": 1}', answers[-1])
+        # A client that leaves the queue gives up its place.
+        first, second = self.stream(ask("x", 2)), None
+        self.until(lambda: any(r.inflight for r in self.m.replicas))
+        second = self.stream(ask("y"))
+        self.until(lambda: len(self.m.waiting("a")) == 1)
+        second.close()
+        self.until(lambda: not self.m.waiting("a"), 1.8)
+        first.getresponse().read()
+
+    def test_full_queue_and_error_after_the_headers(self):
+        self.tearDown()
+        self.boot(config_extra={"max_waiting": 1}, MOCK_KV_TOKENS="100", MOCK_LOAD_S="1.5")
+        conn = self.stream({"model": "a", "messages": []})
+        self.until(lambda: self.m.demand("a") == 1)
+        self.assertEqual(self.chat("a")[1]["error"]["type"], "queue_full")
+        answer = conn.getresponse()
+        self.assertEqual(answer.status, 200)
+        self.assertIn(b': status {"state": "loading", "model": "a", "stage": "loading"', answer.read1(1000))
+        self.m.replicas[0].proc.kill()
+        rest = answer.read()
+        self.assertIn(b'"type": "load_failed"', rest)
+        self.assertNotIn(b"[DONE]", rest)
+
+    def test_no_room_starts_a_copy_on_a_free_slot(self):
+        self.tearDown()
+        self.boot(MOCK_KV_TOKENS="100")
+        self.hold("a", 1.5, max_tokens=60)
+        self.until(lambda: any(r.inflight for r in self.m.replicas))
+        self.assertEqual(self.chat("a", max_tokens=60)[1]["cards"], "2,3")
+
+    def test_session_follows_its_cache(self):
+        text = "a long text " * 20
+        first = self.chat("a", session_id="chat-1", text=text)[1]
+        self.assertEqual(first["usage"]["prompt_tokens_details"]["cached_tokens"], 0)
+        self.assertGreater(self.chat("a", session_id="chat-1", text=text)[1]["usage"]["prompt_tokens_details"]["cached_tokens"], 50)
+        self.assertEqual(self.call("POST", "/manager/load", {"model": "a", "slots": 2})[0], 200)
+        self.assertEqual({self.chat("a", session_id="chat-1", text=text)[1]["cards"] for _ in range(5)}, {"0,1"})
+        # Its slot goes away. The other copy finds the cache in the store, and it is the home from now on.
+        self.call("POST", "/manager/unload", {"slot": 0})
+        self.assertGreater(self.chat("a", session_id="chat-1", text=text)[1]["usage"]["prompt_tokens_details"]["cached_tokens"], 50)
+        row = self.call("GET", "/manager/sessions/chat-1")[1]
+        self.assertEqual((row["model"], row["slot"], row["cache"], row["turns"]), ("a", 1, "ready", 8))
+        self.call("POST", "/manager/unload", {"model": "a"})
+        self.assertEqual(self.call("GET", "/manager/sessions")[1]["sessions"][0]["cache"], "stored")
+        # The model is not loaded, so its cache goes away at the next load.
+        self.assertEqual(self.call("DELETE", "/manager/sessions/chat-1")[1]["engine"], "pending")
+        self.assertEqual(self.call("GET", "/manager/sessions/chat-1")[0], 404)
+        self.assertEqual(self.chat("a", session_id="chat-1", text=text)[1]["usage"]["prompt_tokens_details"]["cached_tokens"], 0)
+        self.assertEqual(self.call("DELETE", "/manager/sessions/chat-1")[1]["engine"], "deleted")
+        self.assertEqual(self.chat("a", session_id="no spaces")[0], 400)
+
+    def test_sessions_leave_after_the_days(self):
+        self.chat("a", session_id="old")
+        with self.m.lock:
+            self.m.sessions.rows["old"]["last_used_at_ms"] -= 15 * 86_400_000
+            self.m.sessions.save()
+        self.assertNotIn("old", self.m.sessions.rows)
+
+    def test_log_line_has_the_numbers_and_no_chat_text(self):
+        lines = []
+        self.m.log = lines.append
+        self.chat("a", session_id="chat-1", text="secret words")
+        self.until(lambda: any(x.startswith("request ") for x in lines))
+        line = next(x for x in lines if x.startswith("request "))
+        for part in ("model=a", "session=chat-1", "slot=0", "ttft_ms=", "cached=0", "answer_tok_s=", "end=ok"):
+            self.assertIn(part, line)
+        self.assertNotIn("secret", "".join(lines))
+
+    def test_real_models_file(self):
+        """Each option has what the site needs, and each variant starts with its own flags."""
+        with open(os.path.join(HERE, "models.json")) as f:
+            config = {**json.load(f), "pin": False, "gpu_lock": None}
+        m = Manager(config, os.path.join(self.tmp, "real"))
+        for i, spec in m.specs.items():
+            for o in m.catalog.option_list(i):
+                self.assertTrue(o["help"] and o["label"] and o["scope"] in ("request", "load"), o)
+                self.assertTrue(o["choices"] is None or o["default"] in o["choices"], (i, o))
+            cmd, _ = m.command(slot_manager.Replica(i, (0,), 1, m.default_options(i)))
+            self.assertEqual(cmd.count("--kv"), int(spec["variant"] is not None), i)
+        _, env = m.command(slot_manager.Replica("qwen4-35b:fp8-bf16", (0,), 1, {"context": 8192, "drafter": False}))
+        self.assertEqual(env["XEN_DRAFTER_MODEL"], "")
+        self.assertIn("muse-1.5", [o for o in m.catalog.option_list() if o["key"] == "top_k"][0]["defaults"])
 
     def test_not_available_yet(self):
         for status, data in (self.chat("soon"), self.call("POST", "/manager/load", {"model": "soon"})):

@@ -153,7 +153,8 @@ If the request waited (see below), the headers were sent before a slot was known
 **Stream:** OpenAI's chunks, `data: [DONE]` at the end. The site reads:
 
 - `choices[0].delta.content` and `choices[0].delta.reasoning`
-- `usage.prompt_tokens`, `usage.completion_tokens`, `usage.prompt_tokens_details.cached_tokens`
+- `usage.prompt_tokens`, `usage.completion_tokens`, `usage.prompt_tokens_details.cached_tokens`.
+  With the KV store, `prompt_tokens_details.cache_source` says where they came from: `cards`, `ram`, `disk` or `none`
 - `timings`: `ttft_ms`, `cache_n` (cached tokens), `prompt_n` (computed tokens), `prompt_per_second`, `predicted_n`, `predicted_per_second`. It is in the last chunk before `[DONE]`: the usage chunk if you asked for usage.
 
 **While the request waits** for longer than about one second, the stream starts with SSE comments, one each second and each time that something changes. OpenAI's clients ignore them.
@@ -220,5 +221,8 @@ The queue is fair between sessions: a session with many requests cannot hold bac
 
 The manager passes `session_id` in the request body to the engine, unchanged, and uses two calls. An engine that answers 404 to them still works: `cache` is then `unknown`.
 
-- `GET /xenithium/v1/sessions`: `{"sessions": [{"id", "tokens", "last_used_at_ms", "expires_at_ms", ...}]}`, all sessions of this model that the engine can continue, from any slot.
-- `DELETE /xenithium/v1/sessions/<id>`: 200, or 404 if it has no such session.
+- `GET /xenithium/v1/sessions`: `{"sessions": [{"id", "tokens", "bytes", "level", "last_used_at_ms", "expires_at_ms", ...}]}`, all sessions of this model that the engine can continue, from any slot.
+- `DELETE /xenithium/v1/sessions/<id>`: 200, or 404 if it has no such session. The manager sends it to each loaded copy.
+- `GET /xenithium/v1/status`: `kv.full_speed_tokens`, the limit for the queue. Without it, the manager uses `kv_limit_tokens` of `models.json`.
+
+The store itself is `docs/kv-store.md` in the engine's branch. The manager turns it on with `kv_store_dir` in `models.json` (the folder). It is off now.

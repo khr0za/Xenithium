@@ -329,7 +329,7 @@ class ManagedHandler(Handler):
         cached = times.get("cache_n", (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0))
         prompt = usage.get("prompt_tokens", cached + times.get("prompt_n", 0))
         said = usage.get("completion_tokens", times.get("predicted_n", 0))
-        self.note.update(prompt=prompt, cached=cached, answer=said, ttft_ms=round(times["ttft_ms"]) if "ttft_ms" in times else None,
+        self.note.update(prompt=prompt, cached=cached, cache_source=(usage.get("prompt_tokens_details") or {}).get("cache_source"), answer=said, ttft_ms=round(times["ttft_ms"]) if "ttft_ms" in times else None,
                          prompt_tok_s=round(times.get("prompt_per_second", 0)), answer_tok_s=round(times.get("predicted_per_second", 0), 1), end="ok")
         if t.session:
             with self.manager.lock:

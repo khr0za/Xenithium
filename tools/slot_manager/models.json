@@ -5,6 +5,7 @@
   "base_port": 8011,
   "gpu_lock": "/home/agents/asrock-llm/gpu.lock",
   "session_days": 14,
+  "kv_store_dir": null,
   "max_waiting": 64,
   "card_vram_gib": 32,
   "models": {

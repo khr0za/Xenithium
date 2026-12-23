@@ -140,10 +140,10 @@ class H(BaseHTTPRequestHandler):
         if path:
             now = int(time.time() * 1000)
             with open(path + ".tmp", "w") as f:
-                json.dump({"id": sid, "tokens": prompt + len(plan), "last_used_at_ms": now, "expires_at_ms": now + KEEP_MS, "where": "disk"}, f)
+                json.dump({"id": sid, "tokens": prompt + len(plan), "last_used_at_ms": now, "expires_at_ms": now + KEEP_MS, "bytes": 40_000 * prompt, "level": "disk"}, f)
             os.replace(path + ".tmp", path)
         ttft = first - began
-        last = {"usage": {"prompt_tokens": prompt, "completion_tokens": len(plan), "total_tokens": prompt + len(plan), "prompt_tokens_details": {"cached_tokens": cached}},
+        last = {"usage": {"prompt_tokens": prompt, "completion_tokens": len(plan), "total_tokens": prompt + len(plan), "prompt_tokens_details": {"cached_tokens": cached, "cache_source": "disk" if cached else "none"}},
                 "timings": {"cache_n": cached, "prompt_n": prompt - cached, "prompt_ms": 1000 * ttft, "prompt_per_second": (prompt - cached) / max(ttft, 1e-3),
                             "predicted_n": len(plan), "predicted_ms": 1000 * spent, "predicted_per_second": len(plan) / max(spent, 1e-3), "ttft_ms": 1000 * ttft}}
         if req.get("stream"):

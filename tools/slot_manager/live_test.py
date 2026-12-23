@@ -52,7 +52,7 @@ def call(method, path, body=None, timeout=A.hold):
 
 
 def slots():
-    return [f"{s['state']}:{s.get('model', s.get('note', ''))}" for s in call("GET", "/manager/status")[1]["slots"]]
+    return [f"{s['state']}:{(s['model'] or s['note'] or '').split(':')[0]}" for s in call("GET", "/manager/status")[1]["slots"]]
 
 
 def chat(model, text, tokens=400, retry=0):
@@ -289,7 +289,7 @@ def step_pair44():
     start(idle_minutes=2)
     for m in (Q, M):
         t = time.time()
-        status, d = call("POST", "/manager/load", {"model": m, "slots": 2})
+        status, d = call("POST", "/manager/load", {"model": m, "slots": 2, "confirm": True})
         print(m, "load", status, f"{time.time()-t:.0f} s", d.get("error", ""), slots(), flush=True)
         if status != 200:
             sys.exit("FAIL")
@@ -324,7 +324,7 @@ def step_context():
     start(context={model: want + 8192}, reserve={model: A.reserve} if A.reserve else {}, idle_minutes=1)
     watts("before the load")
     if call("GET", "/manager/status")[1]["models"] and model.startswith("deepseek"):
-        print("load", call("POST", "/manager/load", {"model": model})[0], flush=True)
+        print("load", call("POST", "/manager/load", {"model": model, "confirm": True})[0], flush=True)
     r = chat(model, "What is the capital of France? Answer in one word.", 2000, 120)
     print("PASS" if "paris" in r["text"].lower() else "FAIL", f"loaded on request and answered in {r['end']-r['start']:.0f} s", flush=True)
     show(r)

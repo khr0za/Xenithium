@@ -113,6 +113,8 @@ class Manager:
         if os.path.exists(self.load_times_file):
             with open(self.load_times_file) as f:
                 self.load_times = json.load(f)
+        store = config.get("kv_store_dir")  # All engines share it. Without it, a KV cache ends with its server.
+        self.store_env = {"XEN_KV_STORE_DIR": store, "XEN_KV_STORE_DAYS": str(self.sessions.keep_days)} if store else {}
         self.watts, self.energy = {}, {}  # {card: watts}, and {card: (time, energy counter)}
         self.closing = False
         self.card_cache = (0.0, {}, {})
@@ -650,7 +652,7 @@ class Manager:
                    *(a for c in cards for a in ("--dev-bind", self.nodes[c][0], self.nodes[c][0])), *cmd]
             cards = range(len(cards))  # The mask counts the cards that the server can see.
         libs = ":".join(filter(None, [os.path.dirname(cmd_server), os.environ.get("LD_LIBRARY_PATH")]))
-        env = {**os.environ, "LD_LIBRARY_PATH": libs, **spec["env"], **off.get("env", {}), "XEN_SERVED_NAME": r.model,
+        env = {**os.environ, "LD_LIBRARY_PATH": libs, **spec["env"], **off.get("env", {}), **self.store_env, "XEN_SERVED_NAME": r.model,
                "ZE_AFFINITY_MASK": ",".join(map(str, cards))}
         return cmd, env
 
@@ -899,11 +901,11 @@ class Manager:
             row = self.sessions.rows.pop(sid, None)
             self.sessions.dirty = True
             models = row["models"] if row else [known["model"]]
-            ready = {r.model: r for r in self.replicas if r.state == "ready"}
-            for m in models:
-                if m not in ready:
-                    self.sessions.pending.setdefault(m, []).append(sid)
-        results = {self.delete_in(ready[m], sid) if m in ready else "pending" for m in models}
+            ready = [r for r in self.replicas if r.state == "ready" and r.model in models]  # Each copy has its own RAM.
+            unloaded = set(models) - {r.model for r in ready}
+            for m in unloaded:
+                self.sessions.pending.setdefault(m, []).append(sid)
+        results = {self.delete_in(r, sid) for r in ready} | ({"pending"} if unloaded else set())
         return {"deleted": True, "engine": next(x for x in ("pending", "unsupported", "deleted") if x in results)}
 
     def delete_in(self, r, sid):
