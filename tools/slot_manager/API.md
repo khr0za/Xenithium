@@ -167,7 +167,7 @@ If the request waited (see below), the headers were sent before a slot was known
 ```
 
 `place` 1 is next. Then the HTTP status 200 is already sent, so a later error comes as `data: {"error": {"type", "message"}}` and the stream ends without `[DONE]`.
-Other comments, for example `: keep-alive`, have no meaning. A request that is not streamed only waits. Its place is in `queue` in `/manager/state`.
+While the engine reads a long prompt, a comment `: keep-alive` comes every 5 seconds. The first token of a very long prompt can take minutes, so use a stream and no short time limit. A request that is not streamed only waits. Its place is in `queue` in `/manager/state`.
 
 A request waits when no copy has cache memory for it. If a slot is free, the manager first starts one more copy of the model there.
 The queue is fair between sessions: a session with many requests cannot hold back a session with one. If the client closes the connection, its request leaves the queue or stops.
