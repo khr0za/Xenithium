@@ -149,9 +149,10 @@ std::vector<uint16_t> host16(Ctx &cx, const bf16 *p, size_t n) {
   return a;
 }
 
-std::vector<uint16_t> step(Ctx &cx, Rig &r, int rows, int p, const bf16 *x = nullptr) {
+std::vector<uint16_t> step(Ctx &cx, Rig &r, int rows, int p, const bf16 *x = nullptr, int attn_rows = 0, int grf = 0) {
   cx.q.memcpy(r.pos, &p, 4).wait();
   k::GqaStep st;
+  st.attn_rows = attn_rows, st.attn_grf = grf;
   st.pos = r.pos, st.pos_bound = std::min(r.cap, p + rows + 64);
   k::gqa_decode(cx.q, r.s, rows, x ? x : r.x, r.w, r.c, r.rope, st, r.sc, nullptr, 0, r.out);
   cx.q.wait_and_throw();
@@ -260,12 +261,13 @@ void run(Ctx &cx, k::QsaKv kv, bool sliding, bool dense) {
   const std::string kn = std::string(kv == k::QsaKv::i8 ? "int8" : "bf16") + (sliding ? " sliding" : " global") + (dense ? " bf16 weights" : " W4 weights");
   const int cap = 6144;
   for (const int p : {0, 63, 2040, 2048, 5000})
-    for (const int rows : {1, 4, 8, 16}) {
+    for (const int rows : {1, 4, 7, 8, 16}) {
       Rig r = make_rig(cx, kv, cap, sliding, k::gqa_win_tiles(kWin, kRowsMax), 1000 + p, dense);
       const std::string lab = kn + " " + std::to_string(rows) + " row(s) at " + std::to_string(p);
       const auto a = step(cx, r, rows, p);
       check(cx, r, rows, p, a, lab, r.sc.y, r.sc.q);
       expect(step(cx, r, rows, p) == a, lab + ": rerun bit-identical");
+      expect(step(cx, r, rows, p, nullptr, 4, 256) == a, lab + ": 4-row groups at 256 GRF == 1-row groups bit for bit");
       r.s.split_merge = true;
       check(cx, r, rows, p, step(cx, r, rows, p), lab + " (split merge)", r.sc.y, r.sc.q);
       if (rows > 1) {

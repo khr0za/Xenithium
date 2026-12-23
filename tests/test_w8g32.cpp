@@ -1,5 +1,6 @@
 // GPU gate for the group-32 int8 GEMMs (kernels/gemm/w8g32.hpp) behind dense_gemm and pf_dense: the products against the
-// host reference on the same codes and scales, a row's bits at every row count and row shape, prefill == decode at k split 1.
+// host reference on the same codes and scales, a row's bits at every row count and row shape, prefill == decode at k split 1,
+// the fused [gate | up] + swiglu launch, and the W8A8 prefill.
 #include <sycl/sycl.hpp>
 
 #include <algorithm>
@@ -10,7 +11,9 @@
 #include <vector>
 
 #include "xenithium/kernels/gemm/dense.hpp"
+#include "xenithium/kernels/gemm/mlp.hpp"
 #include "xenithium/kernels/gemm/pf_dense.hpp"
+#include "xenithium/kernels/gemm/w8g32.hpp"
 #include "xenithium/kernels/pack.hpp"
 
 namespace k = xenithium::kernels;
@@ -86,6 +89,67 @@ void run(sycl::queue &q, int n, int kk) {
     expect(pf, "pf_dense's rows == dense_gemm's at k split 1, bit for bit", n, kk);
     expect(round, "the bf16 output is the fp32 output rounded", n, kk);
   }
+  // the matrix as [gate | up]: the fused launch == dense_gemm, then swiglu
+  auto *tab = sycl::aligned_alloc_device<float>(64, k::kSiluTabSize, q);
+  k::swiglu_table(q, tab).wait();
+  for (int ks : {1, 2, 4, 8, 16, 0}) {
+    bool same = true, kept = true;
+    std::vector<uint16_t> h(mn), f(mn);
+    for (int rows : {1, 2, 4, 7, 8, 9, 16, 17, 27, 32, 50}) {
+      const size_t live = static_cast<size_t>(rows) * (n / 2);
+      k::dense_gemm(q, rows, dx, W, dy, ks);
+      k::swiglu(q, rows, n / 2, dy, db).wait();
+      q.memcpy(h.data(), db, live * 2).wait();
+      q.memset(db, 0xff, mn * 2).wait();
+      k::w8g32_gemm_swiglu(q, rows, dx, W, tab, db, ks).wait();
+      q.memcpy(f.data(), db, mn * 2).wait();
+      same &= std::memcmp(h.data(), f.data(), live * 2) == 0;
+      for (size_t i = live; i < mn; ++i) kept &= f[i] == 0xffff;
+    }
+    expect(same, "w8g32_gemm_swiglu == dense_gemm + swiglu, bit for bit", n, kk);
+    expect(kept, "the fused launch writes the live rows only", n, kk);
+  }
+  sycl::free(tab, q);
+  // W8A8 prefill against the host's sums over the same activation codes and scales
+  auto *aq = sycl::aligned_alloc_device<int8_t>(4096, mk, q);
+  auto *as = sycl::aligned_alloc_device<float>(4096, k::pf_a8_scales(M, kk), q);
+  std::vector<int8_t> hq(mk);
+  std::vector<float> hs(k::pf_a8_scales(M, kk)), own(mn);
+  for (const bool row : {true, false})
+    for (int m : {33, 256, M}) {
+      const k::PfA8 a8{.q = aq, .s = as, .row = row};
+      const size_t live = static_cast<size_t>(m) * n;
+      q.memset(dy, 0xff, mn * 4).wait();
+      k::pf_dense(q, m, W, dx, kk, k::PfOut{dy, nullptr, 0}, &a8).wait();
+      q.memcpy(y.data(), dy, mn * 4), q.memcpy(hq.data(), aq, static_cast<size_t>(m) * kk);
+      q.memcpy(hs.data(), as, (row ? static_cast<size_t>(m) : k::pf_a8_scales(m, kk)) * 4).wait();
+      double top = 0, err = 0, noise = 0, power = 0;
+      for (int r = 0; r < m; r += r < R ? 1 : 31)
+        for (int c = 0; c < n; ++c) {
+          double v = 0;
+          for (int g = 0; g < kk / 32; ++g) {
+            int64_t sum = 0;
+            for (int j = g * 32; j < (g + 1) * 32; ++j) sum += hq[static_cast<size_t>(r) * kk + j] * codes[static_cast<size_t>(c) * kk + j];
+            const float sa = hs[row ? static_cast<size_t>(r) : static_cast<size_t>(g / 4) * k::pf_a8_ld(m) + r];
+            v += static_cast<double>(sum) * k::bf16_value(scale[static_cast<size_t>(c) * (kk / 32) + g]) * sa;
+          }
+          const double got = y[static_cast<size_t>(r) * n + c];
+          top = std::max(top, std::fabs(v)), err = std::max(err, std::fabs(got - v));
+          if (r < R) noise += (got - ref[static_cast<size_t>(r) * n + c]) * (got - ref[static_cast<size_t>(r) * n + c]), power += ref[static_cast<size_t>(r) * n + c] * ref[static_cast<size_t>(r) * n + c];
+        }
+      std::printf("  a8 %s m %d: max error %.2e of the largest output, rms against bf16 activations %.2e\n", row ? "row" : "group", m, err / top, std::sqrt(noise / power));
+      expect(err <= 1e-3 * top, "W8A8 prefill == the host's sums over the same codes", n, kk);
+      expect(noise <= 4e-4 * power, "W8A8 prefill is within 2% rms of the bf16 activations", n, kk);
+      bool kept = true;
+      for (size_t i = live; i < mn; ++i) kept &= std::isnan(y[i]);
+      expect(kept, "W8A8 rows past the call's are not written", n, kk);
+      k::w8g32_pf_set_a8(row ? k::W8PfA8::row : k::W8PfA8::group);
+      k::pf_dense(q, m, W, dx, kk, k::PfOut{dy, nullptr, 0}).wait();
+      k::w8g32_pf_set_a8(k::W8PfA8::off);
+      q.memcpy(own.data(), dy, mn * 4).wait();
+      expect(std::memcmp(own.data(), y.data(), live * 4) == 0, "w8g32_pf_set_a8 == the caller's PfA8, bit for bit", n, kk);
+    }
+  sycl::free(aq, q), sycl::free(as, q);
   for (void *p : {static_cast<void *>(dw), static_cast<void *>(ds), static_cast<void *>(dx), static_cast<void *>(dy), static_cast<void *>(db)}) sycl::free(p, q);
 }
 

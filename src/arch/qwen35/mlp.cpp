@@ -6,6 +6,7 @@
 
 #include "xenithium/kernels/gemm/pf_dense.hpp"
 #include "xenithium/kernels/gemm/w4a16_gemm.hpp"
+#include "xenithium/kernels/gemm/w8g32.hpp"
 
 namespace xenithium::arch::qwen35 {
 
@@ -262,8 +263,12 @@ void Mlp::run(int rows, const std::vector<const bf16 *> &x, const std::vector<Ml
     auto &q = fab_.compute(c);
     const MlpLora *lora = w[c].lora;
     if (w[c].dense()) {
-      ev_[c].gu = kernels::dense_gemm(q, rows, x[c], w[c].gate_up_d, k.gu, gu_ksplit);
-      ev_[c].silu = kernels::swiglu(q, rows, ipc_, k.gu, k.h);
+      if (fused_ && w[c].gate_up_d.kind == kernels::DenseKind::i8g32) {  // swiglu in the gate|up epilogue (same bits)
+        ev_[c].gu = ev_[c].silu = kernels::w8g32_gemm_swiglu(q, rows, x[c], w[c].gate_up_d, k.silu, k.h, gu_ksplit);
+      } else {
+        ev_[c].gu = kernels::dense_gemm(q, rows, x[c], w[c].gate_up_d, k.gu, gu_ksplit);
+        ev_[c].silu = kernels::swiglu(q, rows, ipc_, k.gu, k.h);
+      }
       ev_[c].down = kernels::dense_gemm(q, rows, k.h, w[c].down_d, k.part, dn_ksplit);
       ev_[c].reduce = kernels::pair_reduce(q, rows, hidden_, k.part, C > 1 ? &k.wire : nullptr, parity_, k.out);
       continue;

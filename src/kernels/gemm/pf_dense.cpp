@@ -1876,7 +1876,7 @@ sycl::event pf_a8_quantize(sycl::queue &q, int m, const bf16 *a, int lda, int k,
 }
 
 sycl::event pf_dense(sycl::queue &q, int m, const DenseWeights &w, const bf16 *a, int lda, const PfOut &out, const PfA8 *a8) {
-  if (w.kind == DenseKind::i8g32) return w8g32_pf(q, m, w, a, lda, out);  // bf16 activations whatever a8 says
+  if (w.kind == DenseKind::i8g32) return w8g32_pf(q, m, w, a, lda, out, a8);
   Args A = base(m, w, a, lda, a8);
   A.f32 = out.f32;
   A.b16 = out.b16;
