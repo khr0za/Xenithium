@@ -80,12 +80,20 @@ def show(r):
           f"\nanswer: {r['text']}\nreasoning: {len(r['reasoning'])} characters, end: {r['reasoning'][-150:]!r}\n----", flush=True)
 
 
+def server_pids():
+    """{slot: (model, PID)} from the manager's PID files: the PID in its status can be the sandbox's and not the server's."""
+    return {i: (s["model"], int(ssh(f"cut -d' ' -f1 {A.serve}/run-manager/replica_{i}.pid")))
+            for i, s in enumerate(call("GET", "/manager/status")[1]["slots"]) if "pid" in s}
+
+
 def servers():
-    """Peak resident memory of each model server, and the load times from the manager's log."""
-    for s in call("GET", "/manager/status")[1]["slots"]:
-        if "pid" in s:
-            print("peak RAM", s["model"], ssh(f"grep VmHWM /proc/{s['pid']}/status", check=False), flush=True)
-            print("open cards", s["model"], s["pid"], ssh(f"ps -o comm= -p {s['pid']}; ls -l /proc/{s['pid']}/fd | grep -o 'renderD.*' | sort -u", check=False).split(), flush=True)
+    """Peak resident memory and the open cards of each model server, and the load times from the manager's log."""
+    nodes = ssh("for d in /sys/bus/pci/drivers/xe/0000:*/drm/renderD*; do basename $d; done").split()  # in PCI order
+    for i, (model, pid) in server_pids().items():
+        print("peak RAM", model, ssh(f"grep VmHWM /proc/{pid}/status", check=False), flush=True)
+        name, *cards = ssh(f"cat /proc/{pid}/comm; ls -l /proc/{pid}/fd | grep -o 'renderD.*' | sort -u", check=False).split()
+        good = name.startswith("xenithium") and cards == sorted(nodes[2 * i:2 * i + 2])
+        print("PASS" if good else "FAIL", f"slot {i}, {name} {pid} has only its own cards open: {cards}", flush=True)
     print(ssh(f"grep -E 'ready|exited|did not' {A.serve}/logs/manager.log", check=False), flush=True)
 
 
@@ -212,7 +220,7 @@ def stop():
 def unload():
     """The loaded models unload after the idle time, their processes leave the cards, and the watts go down."""
     watts("models loaded, no request", 15)
-    pids = [s["pid"] for s in call("GET", "/manager/status")[1]["slots"] if "pid" in s]
+    pids = [pid for _, pid in server_pids().values()]
     end = time.time() + 180
     while any("ready" in s or "stopping" in s for s in slots()) and time.time() < end:
         time.sleep(5)
