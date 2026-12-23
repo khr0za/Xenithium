@@ -6,6 +6,10 @@
 
 Each linear-attention layer of the module then uses the kernel, forward and backward. The scan runs
 in FP32 on XPU. gdn.gated_delta_net alone does not do this: in training it uses the torch scan.
+
+Correct, but no real gain in the training step (measured, 5 layers, 150 W): 2,362 against 2,346 tok/s.
+The kernel removes the wait for many small launches, and in the step the card has other work in its
+queue at that time. The work of the card is almost the same: 57 against 60 ms for each linear layer.
 """
 import sys
 

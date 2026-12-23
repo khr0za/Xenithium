@@ -58,18 +58,35 @@ def fix_routes(m, sigma):
 
 
 def timed(measure, fn, secs, path):
-    """Warm up, then run fn for at least `secs` seconds. Returns ms for each call, watts and MHz."""
+    """Warm up, then run fn for at least `secs` seconds. Returns ms for each call, watts and MHz.
+    host_ms is the time until fn returns: near the full time, the CPU limits the speed, not the card."""
     import torch
     for _ in range(2):
         fn()
     torch.xpu.synchronize()
-    n, t0 = 0, time.time()
+    n, host, t0 = 0, 0.0, time.time()
     while n < 2 or time.time() - t0 < secs:
+        t = time.time()
         fn()
+        host += time.time() - t
         torch.xpu.synchronize()
         n += 1
     t1 = time.time()
-    return (t1 - t0) / n * 1e3, measure.power(path, t0, t1)
+    return (t1 - t0) / n * 1e3, dict(measure.power(path, t0, t1), host_ms=round(host / n * 1e3, 1))
+
+
+def behind_queue(measure, fn, secs, path):
+    """ms of fn when the card already has work in its queue: the time that the card itself needs,
+    without the time in which it waits for the next launch. fn must have no host sync."""
+    import torch
+    w = torch.randn(4096, 4096, device="xpu", dtype=torch.bfloat16)
+
+    def queue():
+        for _ in range(150):
+            w @ w
+    alone, _ = timed(measure, queue, secs, path)
+    both, p = timed(measure, lambda: (queue(), fn()), secs, path)
+    return both - alone, dict(p, queue_ms=round(alone, 1))
 
 
 def use_scan(measure, name, ops):
@@ -165,6 +182,10 @@ def split(measure, a):
             sf, _ = timed(measure, fwd, a.secs / 2, path)
             sb, p = timed(measure, lambda: fwd().backward(g), a.secs, path)
             ms[k] = sf + sb
+            if k == "scan core":
+                for what, f in (("forward", fwd), ("forward + backward", lambda: fwd().backward(g))):
+                    q, pq = behind_queue(measure, f, a.secs, path)
+                    show(scan=scan, part=f"scan core, {what}, behind a full queue", ms=round(q, 2), **pq)
             show(scan=scan, part=k, ms_fwd=round(sf, 2), ms_fwd_bwd=round(sb, 2), ms_with_recompute=round(ms[k], 2), **p)
         for form, (nl, nf) in {"4 linear + 1 full": (4, 1), "3 linear + 2 full": (3, 2)}.items():
             parts = {
