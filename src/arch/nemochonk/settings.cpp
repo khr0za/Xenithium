@@ -1,3 +1,4 @@
+// Changed by khr0za.
 #include "xenithium/arch/nemochonk/settings.hpp"
 
 #include "xenithium/arch/nemochonk/arch.hpp"
