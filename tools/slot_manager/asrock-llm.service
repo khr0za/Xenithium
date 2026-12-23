@@ -20,7 +20,6 @@ DeviceAllow=char-drm rw
 MemoryMax=400G
 OOMScoreAdjust=500
 ExecStartPre=/home/agents/asrock-llm/serve/stop_dp4.sh /home/agents/asrock-llm/serve/run-manager
-ExecStartPre=/bin/rm -f /home/agents/asrock-llm/serve/run-manager/live_models.json /home/agents/asrock-llm/serve/run-manager/reserved.json
 ExecStart=/home/agents/asrock-llm/serve/start_manager.sh
 KillMode=mixed
 TimeoutStopSec=120
