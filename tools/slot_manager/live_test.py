@@ -18,11 +18,13 @@ ap.add_argument("--serve", default="/home/agents/asrock-llm/serve")
 ap.add_argument("--lock", default="/home/agents/asrock-llm/gpu.lock")
 ap.add_argument("--models", default="qwen4-35b,muse-1.5")
 ap.add_argument("--other", help="idle: a second computer that also asks for an answer, through `coordinator run`")
+ap.add_argument("--wait", type=int, default=0, help="seconds to wait for gpu.lock. The 10 minutes start when the step gets it")
 A = ap.parse_args()
 if A.step == "context" and len(A.rest) != 2:
     ap.error("context needs MODEL and N")
 Q, M = A.models.split(",")
 KEY = None
+PID = None  # flock on core5, which becomes `timeout` and passes SIGTERM to the manager
 
 
 def ssh(cmd, check=True):
@@ -107,7 +109,7 @@ def watts(label, seconds=20):
 
 
 def start(**change):
-    global KEY
+    global KEY, PID
     # This test holds the GPU lock itself, so the manager must not take it.
     over = json.dumps({**change, "gpu_lock": ""})
     ssh(f"mkdir -p {A.serve}/run-manager {A.serve}/logs && python3 -I -c " + shlex.quote(
@@ -115,23 +117,31 @@ def start(**change):
         "for m,v in o.pop('context',{}).items(): c['models'][m]['context']=v\n"
         "c.update(o); json.dump(c,open(sys.argv[3],'w'))") +
         f" {A.serve}/models.json {shlex.quote(over)} {A.serve}/run-manager/live_models.json")
-    ssh(f"cd {A.serve}; PORT={A.port} setsid nohup flock -n -E 75 {A.lock} timeout 600 ./start_manager.sh run-manager/live_models.json "
-        f">logs/manager.log 2>&1 </dev/null & sleep 2; true")
-    KEY = ssh('cat "${KEY_FILE:-$HOME/.config/asrock-llm/api.key}"')
-    for _ in range(20):
+    PID = ssh(f"cd {A.serve}; : >logs/manager.log; PORT={A.port} setsid nohup flock --no-fork -w {A.wait} -E 75 {A.lock} timeout 600 "
+              "./start_manager.sh run-manager/live_models.json >logs/manager.log 2>&1 </dev/null & echo $!")
+    print(f"PID {PID} on core5 waits for gpu.lock, {A.wait} s at most", flush=True)
+    end = time.time() + A.wait + 30
+    while time.time() < end:
+        time.sleep(3)
         try:
-            if call("GET", "/manager/status", timeout=5)[0] == 200:
-                return print("manager runs:", slots(), flush=True)
-        except OSError:
-            time.sleep(1)
+            KEY = ssh('cat "${KEY_FILE:-$HOME/.config/asrock-llm/api.key}"', check=False)
+            if KEY and call("GET", "/manager/status", timeout=5)[0] == 200:
+                return print(time.strftime("%H:%M:%SZ", time.gmtime()), "manager runs:", slots(), flush=True)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        if ssh(f"kill -0 {PID} 2>/dev/null && echo alive || echo gone", check=False) == "gone":
+            break
     sys.exit("FAIL: the manager did not start (an empty log means that gpu.lock is taken):\n" + ssh(f"tail -5 {A.serve}/logs/manager.log"))
 
 
 def stop():
-    # The manager's own PID: the listener on the port. SIGTERM stops its model servers first.
-    ssh(f"p=$(ss -ltnpH 'sport = :{A.port}' | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2); [ -z \"$p\" ] || kill $p; "
-        f"for i in $(seq 90); do [ -n \"$p\" ] && kill -0 $p 2>/dev/null || break; sleep 1; done", check=False)
-    print("model servers left on core5:", ssh("pgrep -x xenithium-serve | wc -l"), "(other sessions' servers count too)")
+    # SIGTERM stops the manager, which stops its model servers first. A step that still waits for the lock leaves the queue.
+    if PID:
+        ssh(f"kill {PID} 2>/dev/null; for i in $(seq 100); do kill -0 {PID} 2>/dev/null || break; sleep 1; done", check=False)
+        print("the manager still runs" if ssh(f"kill -0 {PID} 2>/dev/null && echo y", check=False) else "the manager stopped", flush=True)
+    print("PID files:", ssh(f"ls {A.serve}/run-manager | grep pid; true") or "none",
+          "| lock:", ssh(f"flock -n {A.lock} true && echo free || echo held; fuser {A.lock} 2>&1; true"),
+          "| model servers:", ssh("pgrep -a xenithium-serve | cut -c1-200; true") or "none", flush=True)
 
 
 def step_idle():
