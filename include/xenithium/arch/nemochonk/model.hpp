@@ -202,7 +202,7 @@ class Model {
 
   std::vector<int64_t> pos_;  // [slots]
   KvExtents kv_;
-  int64_t kv_pool_opt_ = -1;
+  int64_t kv_pool_opt_ = -1, kv_moves_ = 0;
   std::vector<bool> mtp_needs_prev_;  // [slots] refresh MTP KV row (pos-1) on next prefill after cache resume/restore
   struct SnapEntry {
     bool used = false;

@@ -173,8 +173,8 @@ A model that runs on more than one card count keeps each setup's settings in its
 The presets' slots and prefill chunk: 16 slots on two and four cards (8 on Flint and Nanbeige, their most), 4 on one
 card; prefill chunks of 4,096 tokens on Qwen3.8-Flash-Next and Flint, 2,048 on Qwen3.8-27B and Nanbeige. On one card,
 where the model leaves less room for the KV, Qwen3.8-27B's presets take a 131,072-token max context and Nanbeige's
-114,688 (one request of 262,144 does not fit beside it on a B70). NemoChonk Nano: 4 slots of 131,072 tokens on two
-cards, 8 of 262,144 on four, chunks of 4,096. As for the
+114,688 (one request of 262,144 does not fit beside it on a B70). NemoChonk Nano: 16 slots, at most 524,288 tokens
+each, on two cards, 8 of 262,144 on four, chunks of 4,096. As for the
 model's file, your own `models/<id>.tp<N>.env` replaces the preset of the same name and is the only one written.
 
 - The setup key picks the file: `XEN_Q38_TP` for qwen38, `XEN_TP` for qwen35 / llama / flint / nemochonk. Its value
