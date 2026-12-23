@@ -12,8 +12,9 @@ Slice=inference.slice
 AllowedCPUs=0-23 48-71 96-119 144-167
 DevicePolicy=closed
 DeviceAllow=char-drm rw
-# The first release has no DeepSeek. DeepSeek needs more: 189 GiB of engram tables, perhaps one copy for each socket.
-MemoryMax=256G
+# Four servers with 64 GiB of KV store each, plus about 21 GB of n-gram table for each Qwen4. DeepSeek is not in this sum. It needs more:
+# 189 GiB of engram tables, perhaps one copy for each socket.
+MemoryMax=400G
 OOMScoreAdjust=500
 ExecStartPre=/home/agents/asrock-llm/serve/stop_dp4.sh /home/agents/asrock-llm/serve/run-manager
 ExecStart=/home/agents/asrock-llm/serve/start_manager.sh
