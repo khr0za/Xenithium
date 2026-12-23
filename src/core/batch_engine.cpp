@@ -614,10 +614,10 @@ void BatchEngine::publish_slots() {
   const auto unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
   for (const auto &r : active_)
     if (!r->params.session_id.empty() && !r->forget)
-      sessions_pub_.push_back({.id = r->params.session_id, .tokens = r->pos, .level = CacheSource::cards, .branches = 1, .last_used_at_ms = unix_ms});
+      sessions_pub_.push_back({.id = r->params.session_id, .tokens = r->pos, .level = CacheSource::cards, .branches = 1, .agent = r->params.agent, .last_used_at_ms = unix_ms});
   for (int slot : free_slots_)
     if (const SlotCache &c = pc_[static_cast<size_t>(slot)]; !c.session.empty() && !c.hist.empty())
-      sessions_pub_.push_back({.id = c.session, .tokens = static_cast<int64_t>(c.hist.size()), .level = CacheSource::cards, .branches = 1, .last_used_at_ms = c.last_used_ms});
+      sessions_pub_.push_back({.id = c.session, .tokens = static_cast<int64_t>(c.hist.size()), .level = CacheSource::cards, .branches = 1, .agent = c.agent, .last_used_at_ms = c.last_used_ms});
 }
 
 double BatchEngine::warm_up(const std::vector<std::vector<WarmRequest>> &waves) {
@@ -2868,6 +2868,7 @@ void BatchEngine::pc_park(Req &r, Finish f) {
     return;
   }
   c.session = r.params.session_id;
+  c.agent = r.params.agent;
   c.last_used_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
   c.hist.clear();
   c.pend = static_cast<int64_t>(r.prefilled == r.prompt.size() ? r.prompt_len : r.prefilled);

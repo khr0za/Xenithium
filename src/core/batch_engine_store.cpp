@@ -38,6 +38,7 @@ void BatchEngine::store_open() {
   c.disk_gib = cfg_.kv_store_disk_gib;
   c.ram_gib = cfg_.kv_store_ram_gib;
   c.days = cfg_.kv_store_days;
+  c.agent_days = cfg_.kv_store_agent_days;
   c.model = cfg_.model.name;
   c.layout = cfg_.kv_store_layout + "\n" + store_shape_.layout + "\nstrict " + std::to_string(int(m_.prefix_strict())) + "\nalign " +
              std::to_string(m_.snap_align()) + "\nlive " + std::to_string(int(cfg_.prefix_live)) + "\n";
@@ -84,7 +85,7 @@ int64_t BatchEngine::store_blocks(Req &r, const std::vector<int32_t> &T, int64_t
           to += store_shape_.page_bytes[c] * kBlockPages;
         }
       };
-      if (!store_->save(r.slot, key, bytes, std::move(fill))) break;  // the disk is behind: again after the next call
+      if (!store_->save(r.slot, key, bytes, std::move(fill), r.params.agent)) break;  // the disk is behind or full: again after the next call
     }
     r.stored_to = e;
   }
@@ -117,6 +118,7 @@ void BatchEngine::store_commit(Req &r) {
   std::erase_if(from, [&](const Snap *s) { return s->pos / kKvBlockTokens * kKvBlockTokens > have; });
   KvStore::Commit m;
   m.session = r.params.session_id;
+  m.agent = r.params.agent;
   m.tokens = static_cast<int64_t>(T.size());
   m.tier = r.tier;
   m.next_matters = strict;
@@ -152,7 +154,7 @@ void BatchEngine::store_commit(Req &r) {
         if (tail > 0) m_.store_read(static_cast<int>(c), runs[c], to);
         to += static_cast<size_t>(tail) * store_shape_.page_bytes[c];
       }
-    });
+    }, r.params.agent);
   }
 }
 
@@ -302,6 +304,7 @@ std::vector<SessionInfo> BatchEngine::sessions() const {
     }
     it->level = CacheSource::cards;
     it->tokens = std::max(it->tokens, c.tokens);
+    it->agent = it->agent && c.agent;
     if (c.last_used_at_ms > it->last_used_at_ms) it->expires_at_ms += c.last_used_at_ms - it->last_used_at_ms, it->last_used_at_ms = c.last_used_at_ms;
   }
   std::stable_sort(v.begin(), v.end(), [](const SessionInfo &a, const SessionInfo &b) { return a.last_used_at_ms > b.last_used_at_ms; });

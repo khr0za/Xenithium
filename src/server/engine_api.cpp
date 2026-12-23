@@ -249,8 +249,9 @@ std::span<const KvStoreFigure> kv_store_figures() {
       {"files_written", "Files the KV store wrote.", true, &S::files_written},
       {"bytes_written", "Bytes the KV store wrote to disk.", true, &S::bytes_written},
       {"bytes_read", "Bytes the KV store read from disk.", true, &S::bytes_read},
-      {"chats_expired", "Chats deleted after XEN_KV_STORE_DAYS.", true, &S::chats_expired},
+      {"chats_expired", "Chats deleted after XEN_KV_STORE_DAYS (agents: XEN_KV_STORE_AGENT_DAYS).", true, &S::chats_expired},
       {"chats_dropped", "Chats deleted for the disk limit.", true, &S::chats_dropped},
+      {"agent_chats_dropped", "Chats of agents among chats_dropped.", true, &S::agent_chats_dropped},
       {"bad_files", "KV store files deleted for a wrong checksum.", true, &S::bad_files},
       {"write_errors", "KV store writes that failed.", true, &S::write_errors},
   };
@@ -273,6 +274,7 @@ json::Value sessions_body(const std::vector<core::SessionInfo> &sessions, const 
     e.set("bytes", count(s.bytes));
     e.set("level", Value::string(core::cache_source_name(s.level)));
     e.set("branches", Value::integer(s.branches));
+    e.set("priority", Value::string(s.agent ? "agent" : "chat"));
     e.set("last_used_at_ms", Value::integer(s.last_used_at_ms));
     e.set("expires_at_ms", s.expires_at_ms > 0 ? Value::integer(s.expires_at_ms) : Value());  // not in the store (yet)
     list.push(std::move(e));

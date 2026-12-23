@@ -616,7 +616,7 @@ struct BatchConfig {
   int32_t kv_admit_reply = 8192;
   // The KV store (core/kv_store.hpp): its folder (empty = off), limits and the settings' part of the layout.
   std::string kv_store_dir;
-  double kv_store_disk_gib = 800, kv_store_ram_gib = 64, kv_store_days = 14;
+  double kv_store_disk_gib = 800, kv_store_ram_gib = 64, kv_store_days = 14, kv_store_agent_days = 2;
   std::string kv_store_layout;
   // The draft depth of a speculative step chosen from the running requests' acceptance
   // (per request: an average of each draft position's acceptance given the ones before it, over its recent steps) and the
@@ -1020,6 +1020,7 @@ class BatchEngine final : public Engine {
     int tier = -1;  // the YaRN tier of its sequence (a prefix is reused in that tier only)
     int64_t pend = -1;  // parked: its last prompt's length (prefix_slot_reserve; -1: none)
     std::string session;  // parked: its last request's session_id
+    bool agent = false;   // and priority
     int64_t last_used_ms = 0;  // parked: Unix ms
   };
   const Req *busy(int slot) const;  // the active request on the slot (null: free)
