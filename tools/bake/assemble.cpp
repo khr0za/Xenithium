@@ -8,7 +8,7 @@
 // it is; the engine converts its plan matrices to int8 at load), the int8 PLE rows (hard links to
 // PLE_DIR/ple-int8-*.safetensors, a copy across file systems), config.json with a quantization_config
 // (int4 g128 sym, auto_gptq packing, act 8-bit), and the source's other files (tokenizer, template).
-// Checks first that every layer's expert export and native blobs are there.
+// Checks first that every layer's expert export is there. Without native blobs the load packs the experts itself.
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -47,8 +47,7 @@ int cmd_assemble(const Args &a) {
   for (int l = 0; l < layers; ++l) {
     char e[64];
     std::snprintf(e, sizeof e, "/experts-L%02d.safetensors", l);
-    const std::string n = "/native" + xenithium::arch::qwen38::native_expert_file(l);
-    if (!fs::exists(out + e) || (!int8 && !fs::exists(out + n))) throw std::runtime_error("assemble: layer " + std::to_string(l) + " is not baked (" + out + e + ")");
+    if (!fs::exists(out + e)) throw std::runtime_error("assemble: layer " + std::to_string(l) + " is not baked (" + out + e + ")");
   }
   const std::string mp = xenithium::arch::qwen38::mtp_experts_prefix();
   if (int8 && (ck.find(mp + "gate_up_proj") || ck.find(mp + "0.gate_proj.weight")) && !fs::exists(out + "/experts-mtp.safetensors"))
