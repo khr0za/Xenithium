@@ -6491,14 +6491,12 @@ public:
       for (int i = 0; i < arch::DFlash::kStages; ++i)
         std::fprintf(stderr, "  [%d] %-28s %.3f ms/pass (%.1f%%)\n", i, nm[i], ms[i] / np, tot > 0 ? 100.0 * ms[i] / tot : 0.0);
     }
+    drain();  // every card: a card reads and writes the others' buffers
     graphs_.clear();
     multi_graphs_.clear();
     dflash_.reset();
     cands_.reset();
     for (auto &s : cs_) {
-      if (s.q)
-        s.q->wait();
-      if (s.side) s.side->wait();
       s.free_all();
       if (fab_) {
         if (s.winners_host) { fab_->release(s.winners_host); s.winners_host = nullptr; }
@@ -6511,10 +6509,10 @@ public:
   }
 
   bool has_dflash() const override { return dflash_ != nullptr; }
-  void drain() override {
+  void drain() final {
     for (auto &S : cs_) {
       if (S.side) S.side->wait();
-      S.q->wait();
+      if (S.q) S.q->wait();
     }
   }
   void set_depth(int depth) {
