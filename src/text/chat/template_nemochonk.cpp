@@ -1,4 +1,6 @@
-// NemoChonk Nano, text-only Tekken v15 (mistral_common 1.13.1).
+// Changed by khr0za.
+// Xenithium · NemoChonk-Nano's chat format (arch nemochonk): the prompt and the reply grammar of Mistral's Tekken v15
+// (mistral_common 1.13.1), from B-Line v1.4.4 (Apache-2.0; see NOTICE).
 #include "chat_internal.hpp"
 #include "xenithium/text/chat_formats.hpp"
 
@@ -130,19 +132,9 @@ class NemoParser final : public OutputParser {
 
 class NemoChat final : public ChatFormat {
  public:
+  // The prompt ends outside a [THINK] block. The model opens the block itself.
   bool thinking(const Value *) const override { return false; }
-  bool native_spans() const override { return true; }
-  std::vector<string_view> reasoning_efforts() const override { return {"low", "high", "max"}; }
-  string_view default_reasoning_effort() const override { return "high"; }
-  // Generic OpenAI-compatible clients also send these effort names.
-  const Value *effort_alias(const Value *effort, Value &store) const override {
-    if (!effort || !effort->is_string()) return effort;
-    if (effort->str == "minimal") store = Value::string("low");
-    else if (effort->str == "medium") store = Value::string("high");
-    else if (effort->str == "xhigh") store = Value::string("max");
-    else return effort;
-    return &store;
-  }
+  bool segmented() const override { return true; }
   std::unique_ptr<OutputParser> parser(bool, bool tools) const override {
     return std::make_unique<NemoParser>(tools, nullptr);
   }
@@ -150,18 +142,27 @@ class NemoChat final : public ChatFormat {
     return std::make_unique<NemoParser>(tools && !tools->arr.empty(), tools);
   }
 
-  bool render(const Value &messages, const Value *tools, const ChatOptions &opt,
-              std::string &out, std::string &err) const override {
+  bool render(const Value &messages, const Value *tools, const ChatOptions &opt, std::string &out, std::string &err) const override {
+    std::vector<PromptSegment> segments;
+    if (!render_segments(messages, tools, opt, segments, err)) return false;
     out.clear();
-    if (opt.spans) opt.spans->clear();
+    for (const PromptSegment &p : segments) out += p.text;
+    return true;
+  }
+
+  bool render_segments(const Value &messages, const Value *tools, const ChatOptions &opt, std::vector<PromptSegment> &out,
+                       std::string &err) const override {
+    out.clear();
     std::vector<Message> msgs;
-    if (!normalise_messages(messages, msgs, err, true, true)) return false;
-    string_view effort = default_reasoning_effort();
-    Value alias;
-    if (const Value *e = effort_for(opt, alias); e && !e->is_null())
-      effort = e->is_string() ? string_view(e->str) : string_view();
+    if (!normalise_messages(messages, msgs, err, {.keep_developer = true, .images = opt.images, .join_tool_parts = false})) return false;
+    string_view effort = "high";
+    if (const Value *e = opt.reasoning_effort; e && !e->is_null()) effort = e->is_string() ? string_view(e->str) : string_view();
+    // The names that other models take
+    if (effort == "minimal") effort = "low";
+    else if (effort == "medium") effort = "high";
+    else if (effort == "xhigh") effort = "max";
     if (opt.enable_thinking == Flag::no || (effort != "low" && effort != "high" && effort != "max"))
-      return fail(err, "NemoChonk requires reasoning. Choose reasoning_effort low, high or max.");
+      return fail(err, "NemoChonk always reasons: reasoning_effort must be low, high or max");
 
     Value schemas = Value::array();
     if (tools && !tools->is_null() && !(tools->is_array() && tools->arr.empty())) {
@@ -178,9 +179,8 @@ class NemoChat final : public ChatFormat {
 
     auto append = [&](string_view s, bool special) {
       if (s.empty()) return;
-      if (opt.spans && (opt.spans->empty() || opt.spans->back().special != special))
-        opt.spans->push_back({out.size(), special});
-      out.append(s);
+      if (out.empty() || out.back().special != special) out.push_back({std::string(), special});
+      out.back().text += s;
     };
     auto token = [&](string_view s) { append(s, true); };
     auto data = [&](string_view s) { append(s, false); };
@@ -225,7 +225,7 @@ class NemoChat final : public ChatFormat {
               if (kind == 1) {
                 token("[IMG]");
               } else if (kind == 2) {
-                return fail(err, "NemoChonk does not support video input.");
+                return fail(err, "NemoChonk has no video input");
               } else if (!um.parts[p].empty()) {
                 data(um.parts[p]);
               }

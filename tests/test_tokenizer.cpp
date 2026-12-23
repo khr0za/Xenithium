@@ -16,6 +16,7 @@
 #include <thread>
 #include <vector>
 
+#include "xenithium/text/chat.hpp"
 #include "xenithium/text/tokenizer.hpp"
 #include "xenithium/util/json.hpp"
 
@@ -623,6 +624,51 @@ int run_muse(const std::string &model, const std::string &golden_path) {
   return 0;
 }
 
+// NemoChonk-Nano (tekken.json, Tekken v15): ids equal to mistral_common's on tests/data/tokenizer_golden_nemochonk.json, of
+// texts and of whole chat requests (the nemochonk format's segments). Skips without the checkpoint's tekken.json.
+int run_nemochonk(const std::string &model, const std::string &golden_path) {
+  if (!exists(model + "/tekken.json")) {
+    std::printf("SKIP nemochonk golden: %s/tekken.json not found (set XENITHIUM_TOKENIZER_MODEL_NEMOCHONK)\n", model.c_str());
+    return 0;
+  }
+  tx::Tokenizer tok;
+  std::string err;
+  const bool ok = tok.load(model, err);
+  CHECK(ok, "nemochonk load: %s", err.c_str());
+  if (!ok) return 1;
+  json::Value g;
+  CHECK(json::parse(read_all(golden_path), g, &err), "nemochonk golden parse (%s): %s", golden_path.c_str(), err.c_str());
+  const json::Value *cases = g.get_array("cases"), *chats = g.get_array("chats");
+  const auto format = tx::open_chat_format("nemochonk");
+  if (!cases || !chats || !format) {
+    std::printf("golden missing: %s\n", golden_path.c_str());
+    return 1;
+  }
+  size_t enc_bad = 0, dec_bad = 0, chat_bad = 0;
+  for (const json::Value &c : cases->arr) {
+    const std::string &text = *c.get_string("text");
+    const std::vector<int32_t> want = to_ids(*c.get("ids")), got = tok.encode_data(text);
+    if (got != want) {
+      ++enc_bad;
+      std::printf("  nemochonk encode %s: got %s want %s\n", hex(text.substr(0, 24)).c_str(), ids_str(got, 12).c_str(), ids_str(want, 12).c_str());
+    }
+    dec_bad += tok.decode(want, false) != text;
+  }
+  for (const json::Value &c : chats->arr) {
+    tx::ChatOptions o;
+    o.reasoning_effort = c.get("effort");
+    std::vector<tx::PromptSegment> segments;
+    const bool rendered = format->render_segments(*c.get("messages"), c.get_array("tools"), o, segments, err);
+    chat_bad += !rendered || tx::encode_segments(tok, segments) != to_ids(*c.get("ids"));
+  }
+  CHECK(enc_bad == 0, "nemochonk encode mismatches: %zu", enc_bad);
+  CHECK(dec_bad == 0, "nemochonk decode mismatches: %zu", dec_bad);
+  CHECK(chat_bad == 0, "nemochonk chat mismatches: %zu", chat_bad);
+  std::printf("nemochonk golden: %zu texts, %zu chats; %zu encode, %zu decode, %zu chat mismatches\n", cases->arr.size(), chats->arr.size(), enc_bad,
+              dec_bad, chat_bad);
+  return 0;
+}
+
 // The golden by the source tree's path (a compile definition; __FILE__ can be relative to the build dir under ccache's
 // base_dir), or the file named by `env`.
 std::string golden(const char *env, const char *file) {
@@ -654,6 +700,8 @@ int main() {
   rc |= run_ds(env_ds ? env_ds : models + "ds41-flash", golden("XENITHIUM_TOKENIZER_GOLDEN_DS", "tokenizer_golden_ds41.json"));
   const char *env_mg = std::getenv("XENITHIUM_TOKENIZER_MODEL_MUSE");
   rc |= run_muse(env_mg ? env_mg : models + "Muse-Glimmer-1.5-30B-Uncensored", golden("XENITHIUM_TOKENIZER_GOLDEN_MUSE", "tokenizer_golden_muse_glimmer.json"));
+  const char *env_nc = std::getenv("XENITHIUM_TOKENIZER_MODEL_NEMOCHONK");
+  rc |= run_nemochonk(env_nc ? env_nc : models + "NemoChonk-Nano-95B-A7B-Preview", golden("XENITHIUM_TOKENIZER_GOLDEN_NEMOCHONK", "tokenizer_golden_nemochonk.json"));
   std::printf("tokenizer: %d checks, %d failed\n", g_checks, g_failures);
   return (g_failures || rc) ? 1 : 0;
 }

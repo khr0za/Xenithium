@@ -241,4 +241,6 @@ std::unique_ptr<ChatFormat> make_inkling2_chat_format();
 // Muse-Glimmer-1.5's format (parser_muse_glimmer.cpp): one recipient per message + <atem:invoke> tool calls. The prompt
 // comes from the checkpoint's chat_template.jinja (no built-in renderer).
 std::unique_ptr<ChatFormat> make_muse_glimmer_chat_format();
+// NemoChonk-Nano's format (template_nemochonk.cpp): Tekken v15 segments; [THINK] reasoning and [TOOL_CALLS] calls.
+std::unique_ptr<ChatFormat> make_nemochonk_chat_format();
 }  // namespace xenithium:text

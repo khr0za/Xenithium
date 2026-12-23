@@ -43,7 +43,7 @@ target_link_libraries(xenithium_settings PUBLIC xenithium_util)
 add_library(xenithium_text STATIC
   text/tokenizer.cpp text/unicode.cpp text/json_constraint.cpp text/jinja.cpp text/chat_registry.cpp
   text/chat/request.cpp text/chat/template_qwen38.cpp text/chat/template_nanbeige.cpp text/chat/template_flint.cpp text/chat/template_qwen4.cpp
-  text/chat/template_glm53.cpp text/chat/template_inkling2.cpp
+  text/chat/template_glm53.cpp text/chat/template_nemochonk.cpp text/chat/template_inkling2.cpp
   text/chat/parse_args.cpp text/chat/parser_qwen3.cpp text/chat/parser_glm47.cpp text/chat/parser_deepseek41.cpp text/chat/parser_muse_glimmer.cpp
   text/chat/formats.cpp)
 xenithium_host(xenithium_text)

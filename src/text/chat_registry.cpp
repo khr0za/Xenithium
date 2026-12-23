@@ -52,6 +52,8 @@ std::unique_ptr<ChatFormat> open_chat_format(std::string_view format_id) {
   if (format_id == "inkling2") return make_inkling2_chat_format();
   // Muse-Glimmer-1.5: chat_template.jinja through Jinja, messages by recipient (self = reasoning), atem tool calls
   if (format_id == "muse_glimmer") return make_muse_glimmer_chat_format();
+  // NemoChonk-Nano: Tekken v15 segments, [THINK] reasoning + [TOOL_CALLS]NAME[ARGS]{...}
+  if (format_id == "nemochonk") return make_nemochonk_chat_format();
   return nullptr;
 }
 

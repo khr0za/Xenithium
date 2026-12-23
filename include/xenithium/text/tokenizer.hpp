@@ -11,6 +11,7 @@
 // A third source, the tokenizer of a .basalt pack (arch inkling2): tokenizer.json is then a small description
 // ("model": "gpt2", "pre": "inkling2") beside vocab.json, merges.txt and token_type.json; the pre-tokenizer is OpenAI's
 // o200k expression, no normaliser, the same byte-level BPE.
+// A fourth, a checkpoint in Mistral's own format (arch nemochonk): tekken.json, version v15, ranked raw-byte BPE.
 // The gate is id equality on a golden corpus per pipeline
 // (tests/test_tokenizer.cpp; tests/data/tokenizer_golden.json, tokenizer_golden_sp.json).
 #pragma once
