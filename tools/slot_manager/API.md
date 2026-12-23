@@ -83,11 +83,11 @@ One entry for each variant. The site can group them by `root`.
 {"slots": [{
    "slot": 0, "cards": [0, 1], "socket": 0, "state": "ready",
    "model": "qwen4-35b:fp8-bf16", "claimed_by": null, "note": null,
-   "running": 2, "idle_s": 0, "unload_in_s": null,
+   "running": 2, "agents": 1, "idle_s": 0, "unload_in_s": null,
    "tokens_per_s": {"answer": 310.5, "prompt": 0.0},
    "kv": {"used_tokens": 61000, "pool_tokens": 819200, "limit_tokens": 819200, "planned_tokens": 77000}}],
  "cards": [{"card": 0, "slot": 0, "model": "qwen4-35b:fp8-bf16", "vram_used_gib": 27.9, "vram_total_gib": 32, "watts": 118.0, "watts_note": null, "warning": null}],
- "queue": [{"kind": "chat", "model": "qwen4-35b:fp8-bf16", "session_id": "chat-81", "place": 1, "of": 2, "waited_s": 4}],
+ "queue": [{"kind": "chat", "model": "qwen4-35b:fp8-bf16", "session_id": "chat-81", "priority": "chat", "place": 1, "of": 2, "waited_s": 4}],
  "models": ["(the entries of GET /v1/models)"],
  "idle_minutes": 15,
  "kv_store": {"used_gib": 41.3, "limit_gib": 200, "keep_days": 14, "chats": 37, "oldest_used_at": 1798026000000}}
@@ -96,6 +96,7 @@ One entry for each variant. The site can group them by `root`.
 - Slot `state`: `free`, `loading`, `ready`, `draining` (it finishes its requests, then it unloads), `stopping`, `reserved` (kept free, `note` says why), `external` (another program holds the cards, `note` says which).
 - `kv`: `used_tokens` and `pool_tokens` come from the engine. `planned_tokens` is what the running requests can need, prompt and answer. A new request waits if it brings `planned_tokens` above `limit_tokens`.
 - `claimed_by`: a load waits for this slot.
+- `running` counts all requests on the slot, and `agents` is the part of agents.
 - `kv_store`: the store on disk, or `null`. `oldest_used_at` is the last use of the oldest chat, in ms. If the store is nearly full and this time is less than `keep_days` ago, chats go before their time ends.
 - `unload_in_s`: seconds until the automatic unload. It is `null` while a request runs. Each request sets it back to `idle_minutes`.
 - `warning` of a card is `null`, or a text to show to the user. Before each load, the manager sets the power limit of the cards to `card_watt_limit` of `models.json`. The text says if that failed. The model works in that case too.
