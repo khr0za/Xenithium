@@ -5,7 +5,7 @@ core5_watch.py [--config FILE] collect
 core5_watch.py [--config FILE] report [--hours 24] [--requests 10] [--json]
 core5_watch.py [--config FILE] power [--days 7] [--json]
 """
-import argparse, bisect, csv, glob, gzip, hashlib, json, os, re, selectors, shutil, subprocess, sys, time, urllib.request
+import argparse, bisect, csv, fcntl, glob, gzip, hashlib, json, os, re, selectors, shutil, subprocess, sys, time, urllib.request
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -13,7 +13,8 @@ CONFIG = {
     "dir": "~/watch",             # the folder of the log files
     "cards": [],                  # the PCI address of each card, in the order of the card numbers
     "unit": "asrock-llm.service",
-    "idle_unit": "idle-power.service",
+    "idle_unit": "idle-power.service", "idle_timer": "idle-power.timer",
+    "gpu_lock": None,             # the file that a program locks when it needs all cards. The idle-power timer wakes no card then
     "health": "http://127.0.0.1:8000/health",
     "models": None,               # models.json of the server, for the expected speeds
     "engine_logs": None,          # the folder with replica_<slot>.log
@@ -26,6 +27,7 @@ CONFIG = {
     "cap_w": 150, "hot_c": 85, "slow_share": 0.7, "slow_load_s": 60, "long_wait_s": 60,
 }
 CARD_S, SYSTEM_S, CAP_S, POWER_S = 5, 60, 600, 300
+POWER_AT = 15  # The power line is made 15 s after the full 5 minutes: idle-power.timer wakes each unused card at second 20 of each minute.
 EASTERN = ZoneInfo("America/New_York")
 
 # ---- The rules for log lines: (kind, pattern). The first match wins. The named groups become fields of the event.
@@ -234,7 +236,7 @@ class Cards:
     def __init__(self, addresses, debug="/sys/kernel/debug/dri", pci="/sys/bus/pci/devices", proc="/proc"):
         self.addresses, self.debug, self.pci, self.proc = addresses, debug, pci, proc
         self.holders, self.kept, self.names, self.fds, self.missing = {}, {}, {}, {}, set()
-        self.sums = {}  # card -> [joules, seconds, highest watts] since the power log took them
+        self.sums = {}  # card in use -> [joules, seconds, highest watts] since the power log took them
 
     def clients(self, card):
         found = re.findall(r"^\s*\S.*?\s+(\d+)\s+\d+\s+[yn]\s+[yn]\s+\d+\s", read(f"{self.debug}/{self.addresses[card]}/clients"), re.M)
@@ -347,7 +349,7 @@ class Power:
     """power-YYYY-MM.csv: the average watts of each 5 minutes. These files are not deleted."""
 
     def __init__(self, cfg, cards, cpu):
-        self.cfg, self.cards, self.cpu, self.began, self.used = cfg, cards, cpu, time.monotonic(), set()
+        self.cfg, self.cards, self.cpu, self.began, self.used, self.energy = cfg, cards, cpu, time.monotonic(), set(), {}
 
     def add(self, used):
         self.cpu.add()
@@ -356,17 +358,22 @@ class Power:
     def line(self, now):
         """The values since the last call, or None for less than half of the time."""
         cfg, cards = self.cfg, self.cards
+        measured = self.counters(now) if cfg["read_cards"] else {}
         seconds, self.began = time.monotonic() - self.began, time.monotonic()
         cpu, sums, used = self.cpu.watts(), cards.sums, sorted(self.used)
         cards.sums, self.used = {}, set()
         if seconds < POWER_S / 2:
             return None
-        row = {"time_utc": f"{datetime.fromtimestamp(now, timezone.utc):%Y-%m-%dT%H:%M:%SZ}", "time_eastern": f"{datetime.fromtimestamp(now, EASTERN):%Y-%m-%d %I:%M %p %Z}"}
+        full = now // POWER_S * POWER_S
+        row = {"time_utc": f"{datetime.fromtimestamp(full, timezone.utc):%Y-%m-%dT%H:%M:%SZ}", "time_eastern": f"{datetime.fromtimestamp(full, EASTERN):%Y-%m-%d %I:%M %p %Z}"}
         watts, assumed = {}, []
         for c in range(len(cfg["cards"])) if cfg["read_cards"] else ():
-            joules, measured, _ = sums.get(c, (0, 0, 0))
-            rest = max(0, seconds - measured)
-            watts[c] = round((joules + rest * self.idle(c)) / (measured + rest), 1)
+            if c in measured:
+                watts[c] = round(measured[c], 1)
+                continue
+            joules, in_use, _ = sums.get(c, (0, 0, 0))
+            rest = max(0, seconds - in_use)
+            watts[c] = round((joules + rest * self.idle(c)) / (in_use + rest), 1)
             if rest > 0.1 * seconds:
                 assumed.append(c)
         row.update({f"card{c}_w": watts.get(c, "") for c in range(len(cfg["cards"]))})
@@ -377,12 +384,45 @@ class Power:
                    used_cards=" ".join(map(str, used)) if watts else "not read", assumed_cards=" ".join(map(str, assumed)))
         return row
 
-    def idle(self, card):
+    def counters(self, now):
+        """card -> the average watts since the last read of its energy counter. One read for each card."""
+        out, wakes = {}, None
+        for c, pci in enumerate(self.cfg["cards"]):
+            if not self.cards.holders.get(c) and self.state(c) in ("unused, low power", "in use"):
+                # This read can lock the card at 42 W. So it is only for the seconds before the timer wakes the card.
+                if wakes is None:
+                    wakes = POWER_AT <= now % 60 < POWER_AT + 4 and self.timer_wakes_cards()
+                if not wakes:
+                    continue
+            try:
+                at, energy = time.monotonic(), int(read(glob.glob(f"{self.cards.pci}/{pci}/hwmon/hwmon*")[0] + "/energy1_input"))
+            except (OSError, IndexError):
+                continue
+            old, self.energy[c] = self.energy.get(c), (at, energy)
+            if old and energy >= old[1] and at - old[0] < 1500:  # The counter of the card starts again after 262 kJ, that is 29 minutes at 150 W.
+                out[c] = (energy - old[1]) / 1e6 / (at - old[0])
+        return out
+
+    def timer_wakes_cards(self):
+        if subprocess.run(["systemctl", "is-active", "-q", self.cfg["idle_timer"]]).returncode:
+            return False
+        if self.cfg["gpu_lock"]:
+            with open(self.cfg["gpu_lock"]) as f:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)  # The end of "with" gives it back.
+                except OSError:
+                    return False
+        return True
+
+    def state(self, card):
+        """What the idle-power service says about the card, or None if it does not manage the card."""
         try:
-            low = read(self.cfg["low_power_state"].format(card)) == "unused, low power"
+            return read(self.cfg["low_power_state"].format(card))
         except OSError:
-            low = False
-        return self.cfg["low_idle_w" if low else "idle_w"]
+            return None
+
+    def idle(self, card):
+        return self.cfg["low_idle_w" if self.state(card) == "unused, low power" else "idle_w"]
 
     def write(self, now):
         if row := self.line(now):
@@ -504,9 +544,9 @@ def collect(cfg):
         files.write("events", events)
         power.add(used or ())
 
-        def full(seconds):
-            return tick * CARD_S // seconds != old * CARD_S // seconds
-        if full(POWER_S) and not files.paused:
+        def full(seconds, after=0):
+            return (tick * CARD_S - after) // seconds != (old * CARD_S - after) // seconds
+        if full(POWER_S, POWER_AT) and not files.paused:
             power.write(now)
         if full(SYSTEM_S):
             files.clean()

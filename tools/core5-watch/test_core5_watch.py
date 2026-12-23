@@ -194,7 +194,7 @@ class PowerLog(unittest.TestCase):
             with open(f"{d}/state.2", "w") as f:
                 f.write("unused, low power\n")
             cfg = {**w.CONFIG, "dir": d, "cards": CARDS, "low_power_state": d + "/state.{}"}
-            power = w.Power(cfg, w.Cards(CARDS), w.CpuEnergy(d))
+            power = w.Power(cfg, w.Cards(CARDS, pci=d), w.CpuEnergy(d))
             for i, energy in enumerate((29_467_389_013, 15_000_000_000)):  # CPU 0 used 30 kJ and its counter started again. CPU 1 used 15 kJ.
                 with open(f"{d}/intel-rapl:{i}/energy_uj", "w") as f:
                     f.write(str(energy))
@@ -215,6 +215,31 @@ class PowerLog(unittest.TestCase):
             files = w.Files({**cfg, "min_free_gb": 0})
             files.clean()
             self.assertTrue(os.path.exists(f"{d}/power-2026-12.csv"))
+
+
+    def test_reads_an_unused_card_only_before_the_timer_wakes_it(self):
+        with tempfile.TemporaryDirectory() as d:
+            for pci in CARDS:
+                os.makedirs(f"{d}/{pci}/hwmon/hwmon7")
+            for card, state in ((0, "unused, low power"), (1, "off, old values are back")):
+                with open(f"{d}/state.{card}", "w") as f:
+                    f.write(state)
+            cards = w.Cards(CARDS, pci=d)
+            power = w.Power({**w.CONFIG, "cards": CARDS, "low_power_state": d + "/state.{}"}, cards, None)
+
+            def counters(second, timer, joules, seconds):
+                for pci in CARDS:
+                    with open(f"{d}/{pci}/hwmon/hwmon7/energy1_input", "w") as f:
+                        f.write(str(joules * 1000000))
+                power.timer_wakes_cards = lambda: timer
+                power.energy = {c: (at - seconds, e) for c, (at, e) in power.energy.items()}
+                return {c: round(x) for c, x in power.counters(T0 // 60 * 60 + second).items()}
+            self.assertEqual(counters(15, True, 1000, 0), {})
+            self.assertEqual(counters(15, True, 2800, 300), {0: 6, 1: 6, 2: 6})
+            self.assertEqual(counters(30, True, 4600, 300), {1: 6, 2: 6})  # Card 0 is asleep, and the timer already came.
+            self.assertEqual(counters(15, False, 6400, 300), {1: 6, 2: 6})
+            self.assertEqual(counters(15, True, 8200, 300), {0: 6, 1: 6, 2: 6})  # The difference covers the full 15 minutes.
+            self.assertEqual(counters(15, True, 9000, 1600), {})  # Too long: the counter of the card can start again.
 
 
 class Limits(unittest.TestCase):

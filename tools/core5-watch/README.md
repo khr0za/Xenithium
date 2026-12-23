@@ -31,11 +31,14 @@ The logs hold no text of a chat. Of a request line, only the fields in `REQUEST`
 
 ## The power file
 
-Each line is the average of the 5 minutes that end at its time. It comes from the energy counters, not from single samples.
+Each line is an average, from the energy counters of the cards and the CPUs. The reads are 15 s after the full 5 minutes. The reason: a read can
+lock an unused card at 42 W, and `idle-power.timer` wakes each unused card at second 20 of each minute. So a lock lasts about 5 s. The service
+does not read a sleeping card if the timer is off, or if a program has the lock `gpu_lock`, because the timer wakes no card then.
 
-- `cardN_w`: the average of a card. `cardN_max_w`: the highest average of 5 s, only for a card in use.
-- `assumed_cards`: cards that no program used for more than 10% of the time. For that part, the service reads no sensor and uses a value that
-  was measured before: `low_idle_w` (6 W) if the idle-power service has the card in low power, else `idle_w` (41 W).
+- `cardN_w`: the average of a card since the last read of its counter. After a skipped read, the next value covers the longer time.
+- `cardN_max_w`: the highest average of 5 s, only for a card in use.
+- `assumed_cards`: cards without a read for this line. For the time that such a card was unused, the value is one that was measured before:
+  `low_idle_w` (6 W) if the idle-power service has the card in low power, else `idle_w` (41 W).
 - `sum_w`: all cards and both CPUs. If `used_cards` is `not read`, only the CPUs.
 - `wall_w_estimate`: (`sum_w` + `fixed_w`) / `supply_efficiency`. **This is an estimate.** The board controller has inputs for the power supplies, but
   they give no reading. `fixed_w` is 150 W, added from typical values and not measured: 32 RAM modules at 3 W, board with controller and
@@ -45,7 +48,8 @@ Each line is the average of the 5 minutes that end at its time. It comes from th
 
 A sensor read can lock an unused card at 42 W in place of 6 W. So the service reads only the list `clients` of the DRM core for each card. It
 reads the sensors of a card only while a program that was there 5 s before still has it open. After the last program closes the card, it
-reads nothing more. Do not add a read of hwmon, frequency or PCIe link files outside `Cards.measure`.
+reads nothing more. The one exception is the energy counter for the power file, see above.
+Do not add another read of hwmon, frequency or PCIe link files outside `Cards.measure`.
 
 ## Add a problem rule
 
