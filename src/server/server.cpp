@@ -284,10 +284,15 @@ bool read_session_id(const Value& r, std::string& out, ApiError& err) {
   return true;
 }
 
-// `priority` (an extension): "agent" = the KV store deletes this chat before the others. Absent or any other value: a chat.
-bool read_agent(const Value& r) {
-  const std::string* v = r.get_string("priority");
-  return v && *v == "agent";
+// `session_class` (an extension): "agent" = at a limit the KV store deletes this chat before those of the class "chat" (the
+// default).
+bool read_session_class(const Value& r, bool& agent, ApiError& err) {
+  const Value* v = r.get("session_class");
+  if (!v || v->is_null()) return true;
+  agent = v->is_string() && v->str == "agent";
+  if (agent || (v->is_string() && v->str == "chat")) return true;
+  err = {400, "session_class must be \"chat\" or \"agent\"", "BadRequestError", "session_class"};
+  return false;
 }
 
 // OpenAI `logit_bias`: {"<token id>": bias}, bias in [-100, 100].
@@ -2633,8 +2638,8 @@ struct Server::Impl final : core::EventSink {
 
     core::SamplingParams& sp = p.sp;
     std::vector<std::string>& stops = p.stops;
-    if (!parse_sampling(r, chat, prompt.size(), sp, stops, err) || !read_session_id(r, sp.session_id, err)) return send_error(err);
-    sp.agent = read_agent(r);
+    if (!parse_sampling(r, chat, prompt.size(), sp, stops, err) || !read_session_id(r, sp.session_id, err) || !read_session_class(r, sp.agent, err))
+      return send_error(err);
     // the prefix cache's mark of a chat request = where its last message header (the generation
     // prompt, "<|im_start|>assistant\n...") starts: the conversation's next turn renders everything before it the same
     // way and differs from there (the reply, rendered back without its reasoning, or other text)

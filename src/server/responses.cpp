@@ -258,7 +258,7 @@ bool to_chat(const Value &r, Value &chat, std::string &err, std::string &param) 
   for (const char *k : {"model", "stream", "temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty",
                         "repetition_penalty", "seed", "stop", "ignore_eos", "logit_bias", "parallel_tool_calls",
                         "chat_template_kwargs", "skip_special_tokens", "include_stop_str_in_output", "min_tokens", "session_id",
-                        "priority"})
+                        "session_class"})
     if (const Value *v = r.get(k)) chat.set(k, *v);
   return true;
 }

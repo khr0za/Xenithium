@@ -310,7 +310,7 @@ std::string chat_json(const Chat &c) {
   o.set("version", Value::integer(kKvStoreVersion));
   o.set("session", Value::string(c.session));
   o.set("model", Value::string(c.model));
-  if (c.agent) o.set("priority", Value::string("agent"));  // absent: a chat, as in the records of the engines before it
+  if (c.agent) o.set("class", Value::string("agent"));  // absent: a chat, as in the records of the engines before it
   o.set("tokens", Value::integer(c.tokens));
   o.set("last_used_ms", Value::integer(c.last_used_ms));
   for (const ChatState &s : c.states) {
@@ -357,8 +357,8 @@ std::optional<Chat> chat_of(const std::string &path, bool &read) {
   ok &= num(o, "version") == kKvStoreVersion;
   c.session = str(o, "session");
   c.model = str(o, "model");
-  const std::string *priority = o.get_string("priority");
-  c.agent = priority && *priority == "agent";
+  const std::string *cls = o.get_string("class");
+  c.agent = cls && *cls == "agent";
   c.tokens = num(o, "tokens");
   c.last_used_ms = num(o, "last_used_ms");
   const json::Value *states = o.get_array("states"), *blocks = o.get_array("blocks");
@@ -582,8 +582,14 @@ struct KvStore::Impl {
     e.ram.reset();
   }
   void evict(Bin &bin) {
-    for (const bool agent : {true, false})
-      while (st.ram_bytes > ram_now && !lru[agent].empty()) leave_ram(*lru[agent].back(), bin);
+    while (st.ram_bytes > ram_now && !lru[1].empty()) leave_ram(*lru[1].back(), bin);
+    if (st.ram_bytes <= ram_now || lru[0].empty()) return;
+    // agents' files on their way to the disk leave soon: no other chat goes for the first GiB of them
+    uint64_t soon = 0;
+    if (ram_now == st.ram_limit)
+      for (const EntryP &e : writes) soon += e->agent && e->ram ? e->bytes : 0;
+    soon = std::min(soon, kPendingFloor);
+    while (st.ram_bytes > ram_now + soon && !lru[0].empty()) leave_ram(*lru[0].back(), bin);
   }
   void forget(const KvKey &k, bool file, Bin &bin) {
     const EntryP e = known(k);
@@ -1016,7 +1022,7 @@ struct KvStore::Impl {
 
   struct Days {
     double chat = 0, agent = 0;
-    int64_t ms(bool a) const { return static_cast<int64_t>((a ? std::min(agent, chat) : chat) * 24.0 * static_cast<double>(kHourMs)); }
+    int64_t ms(bool a) const { return static_cast<int64_t>(std::min(a ? std::min(agent, chat) : chat, 1e6) * 24.0 * static_cast<double>(kHourMs)); }
   };
   Days days() const { return {cfg.days, cfg.agent_days}; }
   // The days of another layout: its own server's settings.
@@ -1121,13 +1127,18 @@ struct KvStore::Impl {
       });
     std::sort(all.begin(), all.end(), [](const Record &x, const Record &y) { return x.used < y.used; });
     int64_t left = cfg.disk_free ? cfg.disk_free() : static_cast<int64_t>(fs::space(cfg.dir, ec).available);
+    bool in_use = false, dropped = false;  // agents' chats that the disk limit did not get, or got
     const auto drop = [&](Record &r, bool old) {
       Layout &l = layouts[r.layout];
       if (l.path == root) {
         Bin bin;
         const Lock lk(mu);
         const auto it = chat.find(r.id);
-        if (it == chat.end() || it->second.last_used_ms != r.used) return;  // used since
+        if (it == chat.end()) return;
+        if (it->second.last_used_ms != r.used || it->second.agent != r.agent) {  // used since
+          in_use |= r.agent;
+          return;
+        }
         remove_chat(r.id, true, bin);
       } else {
         ::unlink((l.path + "/chats/" + r.id + ".json").c_str());
@@ -1144,21 +1155,22 @@ struct KvStore::Impl {
       }
       const Lock lk(mu);
       ++(old ? st.chats_expired : st.chats_dropped);
-      if (!old && r.agent) ++st.agent_chats_dropped;
+      if (!old && r.agent) ++st.agent_chats_dropped, dropped = true;
     };
     // the chats past their days; then, while the disk is too full, the least recently used ones: agents' chats first
     for (Record &r : all)
       if (now - r.used >= layouts[r.layout].days.ms(r.agent)) drop(r, true);
-    const uint64_t limit = static_cast<uint64_t>(cfg.disk_gib * kGiB), low = limit / 20 * 19;
+    const uint64_t limit = static_cast<uint64_t>(cfg.disk_gib * kGiB);
     for (const bool agent : {true, false}) {
       // Files that no chat names yet are of requests that run: other people's chats do not go for them.
       uint64_t loose = 0;
       if (!agent)
         for (const Layout &l : layouts)
           for (const auto &[k, f] : l.files) loose += f.refs > 0 ? 0 : f.bytes;
-      const bool over = total - loose > limit || (agent && make_room);
+      const bool over = total - loose > limit && (agent || !in_use), some = agent && make_room;
+      const uint64_t low = over ? limit / 20 * 19 : limit / 50 * 49;  // for an agent's new file only a little: the newest chats stay
       for (Record &r : all)
-        if (!r.gone && r.agent == agent && ((over && total - loose > low) || left < kKeepFree)) drop(r, false);
+        if (!r.gone && r.agent == agent && (((over || some) && total - loose > low) || left + static_cast<int64_t>(loose) < kKeepFree)) drop(r, false);
     }
     for (const Layout &l : layouts) {  // an empty layout that is not in use (a server that still runs makes its folders again)
       const auto made = stamp_of(l.path + "/layout.json");
@@ -1169,6 +1181,7 @@ struct KvStore::Impl {
     const Lock lk(mu);
     st.disk_bytes = total;
     since_sweep = 0;
+    if (make_room && !dropped) room_at = std::chrono::steady_clock::now() + std::chrono::minutes(10);  // the others' chats fill it: no new try soon
   }
 
   bool flush(double seconds) {
@@ -1298,7 +1311,7 @@ bool KvStore::save(int owner, const KvKey &key, size_t bytes, Fill fill, bool ag
     e->asked_ms = now;
   } else if (d.st.pending_bytes > 0 && d.st.pending_bytes + bytes > std::max(kPendingFloor, d.ram_now)) {
     ok = false;
-  } else if (agent && d.st.disk_bytes + d.st.pending_bytes + file_bytes(bytes) > d.st.disk_limit) {
+  } else if (agent && !d.refs.contains(key) && d.st.disk_bytes + d.st.pending_bytes + file_bytes(bytes) > d.st.disk_limit) {  // (a state that a record names is saved: the record goes without it)
     ok = false;
     d.room = true;
     if (const auto t = std::chrono::steady_clock::now(); t - d.room_at > std::chrono::seconds(10)) d.room_at = t, d.sweep_now = true, d.keep_cv.notify_one();

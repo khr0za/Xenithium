@@ -79,7 +79,7 @@ struct SamplingParams {
   // The chat this request belongs to (`session_id`; empty = none): the KV store lists, keeps and deletes by it. The cache
   // itself is found by the prompt's tokens.
   std::string session_id;
-  bool agent = false;  // its `priority` is "agent": at a limit the KV store deletes its chat before the others
+  bool agent = false;  // its `session_class` is "agent": at a limit the KV store deletes its chat before the others
   SteerParams steer;
 
   // Plain greedy decoding: the device's own picks, no logits leave the cards.

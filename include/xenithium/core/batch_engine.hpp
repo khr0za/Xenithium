@@ -1020,7 +1020,7 @@ class BatchEngine final : public Engine {
     int tier = -1;  // the YaRN tier of its sequence (a prefix is reused in that tier only)
     int64_t pend = -1;  // parked: its last prompt's length (prefix_slot_reserve; -1: none)
     std::string session;  // parked: its last request's session_id
-    bool agent = false;   // and priority
+    bool agent = false;   // and session_class
     int64_t last_used_ms = 0;  // parked: Unix ms
   };
   const Req *busy(int slot) const;  // the active request on the slot (null: free)
