@@ -7,6 +7,7 @@
 #include <map>
 #include <mutex>
 #include <unordered_map>
+#include <utility>
 
 namespace xenithium::text {
 
@@ -778,7 +779,7 @@ class Spec;
 
 class Constraint final : public core::TokenConstraint {
  public:
-  Constraint(const Spec &s, int32_t start_after);
+  Constraint(const Spec &s, int32_t start_after, int32_t opener);
   const uint64_t *allowed() override;
   void accept(int32_t token) override;
   bool failed() const { return failed_; }
@@ -787,16 +788,20 @@ class Constraint final : public core::TokenConstraint {
 
  private:
   const Spec &s_;
+  const int32_t start_after_, opener_;
+  bool first_;  // the next token is the first one and may be opener_
   int32_t wait_;
   bool failed_ = false;
   std::vector<Config> set_;
   std::shared_ptr<const std::vector<uint64_t>> mask_;  // keeps the cached mask alive
+  std::vector<uint64_t> first_mask_;
 };
 
 class Spec final : public core::ConstraintSpec {
  public:
-  Spec(Grammar g, std::shared_ptr<const ConstraintVocab> v, int32_t start_after) : g_(std::move(g)), v_(std::move(v)), start_after_(start_after) {}
-  std::unique_ptr<core::TokenConstraint> start() const override { return std::make_unique<Constraint>(*this, start_after_); }
+  Spec(Grammar g, std::shared_ptr<const ConstraintVocab> v, int32_t start_after, int32_t opener)
+      : g_(std::move(g)), v_(std::move(v)), start_after_(start_after), opener_(opener) {}
+  std::unique_ptr<core::TokenConstraint> start() const override { return std::make_unique<Constraint>(*this, start_after_, opener_); }
   const Grammar &grammar() const { return g_; }
   const ConstraintVocab::Impl &vocab() const { return v_->impl(); }
 
@@ -886,24 +891,34 @@ class Spec final : public core::ConstraintSpec {
 
   Grammar g_;
   std::shared_ptr<const ConstraintVocab> v_;
-  int32_t start_after_;
+  int32_t start_after_, opener_;
   mutable std::mutex mu_;
   mutable std::unordered_map<std::string, std::shared_ptr<const std::vector<uint64_t>>> cache_;
 };
 
-Constraint::Constraint(const Spec &s, int32_t start_after) : s_(s), wait_(start_after) { set_.push_back(s.grammar().initial()); }
+Constraint::Constraint(const Spec &s, int32_t start_after, int32_t opener)
+    : s_(s), start_after_(start_after), opener_(opener), first_(opener >= 0), wait_(first_ ? -1 : start_after) {
+  set_.push_back(s.grammar().initial());
+}
 
 const uint64_t *Constraint::allowed() {
   if (wait_ >= 0 || failed_) return nullptr;
   bool computed = false;
   mask_ = s_.mask(set_, computed);
   if (computed) ++this->computed;
-  return mask_->data();
+  if (!first_) return mask_->data();
+  first_mask_ = *mask_;
+  first_mask_[static_cast<size_t>(opener_) >> 6] |= 1ull << (opener_ & 63);
+  return first_mask_.data();
 }
 
 bool Constraint::complete() const { return wait_ < 0 && !failed_ && s_.can_end(set_); }
 
 void Constraint::accept(int32_t token) {
+  if (std::exchange(first_, false) && token == opener_) {
+    wait_ = start_after_;
+    return;
+  }
   if (wait_ >= 0) {
     if (token == wait_) wait_ = -1;
     return;
@@ -987,7 +1002,7 @@ std::shared_ptr<const core::ConstraintSpec> tool_calls_constraint(ToolArgs tools
 
 std::shared_ptr<const core::ConstraintSpec> compile_json_constraint(const json::Value &schema, bool raw_choice,
                                                                     std::shared_ptr<const ConstraintVocab> vocab, int32_t start_after,
-                                                                    std::string &err, bool any_order) {
+                                                                    std::string &err, bool any_order, int32_t opener) {
   Grammar g;
   if (raw_choice) {
     if (!schema.is_array() || schema.arr.empty()) {
@@ -1021,7 +1036,7 @@ std::shared_ptr<const core::ConstraintSpec> compile_json_constraint(const json::
     g.nodes = std::move(c.nodes_);
     g.root = root;
   }
-  return std::make_shared<Spec>(std::move(g), std::move(vocab), start_after);
+  return std::make_shared<Spec>(std::move(g), std::move(vocab), start_after, opener);
 }
 
 WalkResult walk_constraint(const core::ConstraintSpec &spec, const std::vector<int32_t> &ids) {

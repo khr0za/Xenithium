@@ -3101,6 +3101,29 @@ void constraint_cases(const text::Tokenizer &tok, int64_t vocab, int32_t eos, co
     expect(offered("{") && !offered("\n\n") && !offered("\n") && !offered(" ") && rg.first_rejected < 0 && rg.complete && rb.first_rejected >= 0,
            label + ": after </think> the JSON starts at once (\"{\" offered, no whitespace before the root value)");
   }
+  {  // a model that opens its reasoning itself: <think> may come first, then the constraint starts after </think>; else at once
+    json::Value s;
+    json::parse(R"({"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]})", s);
+    std::string err;
+    const int32_t open = tok.token_id("<think>"), close = tok.token_id("</think>");
+    const auto spec = text::compile_json_constraint(s, false, cv, close, err, false, open);
+    auto passes = [&](std::vector<int32_t> head, const std::string &answer) {
+      for (int32_t t : tok.encode(answer)) head.push_back(t);
+      auto k = spec->start();
+      for (int32_t t : head) {
+        const uint64_t *m = k->allowed();
+        if (m && !((m[t >> 6] >> (t & 63)) & 1)) return false;
+        k->accept(t);
+      }
+      const uint64_t *m = k->allowed();
+      return m && ((m[eos >> 6] >> (eos & 63)) & 1);
+    };
+    std::vector<int32_t> thought{open};
+    for (int32_t t : tok.encode("the user wants {a number")) thought.push_back(t);
+    thought.push_back(close);
+    expect(passes({}, R"({"n":7})") && passes(thought, R"({"n":7})") && !passes({}, "seven") && !passes(thought, "seven") && !passes(tok.encode("{"), "<think>"),
+           label + ": a reply may open its own reasoning, then or at once the JSON starts");
+  }
   {  // tool calls (\1 call, \2 arguments, \3 end): free text, then each call's arguments by its tool's schema
     const int32_t call = tok.token_id("<|im_start|>"), args = tok.token_id("</think>");
     auto of = [&](const char *schema) {
