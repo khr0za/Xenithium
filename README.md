@@ -14,10 +14,10 @@ Measured on Arc Pro B70 cards with a limit of 150 W for each card. The speeds ar
 
 | Model | Cards | Weights | KV cache | 1 stream | 16 streams | Reading a 16K prompt | KLD |
 | :--- | ---: | :--- | :--- | ---: | ---: | ---: | ---: |
-| **Qwen4-35B-A3B** | 2 | FP8 experts, int8 for the rest | BF16 | @Q4_1@ | @Q4_16@ | @Q4_P@ | @Q4_K@ |
-| **NemoChonk-Nano-95B** | 2 | MXFP4 (4-bit) experts, int8 for the rest | int8 | @NC_1@ | @NC_16@ | @NC_P@ | @NC_K@ |
-| **Qwen3.8-27B** | 2 | int8 | BF16 | @Q3_1@ | @Q3_16@ | @Q3_P@ | @Q3_K@ |
-| **Muse-Glimmer-1.5-30B** | 2 | int8 | BF16 | @MU_1@ | @MU_16@ | @MU_P@ | @MU_K@ |
+| **Qwen4-35B-A3B** | 2 | FP8 experts, int8 for the rest | BF16 | 282 | 857 | 8,395 | 0.0179 |
+| **NemoChonk-Nano-95B** | 2 | MXFP4 (4-bit) experts, int8 for the rest | int8 | 162 | 623 | 5,187 | 0.0028 |
+| **Qwen3.8-27B** | 2 | int8 | BF16 | 100 | 448 | 2,190 | 0.0044 |
+| **Muse-Glimmer-1.5-30B** | 2 | int8 | BF16 | 56 | 394 | 2,234 | 0.0008 |
 | **DeepSeek-V4.1-Flash** ¹ | 8 | GGUF UD-IQ3_XXS (3-bit) | BF16 | 98 | 686 | 5,313 | 0.0200 ² |
 | **DeepSeek-V4.1-Flash** ¹ | 8 | GGUF UD-Q4_K_XL (4-bit) | BF16 | – | 548 | – | 0.0047 ² |
 
@@ -36,10 +36,10 @@ The table shows short tests at temperature 0. A normal chat is slower: with 1 st
 
 | Model | 4 streams | 8 streams |
 | :--- | ---: | ---: |
-| Qwen4-35B-A3B | @Q4_4@ | @Q4_8@ |
-| NemoChonk-Nano-95B | @NC_4@ | @NC_8@ |
-| Qwen3.8-27B | @Q3_4@ | @Q3_8@ |
-| Muse-Glimmer-1.5-30B | @MU_4@ | @MU_8@ |
+| Qwen4-35B-A3B | 631 | 739 |
+| NemoChonk-Nano-95B | 349 | 512 |
+| Qwen3.8-27B | 263 | 341 |
+| Muse-Glimmer-1.5-30B | 187 | 262 |
 
 **8 cards as four servers of 2 cards, short prompts, all streams together, tokens per second**
 
@@ -57,7 +57,7 @@ The 8-card values were measured on December 23, 2026, with builds from before th
 | :--- | :--- | ---: | ---: | ---: |
 | Qwen4-35B-A3B | BF16 | 399,953 | 55.7 s | 240 |
 | Qwen4-35B-A3B | int8 keys, int4 values | 399,953 | 48.6 s | 247 |
-| NemoChonk-Nano-95B | int8 | 398,045 | @NC_LT@ | @NC_L1@ |
+| NemoChonk-Nano-95B | int8 | 398,045 | 120.4 s | 133 |
 | Muse-Glimmer-1.5-30B | BF16 | 399,474 | 381.7 s | 54 |
 | Qwen3.8-27B | int8 | 399,383 | 399.9 s | 49 |
 
@@ -85,7 +85,7 @@ The native context of Qwen3.8-27B is 262,144 tokens. Above that length we checke
 git clone https://github.com/khr0za/blueshift
 cd blueshift
 scripts/install-deps.sh                      # once, with sudo: compiler, GPU runtime, oneDNN, build tools
-scripts/build-host.sh blueshift-server       # @BUILDTIME@
+scripts/build-host.sh blueshift-server       # about 20 minutes on 16 CPU cores
 sudo usermod -aG render,video "$USER"        # access to the cards; then log out and in again
 ```
 
@@ -297,7 +297,24 @@ The tree also has code for GLM-5.3-Flash, DeepSeek-V4-Flash, Inkling 2 Mini, and
 <summary><b>Build, date and settings of each value</b></summary>
 <br>
 
-@SOURCES@
+| Values | Build | Date | Prompt | Drafter |
+| :--- | :--- | :--- | :--- | :--- |
+| Qwen4: 1 and 16 streams | `e4ba179b` | December 23, 2026 | short | DFlash 2 |
+| Qwen4: 4 and 8 streams, 16K prompt | `fb30b631` | December 23, 2026 | short, 16K | DFlash 2 |
+| Qwen4: KLD | `cf52c450` | December 23, 2026 | short | DFlash 2 |
+| NemoChonk: 1 and 16 streams, KLD | `cf52c450` | December 23, 2026 | short | MTP, depth 2 |
+| NemoChonk: 4 and 8 streams, 16K and long prompt | builds before `e4ba179b` | December 23, 2026 | short, 16K, 398K | MTP, depth 2 |
+| Qwen3.8 | `d2656c6a` | December 23, 2026 | short, 16K | DSpine b16 |
+| Muse | `d2656c6a` | December 23, 2026 | short, 16K | DFlash 2 |
+| Qwen4: long prompts | `d2656c6a` | December 23, 2026 | 400K | DFlash 2 |
+| 8 cards: Qwen4 | `596b2bf3` | December 23, 2026 | short, 16K | DFlash 2 |
+| 8 cards: Qwen3.8 and Muse | a build between `596b2bf3` and `b06d0a6c` | December 23, 2026 | short, 16K | as above |
+| DeepSeek UD-IQ3_XXS: 1 stream | `529753fe` | December 22, 2026 | 16,249 | none |
+| DeepSeek UD-IQ3_XXS: 16 streams | `6500f3eb` | December 22, 2026 | about 2,360 | DSpark, depth 3 |
+| DeepSeek UD-IQ3_XXS: 16K prompt | `1c8c54b8` | December 22, 2026 | 16,226 | none |
+| DeepSeek UD-Q4_K_XL: 16 streams | `510267cd` | December 22, 2026 | about 2,360 | DSpark, depth 2 |
+
+All runs: temperature 0, 150 W for each card, Ubuntu 26.04, kernel 7.0, Intel GPU driver 26.44, Level Zero 1.34. The builds are commits of our development fork of Xenithium. Their code is in this repository, without the single commits.
 
 To measure your own computer, build the test program with `scripts/build-host.sh blueshift-bench`, start the server, and run `build/blueshift-bench run` ([guide](docs/bench-guide.md)). It uses other prompts, so its values differ from ours.
 
