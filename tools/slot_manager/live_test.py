@@ -55,14 +55,15 @@ def chat(model, text, tokens=400):
     if status != 200:
         sys.exit(f"FAIL {model}: HTTP {status} {d}")
     m = d["choices"][0]["message"]
-    return {"model": model, "start": t0, "end": t1, "usage": d.get("usage", {}),
-            "text": m.get("content") or m.get("reasoning_content") or m.get("reasoning") or ""}
+    return {"model": model, "start": t0, "end": t1, "usage": d.get("usage", {}), "timings": d.get("timings") or {},
+            "text": m.get("content") or "", "reasoning": m.get("reasoning_content") or m.get("reasoning") or ""}
 
 
 def show(r):
     n, s = r["usage"].get("completion_tokens", 0), r["end"] - r["start"]
-    print(f"{r['model']}: {r['usage'].get('prompt_tokens')} prompt + {n} answer tokens in {s:.1f} s = {n/s:.0f} tok/s"
-          f"\n{r['text']}\n----", flush=True)
+    print(f"{r['model']}: {r['usage'].get('prompt_tokens')} prompt + {n} answer tokens in {s:.1f} s; the server's own rates: "
+          f"prompt {r['timings'].get('prompt_per_second', 0):.0f} tok/s, answer {r['timings'].get('predicted_per_second', 0):.0f} tok/s"
+          f"\nanswer: {r['text']}\nreasoning: {len(r['reasoning'])} characters, end: {r['reasoning'][-150:]!r}\n----", flush=True)
 
 
 def servers():
@@ -95,7 +96,10 @@ def together(jobs):
     out = [None] * len(jobs)
 
     def run(i, j):
-        out[i] = chat(*j)
+        try:
+            out[i] = chat(*j)
+        except (SystemExit, OSError) as e:  # sys.exit in a thread prints nothing
+            print(e, flush=True)
     ts = [threading.Thread(target=run, args=(i, j)) for i, j in enumerate(jobs)]
     [t.start() for t in ts]
     [t.join() for t in ts]
@@ -146,17 +150,19 @@ def stop():
 
 def step_idle():
     start(idle_minutes=1)
+    if sum(s.startswith("free") for s in slots()) < 2:
+        sys.exit("NOT RUN: two models together need two free slots")
     watts("before any load")
-    r = chat(Q, "Name three primary colours.")
+    r = chat(Q, "Name three primary colours.", 2000)
     print(f"loaded on request and answered in {r['end']-r['start']:.0f} s\n", slots(), flush=True)
     show(r)
-    r = chat(M, "Name three primary colours.")
+    r = chat(M, "Name three primary colours.", 2000)
     print(f"second model in {r['end']-r['start']:.0f} s\n", slots(), flush=True)
     show(r)
     refusal()
     if A.other:
         other()
-    a, b = together([(Q, "Write 400 words about rivers.", 600), (M, "Write 400 words about rivers.", 600)])
+    a, b = together([(Q, "Write 400 words about rivers.", 3000), (M, "Write 400 words about rivers.", 3000)])
     both = min(a["end"], b["end"]) - max(a["start"], b["start"])
     print(f"{'PASS' if both > 0 and a['text'] and b['text'] else 'FAIL'} two models at the same time: overlap {both:.1f} s", flush=True)
     show(a)
