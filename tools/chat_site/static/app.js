@@ -430,7 +430,7 @@ function activity(c) {
     c.queue.length ? el('section', {}, el('h3', {}, 'Queue'), el('ul', {}, some.map(r => row(who(r), el('span', {}, r.title), el('span', { class: 'num' }, `waits ${span(r.seconds || 0)}`))), more > 0 && row(`${more} more`))) : null,
     others.length ? el('section', {}, el('h3', {}, 'Cards in other use'), el('ul', {}, others.map(([b, i]) => el('li', { class: 'other' }, el('span', { class: 'what' }, b.title),
       el('span', {}, [cardsText(b.cards), blockText(b).replace(/^./, c => c.toLowerCase()), b.who].filter(Boolean).join(', ')),
-      el('button', { type: 'button', class: 'plain', 'data-block': String(i), ariaLabel: `${b.hold && b.state === 'held' && !b.taken ? 'Take back' : 'Details of'} ${b.title}` }, b.hold && b.state === 'held' && !b.taken ? 'Take back' : 'Details'))))) : null,
+      el('button', { type: 'button', class: 'plain', 'data-block': String(i), ariaLabel: `${mayTake(b) ? 'Take back' : 'Details of'} ${b.title}` }, mayTake(b) ? 'Take back' : 'Details'))))) : null,
     c.waiting_holds.length ? el('section', {}, el('h3', {}, 'Waits for cards'), el('ul', {}, c.waiting_holds.map(h => row(h.title, el('span', {}, h.cards.length ? cardsText(h.cards) : `${h.count} cards`), el('span', { class: 'num' }, h.ready ? `from ${clock(h.ready)}` : ''))))) : null,
   ];
 }
@@ -502,6 +502,8 @@ function showModels() {
 
 const fact = (name, value) => value === null || value === undefined || value === '' ? null : [el('dt', {}, name), el('dd', {}, value)];
 
+const mayTake = b => state.machine.take_back && b.hold && b.state === 'held' && !b.taken;
+
 /** A press on a block of the picture: what it is, and what can be done with it. */
 async function openBlock(b) {
   const cards = b.cards.map(n => state.machine.cards.find(c => c.n === n)), on = cardsText(b.cards);
@@ -523,7 +525,7 @@ async function openBlock(b) {
     }
     return;
   }
-  const canTake = b.hold && b.state === 'held' && !b.taken;
+  const canTake = mayTake(b);
   if (!await ask(b.title, facts(fact('Runs on', on), fact('State', blockText(b)), fact('Who', b.who), fact('Note', b.kind === 'reserved' && b.note !== b.title ? b.note : null), fact('Must give back', b.handoff && `at ${clock(b.handoff)}`)), canTake ? 'Take the cards back' : null)) return;
   if (!await ask(`Take ${on} back from “${b.title}”?`, el('p', {}, 'Its program gets 60 seconds to stop. If it does not stop, the cards stay in use, and the picture shows it.'), 'Take back', { bad: true })) return;
   const { release_by } = await call('holds/take-back', { hold: b.hold });

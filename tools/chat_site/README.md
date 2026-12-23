@@ -30,6 +30,7 @@ names and addresses. `deploy/config.example.json` shows its form with invented v
 - `data`: the folder of the chats, mode 700, files 600. `backups/` gets one copy each day, and the newest 14 stay.
 - `api_urls`: the addresses of the inference API. The site uses the first one that answers.
 - `api_key_file`: the key of the inference API, mode 600.
+- `owner_key_file`: a second key, mode 600, that the site sends only with “Take back”. The model server knows only its hash. Without this file the button does not show.
 - `listen`, `port` and `http_port`: for a run by hand. The live site gets its open ports from systemd.
 - `address` and `backup_...`: only the units use them.
 - Without `cert` the site speaks plain HTTP, for a test only. The site reads a renewed certificate again within an hour.

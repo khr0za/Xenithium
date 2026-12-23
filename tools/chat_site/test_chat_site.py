@@ -137,6 +137,18 @@ class SiteTest(unittest.TestCase):
         for path in ("/api/state", "/api/chats", "/api/chats/" + chat, "/app.js"):
             self.assertNotIn(b"secret-key", self.call(path))
 
+    def test_the_owner_key_goes_only_with_take_back(self):
+        api = self.site.RequestHandlerClass.api
+        self.assertFalse(api.can_take_back({"holds": [{}]}))  # This site has no owner key.
+        api.owner_key, sent = "owner", []
+        self.addCleanup(setattr, http.client.HTTPConnection, "request", http.client.HTTPConnection.request)
+        real = http.client.HTTPConnection.request
+        http.client.HTTPConnection.request = lambda conn, method, path, body=None, headers={}, **kw: (sent.append((path, headers.get("X-Owner-Key"))), real(conn, method, path, body, headers, **kw))[1]
+        self.events(self.ask("hi"))
+        self.assertNotIn(b"owner\"", self.call("/api/state"))
+        self.call("/api/holds/take-back", {"hold": "h1"}, 502)
+        self.assertEqual([p for p, k in sent if k], ["/manager/holds/h1/take_back"])
+
     def test_a_session_without_an_end_time_does_not_break_the_chat(self):
         chat = self.ask("hi")
         self.events(chat)

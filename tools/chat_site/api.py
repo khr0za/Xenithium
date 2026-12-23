@@ -15,6 +15,8 @@ MESSAGES = {  # The API's own message follows where it helps.
     "authentication_error": "The site's API key is wrong. Put the correct key in the site's key file.",
     "queue_full": "Too many requests wait for this model. Try again in a minute.",
     "stopping": "The inference server stops or restarts now. Try again in a minute.",
+    "wrong_owner_key": "The model server does not know the site's owner key, so the site cannot take cards back.",
+    "take_back_off": "The model server has “Take back” switched off now.",
     "gpus_locked": "A benchmark or a test uses the cards now. Try again later.",
 }
 WITH_REASON = {"slots_busy": "No cards are free for this model.", "load_failed": "The model did not load.",
@@ -151,9 +153,10 @@ class ChatStream:
 
 
 class Api:
-    def __init__(self, urls, key):
+    def __init__(self, urls, key, owner_key=None):
         self.addresses = [urllib.parse.urlsplit(url) for url in urls]  # The one that answered last is the first.
         self.headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+        self.owner_key = owner_key  # Only for `take_back`: it shows that the call comes from the site and not from an agent.
         self.names = {}  # The name of each model id, for the messages.
         self.lock, self.kept = threading.Lock(), {}
         self.answered = None  # The time of the last state that the API gave.
@@ -181,11 +184,11 @@ class Api:
         except ValueError:
             return {}
 
-    def call(self, method, path, body=None, timeout=8):
+    def call(self, method, path, body=None, timeout=8, **headers):
         conn = None
         try:
             conn = self.connect(timeout)
-            conn.request(method, path, None if body is None else json.dumps(body), self.headers)
+            conn.request(method, path, None if body is None else json.dumps(body), {**self.headers, **headers})
             answer = conn.getresponse()
             data = self.read_json(answer)
         except (OSError, http.client.HTTPException) as e:
@@ -219,7 +222,7 @@ class Api:
         self.names = {m["id"]: f"{m['name']} {m['weight_quant']} {m['kv_format']}" for m in state["models"]}
         models = [self.model(m, [s for s in slots if s["model"] == m["id"]], self.names) for m in state["models"]]
         # `age`: the page asks again when the API can be asked again.
-        return {"ok": True, "models": models, "machine": machine(state, {m["id"]: m for m in models}), "answered": self.answered, "age": round(time.time() - self.answered, 2)}
+        return {"ok": True, "models": models, "machine": {**machine(state, {m["id"]: m for m in models}), "take_back": self.can_take_back(state)}, "answered": self.answered, "age": round(time.time() - self.answered, 2)}
 
     def options(self, model):
         """All options of one model, with its own defaults and choices."""
@@ -306,9 +309,16 @@ class Api:
             answer = {**e.body, "result": "confirm_needed"}
         return self.must_unload(answer)
 
+    def can_take_back(self, state):
+        """Without holds, without the site's owner key, or if the API does not know that key, the page has no button."""
+        try:
+            return bool(state.get("holds") and self.owner_key and (self.fresh("/manager/holds", 30).get("rules") or {}).get("take_back"))
+        except ApiError:
+            return False
+
     def take_back(self, hold):
         """End a hold of cards. Its program gets some seconds to stop."""
-        answer = self.call("POST", f"/manager/holds/{urllib.parse.quote(str(hold), safe='')}/take_back", {}, 30)
+        answer = self.call("POST", f"/manager/holds/{urllib.parse.quote(str(hold), safe='')}/take_back", {}, 30, **{"X-Owner-Key": self.owner_key or ""})
         self.changed()
         return {"release_by": ((answer.get("handoff") or {}).get("release_by_ms") or 0) / 1000 or None}
 

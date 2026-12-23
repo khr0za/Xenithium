@@ -348,8 +348,10 @@ def make(config, listening=()):
     `listening`: the open sockets for the two, if systemd opened them."""
     addresses = listening or [(config.get("listen"), config.get("port")), (config.get("listen"), config.get("http_port"))]
     store = Store(config["data"])
-    with open(config["api_key_file"]) as f:
-        api = Api(config["api_urls"], f.read().strip())
+    def key(name):
+        with open(config[name]) as f:
+            return f.read().strip()
+    api = Api(config["api_urls"], key("api_key_file"), key("owner_key_file") if "owner_key_file" in config else None)
     tls = tls_context(config) if "cert" in config else None
     handler = type("SiteHandler", (Handler,), {"store": store, "api": api, "runs": Runs(store, api), "hosts": config["hosts"],
                                            "computer": config.get("computer", "The computer")})

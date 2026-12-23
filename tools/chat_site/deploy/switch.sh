@@ -22,13 +22,14 @@ if [ "$way" = new ]; then
   cp -r "$here"/{server,api,machine,runs,store,rename_model}.py "$here"/static "$here"/deploy "$next/"
   chown -R root:root "$next"; chmod -R u=rwX,go=rX "$next"
 fi
-if [ "$way" = new ] && [ -n "${COMPUTER:-}" ]; then  # The name in the picture, if the settings do not have it. The version before does not read it.
-  python3 -I - "$config" "$COMPUTER" <<'PY'
-import json, sys
+if [ "$way" = new ]; then  # New settings, if the file does not have them. The version before does not read them.
+  python3 -I - "$config" "${COMPUTER:-}" "/etc/$site/owner-key" <<'PY'
+import json, os, sys
 with open(sys.argv[1], "r+") as f:
     c = json.load(f)
-    if "computer" not in c:
-        f.seek(0); f.truncate(); json.dump({"computer": sys.argv[2], **c}, f, indent=2); f.write("\n")
+    new = {**({"computer": sys.argv[2]} if sys.argv[2] else {}), **({"owner_key_file": sys.argv[3]} if os.path.exists(sys.argv[3]) else {}), **c}
+    if new != c:
+        f.seek(0); f.truncate(); json.dump(new, f, indent=2); f.write("\n")
 PY
 fi
 for n in $(seq 300); do idle && break; [ "$n" = 1 ] && echo "waits until no answer is in progress"; [ "$n" = 300 ] && { echo "nothing changed: answers were in progress for 10 minutes"; exit 1; }; sleep 2; done
