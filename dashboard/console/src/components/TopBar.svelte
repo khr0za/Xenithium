@@ -1,3 +1,4 @@
+<!-- Changed by khr0za. -->
 <script lang="ts">
   import * as f from '../lib/format/format.ts';
   import { totalWatts } from '../lib/logic/cost.ts';
@@ -175,4 +176,3 @@
     }
   }
 </style>
-<!-- Changed by khr0za. -->

@@ -1,3 +1,4 @@
+<!-- Changed by khr0za. -->
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import Alert from './components/Alert.svelte';
@@ -259,4 +260,3 @@
     }
   }
 </style>
-<!-- Changed by khr0za. -->

@@ -1020,7 +1020,7 @@ void test_app(const std::string &root) {
     return screen(c);
   };
   std::string s = run({});
-  expect(has(s, "xenithium") && has(s, "Settings") && has(s, "Logs") && has(s, "moe-a") && has(s, "qwen38"), "first frame: header, model card, settings");
+  expect(has(s, "blueshift") && has(s, "Settings") && has(s, "Logs") && has(s, "moe-a") && has(s, "qwen38"), "first frame: header, model card, settings");
   expect(has(s, "recorded from this run on"), "the model card says a MoE model's ranking is recorded from this run on (none yet)");
   expect(has(s, "8,123") || has(s, "8123"), "the file's port is shown");
   expect(has(app.preview(), "--port 8123") && has(app.preview(), "blueshift-server"), "preview is the script's dry run with the file's values");

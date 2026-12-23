@@ -1,3 +1,4 @@
+<!-- Changed by khr0za. -->
 <script lang="ts">
   import { errorText } from '../lib/api/http.ts';
   import { getApp } from '../lib/state/app.svelte.ts';
@@ -72,4 +73,3 @@
     justify-content: center;
   }
 </style>
-<!-- Changed by khr0za. -->

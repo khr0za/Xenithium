@@ -1,3 +1,4 @@
+<!-- Changed by khr0za. -->
 <script lang="ts">
   /**
    * The scenario form of a benchmark preset: where its steps start from, the short prompts, and the steps as cards
@@ -290,4 +291,3 @@
     color: var(--ink);
   }
 </style>
-<!-- Changed by khr0za. -->

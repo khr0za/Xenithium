@@ -43,7 +43,7 @@ constexpr Setting kEntries[] = {
          "\n"
          "`empty`  the checkpoint's folder name\n"
          "\n"
-         "Note: a request that names another model gets HTTP 404."},
+         "Note: a request that names another model gets HTTP 404. A server with the default name also answers to `xenithium`, its old one."},
     {.key = "XEN_CHAT_TEMPLATE", .flag = "--chat-template", .label = "Chat template", .group = Group::model_network, .kind = Kind::text,
      .bounds = {.choices = kChatTemplateChoices, .empty_ok = true}, .bind = bind<&serve::Options::chat_template>(),
      .value_hint = "auto|builtin|jinja|FILE", .stub_reads = true, .file = FileScope::model,

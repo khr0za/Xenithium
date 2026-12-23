@@ -5,7 +5,7 @@
 // [--model DIR (tokenizer, for the needle haystack)] [--needle-ctx 16384,32768]
 // [--needle-depths 0.1,0.3,0.5,0.7,0.9] [--needle-reps 2]
 // blueshift-evalrun --compare DIR_A DIR_B (accuracy of both and the paired flips per task)
-// Every request is a chat turn with thinking off, greedy (temperature 0), model "xenithium".
+// Every request is a chat turn with thinking off, greedy (temperature 0), model "blueshift".
 // gsm8k: the first N of gsm8k/test.jsonl; prompt = the first `shots` train.jsonl solutions (calculator marks
 // <<...>> removed) as Question / Answer pairs, then the question (~1,000 prompt tokens at 8 shots: the
 // prefill numerics shape the prompt's state, the rest is decode). Graded on the number after the last
