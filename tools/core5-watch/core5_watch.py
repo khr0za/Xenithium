@@ -58,6 +58,7 @@ SERVICE = [(k, re.compile(p)) for k, p in (
     ("load_start", r"^loading (?P<model>\S+) on slots (?P<slots>\[.*?\])"),
     ("load_ready", r"^ready (?P<model>\S+) on slots (?P<slots>\[.*?\]) after (?P<seconds>\d+) s"),
     ("unload", r"^stopped (?P<model>\S+) on slots (?P<slots>\[.*?\])"),
+    ("power_limit", r"^card (?P<card>\d): the power limit was "),
     ("server_exception", r"^(?P<cause>[\w.]+(Error|Exception))\b"),
 )]
 IDLE = [("idle_power_failed", re.compile(r"^card (?P<card>\d): .*FAILED"))]
@@ -85,6 +86,7 @@ PROBLEMS = {
     "disk_error": (73, "Disk error"),
     "hot": (70, "A card was too hot"),
     "cap": (68, "The power cap of a card is wrong"),
+    "power_limit": (67, "The API server found a wrong power cap and corrected it"),
     "engine_stuck": (66, "An engine server did not stop"),
     "log_paused": (65, "The log service stopped to write"),
     "ram_warning": (75, "3 or more corrected errors at one place of the RAM in 24 hours. The module can be weak"),
@@ -137,21 +139,22 @@ def parse(record, cards, unit, idle_unit):
             event["n"] = int(event["n"])
     elif record.get("_SYSTEMD_UNIT") == idle_unit:
         event = match(IDLE, text)
-        if event:
-            event["card"] = int(event["card"])
     else:
         text = re.sub(r"^\d{4}-\d\d-\d\dT[\d:]+Z ", "", text)
         if text.startswith("request "):
             fields = dict(re.findall(r"(\w+)=(\S+)", text))
             event = {"kind": "request", **{k: v if k in ("id", "model") else number(v) for k, v in fields.items() if k in REQUEST}}
             if "session" in fields:
-                event["session"] = hashlib.sha256(fields["session"].encode()).hexdigest()[:8]
+                name = fields["session"]  # A new server writes the hash itself, an old one the name.
+                event["session"] = name if re.fullmatch("[0-9a-f]{12}", name) else hashlib.sha256(name.encode()).hexdigest()[:12]
             text = None
         else:
             event = match(SERVICE, text)
             if event and event["kind"] == "server_exception":
                 text = None  # The message of an exception can hold a part of a request.
     if event:
+        if isinstance(event.get("card"), str) and event["card"].isdigit():
+            event["card"] = int(event["card"])
         event = {"t": round(int(record["__REALTIME_TIMESTAMP"]) / 1e6, 3), **event}
         if text:
             event["text"] = " ".join(text.split())[:300]

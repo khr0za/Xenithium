@@ -33,7 +33,7 @@ KeyError: 'the text of a chat'
 asrock-llm.service: Main process exited, code=killed, status=9/KILL
 Started asrock-llm.service - Local LLM slot manager (OpenAI API on port 8000).""".splitlines()
 
-# Not recorded: lines with the fields that the server gets with its next version.
+# Not recorded: written after the code of the server's next version.
 NEW = """\
 request id=n1 model=no-such-model status=400 end=unknown_model total_ms=1
 request id=n2 model=qwen4-35b:fp8-bf16 session=s slot=1 status=200 wait_ms=0 prompt=9000 cached=0 cache_source=none store_miss=1 streams=4 answer=400 answer_tok_s=150 end=ok total_ms=9000
@@ -66,6 +66,13 @@ class Rules(unittest.TestCase):
         saved = json.dumps(events(SERVER + NEW))
         for word in ("check-speed-0", "chat-b6", "the text of a chat", "secret"):
             self.assertNotIn(word, saved)
+
+    def test_lines_of_the_next_server(self):
+        got = events(["request id=r1 status=401 end=authentication_error total_ms=0",
+                      "request id=r2 model=muse-1.5:w8-bf16 session=0a1b2c3d4e5f slot=1 streams=2 status=200 wait_ms=0 err=ServerError end=engine_error total_ms=900",
+                      "card 3: the power limit was 275 W, set to 150 W"])
+        self.assertEqual([got[0].get("model"), got[1]["session"], got[1]["err"], got[1]["streams"]], [None, "0a1b2c3d4e5f", "ServerError", 2])
+        self.assertEqual((got[2]["kind"], got[2]["card"]), ("power_limit", 3))
 
     def test_many_equal_lines_become_one_event(self):
         got = w.merge(events([KERNEL[2]] * 1000 + [KERNEL[0]], True, 0.001) + events([SERVER[10]] * 2))
