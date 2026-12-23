@@ -36,11 +36,20 @@ constexpr float kLnEps = 1e-6f;
 constexpr size_t kWeightSlackBytesPerGroup = 16 * 4096;
 constexpr size_t kScratchSlackBytes = 64 * 4096;
 
-// Device bytes of the weights: one block / the embedding side / the merger side (bf16; the LayerNorms' gamma and
+// Device bytes of the weights: the rooms of the blocks / the embedding side / the merger side (bf16; the LayerNorms' gamma and
 // beta fp32, as the norm kernel reads them).
-size_t block_bytes(const model::VisionConfig &v) {
+struct BlockLayout {  // where a block's tensors are in its bytes
+  size_t qkv_w, qkv_b, proj_w, proj_b, fc1_w, fc1_b, fc2_w, fc2_b, n1g, n1b, n2g, n2b, bytes;
+};
+BlockLayout block_layout(const model::VisionConfig &v) {
   const size_t H = static_cast<size_t>(v.hidden), I = static_cast<size_t>(v.inter);
-  return (3 * H * H + 3 * H + H * H + H + I * H + I + H * I + H) * 2 + 4 * H * 4;
+  BlockPlaces p;
+  BlockLayout b{};
+  b.qkv_w = p.take(3 * H * H * 2), b.qkv_b = p.take(3 * H * 2), b.proj_w = p.take(H * H * 2), b.proj_b = p.take(H * 2);
+  b.fc1_w = p.take(I * H * 2), b.fc1_b = p.take(I * 2), b.fc2_w = p.take(H * I * 2), b.fc2_b = p.take(H * 2);
+  b.n1g = p.take(H * 4), b.n1b = p.take(H * 4), b.n2g = p.take(H * 4), b.n2b = p.take(H * 4);
+  b.bytes = p.bytes();
+  return b;
 }
 size_t embed_bytes(const model::VisionConfig &v) {
   const size_t H = static_cast<size_t>(v.hidden);
@@ -51,7 +60,7 @@ size_t merger_bytes(const model::VisionConfig &v) {
   return (M * M + M + O * M + O) * 2 + 2 * static_cast<size_t>(v.hidden) * 4;
 }
 size_t weight_bytes(const model::VisionConfig &v) {
-  return embed_bytes(v) + static_cast<size_t>(v.depth) * block_bytes(v) + merger_bytes(v) + kWeightSlackBytesPerGroup * static_cast<size_t>(v.depth + 2);
+  return embed_bytes(v) + BlockStream::bytes_on_card(block_layout(v).bytes) + merger_bytes(v) + kWeightSlackBytesPerGroup * 2;
 }
 
 // The cards a tower runs on in a fabric of `cards`: only the matrix-unit attention takes a range of query rows, so a
@@ -253,15 +262,22 @@ class VisionTower::OpClock {
 };
 
 struct VisionTower::Block {
-  bf16 *qkv_w = nullptr, *qkv_b = nullptr, *proj_w = nullptr, *proj_b = nullptr, *fc1_w = nullptr, *fc1_b = nullptr, *fc2_w = nullptr, *fc2_b = nullptr;
-  float *n1g = nullptr, *n1b = nullptr, *n2g = nullptr, *n2b = nullptr;
+  const bf16 *qkv_w, *qkv_b, *proj_w, *proj_b, *fc1_w, *fc1_b, *fc2_w, *fc2_b;
+  const float *n1g, *n1b, *n2g, *n2b;
 };
+
+VisionTower::Block VisionTower::block_at(const char *bytes) const {
+  const BlockLayout l = block_layout(vc_);
+  const auto words = [&](size_t at) { return reinterpret_cast<const bf16 *>(bytes + at); };
+  const auto norm = [&](size_t at) { return reinterpret_cast<const float *>(bytes + at); };
+  return {.qkv_w = words(l.qkv_w), .qkv_b = words(l.qkv_b), .proj_w = words(l.proj_w), .proj_b = words(l.proj_b), .fc1_w = words(l.fc1_w), .fc1_b = words(l.fc1_b),
+          .fc2_w = words(l.fc2_w), .fc2_b = words(l.fc2_b), .n1g = norm(l.n1g), .n1b = norm(l.n1b), .n2g = norm(l.n2g), .n2b = norm(l.n2b)};
+}
 
 // One card's copy of the tower and its scratch. Buffers of [rows] hold the card's own rows of an image (row 0 = the
 // slice's first patch); kv holds every row of the image at its own index.
 struct VisionTower::Card {
   int c = 0;
-  std::vector<Block> blocks;
   bf16 *patch_w = nullptr, *patch_b = nullptr, *pos = nullptr;
   float *mn_g = nullptr, *mn_b = nullptr;
   bf16 *m1_w = nullptr, *m1_b = nullptr, *m2_w = nullptr, *m2_b = nullptr;
@@ -372,17 +388,22 @@ void VisionTower::load_weights(const model::Checkpoint &ck) {
   };
   const auto patch_w = bf16_on_cards("patch_embed.proj.weight", H * vc_.patch_dim()), patch_b = bf16_on_cards("patch_embed.proj.bias", H);
   const auto pos = bf16_on_cards("pos_embed.weight", vc_.num_pos * H);
+  const BlockLayout l = block_layout(vc_);
+  stream_ = std::make_unique<BlockStream>(fab_, cards_.size(), l.bytes, vc_.depth);
   for (int b = 0; b < vc_.depth; ++b) {
-    const std::string p = "blocks." + std::to_string(b) + ".";
-    const auto n1g = f32_on_cards(p + "norm1.weight", H), n1b = f32_on_cards(p + "norm1.bias", H);
-    const auto qkv_w = bf16_on_cards(p + "attn.qkv.weight", 3 * H * H), qkv_b = bf16_on_cards(p + "attn.qkv.bias", 3 * H);
-    const auto proj_w = bf16_on_cards(p + "attn.proj.weight", H * H), proj_b = bf16_on_cards(p + "attn.proj.bias", H);
-    const auto n2g = f32_on_cards(p + "norm2.weight", H), n2b = f32_on_cards(p + "norm2.bias", H);
-    const auto fc1_w = bf16_on_cards(p + "mlp.linear_fc1.weight", I * H), fc1_b = bf16_on_cards(p + "mlp.linear_fc1.bias", I);
-    const auto fc2_w = bf16_on_cards(p + "mlp.linear_fc2.weight", H * I), fc2_b = bf16_on_cards(p + "mlp.linear_fc2.bias", H);
-    for (size_t i = 0; i < cards_.size(); ++i)
-      cards_[i]->blocks.push_back(Block{.qkv_w = qkv_w[i], .qkv_b = qkv_b[i], .proj_w = proj_w[i], .proj_b = proj_b[i], .fc1_w = fc1_w[i], .fc1_b = fc1_b[i],
-                                        .fc2_w = fc2_w[i], .fc2_b = fc2_b[i], .n1g = n1g[i], .n1b = n1b[i], .n2g = n2g[i], .n2b = n2b[i]});
+    const auto words = [&](const char *name, int64_t n, size_t at) {
+      read_tower_tensor(ck, "model.visual.blocks." + std::to_string(b) + "." + name, buf, n);
+      std::memcpy(stream_->host(b) + at, buf.data(), buf.size() * 2);
+    };
+    const auto norm = [&](const char *name, size_t at) {
+      read_tower_tensor(ck, "model.visual.blocks." + std::to_string(b) + "." + name, buf, H);
+      std::ranges::transform(buf, reinterpret_cast<float *>(stream_->host(b) + at), [](uint16_t v) { return k::bf16_value(v); });
+    };
+    norm("norm1.weight", l.n1g), norm("norm1.bias", l.n1b), norm("norm2.weight", l.n2g), norm("norm2.bias", l.n2b);
+    words("attn.qkv.weight", 3 * H * H, l.qkv_w), words("attn.qkv.bias", 3 * H, l.qkv_b);
+    words("attn.proj.weight", H * H, l.proj_w), words("attn.proj.bias", H, l.proj_b);
+    words("mlp.linear_fc1.weight", I * H, l.fc1_w), words("mlp.linear_fc1.bias", I, l.fc1_b);
+    words("mlp.linear_fc2.weight", H * I, l.fc2_w), words("mlp.linear_fc2.bias", H, l.fc2_b);
   }
   const auto mn_g = f32_on_cards("merger.norm.weight", H), mn_b = f32_on_cards("merger.norm.bias", H);
   const auto m1_w = bf16_on_cards("merger.linear_fc1.weight", M * M), m1_b = bf16_on_cards("merger.linear_fc1.bias", M);
@@ -583,7 +604,7 @@ void VisionTower::attend_rows(Card &C, int N, RowSlice s, int first, int rows, c
   ops.mark(q, TowerOp::attention);
 }
 
-void VisionTower::proj_mlp_rows(Card &C, const Block &B, RowSlice s, OpClock &ops) {
+sycl::event VisionTower::proj_mlp_rows(Card &C, const Block &B, RowSlice s, OpClock &ops) {
   sycl::queue &q = fab_.compute(static_cast<size_t>(C.c));
   const int H = vc_.hidden, M = s.rows;
   const TowerLinears L = tower_linears(vc_);
@@ -594,8 +615,9 @@ void VisionTower::proj_mlp_rows(Card &C, const Block &B, RowSlice s, OpClock &op
   k::vit_layer_norm(q, M, H, y, B.n2g, B.n2b, kLnEps, C.xn);
   ops.mark(q, TowerOp::norm);
   k::vit_linear(q, M, L.fc1, C.xn, B.fc1_w, B.fc1_b, nullptr, C.h);
-  k::vit_linear(q, M, L.fc2, C.h, B.fc2_w, B.fc2_b, y, x);
+  const sycl::event last = k::vit_linear(q, M, L.fc2, C.h, B.fc2_w, B.fc2_b, y, x);
   ops.mark(q, TowerOp::mlp);
+  return last;
 }
 
 // The card's rows through the merger into `tokens`: its slice's first merged token in the card's image rows.
@@ -631,7 +653,6 @@ void VisionTower::gather_tokens(Job &j) {
 }
 
 void VisionTower::run_unit(Job &j, int attn_rows) {
-  const auto block = static_cast<size_t>(j.block);
   switch (j.next) {
     case Unit::embed:
       for (size_t i = 0; i < j.slices.size(); ++i) {
@@ -641,7 +662,7 @@ void VisionTower::run_unit(Job &j, int attn_rows) {
       j.next = Unit::qkv;
       break;
     case Unit::qkv:
-      for (size_t i = 0; i < j.slices.size(); ++i) qkv_rows(card_of(j, i), card_of(j, i).blocks[block], j.slices[i], j.at[i], j.ops);
+      for (size_t i = 0; i < j.slices.size(); ++i) qkv_rows(card_of(j, i), block_at(stream_->bring(j.cards[i], j.block)), j.slices[i], j.at[i], j.ops);
       exchange_kv(j);
       j.attn_row = 0;
       j.next = Unit::attention;
@@ -653,7 +674,8 @@ void VisionTower::run_unit(Job &j, int attn_rows) {
       if (j.attn_row >= j.slice_rows_max()) j.next = Unit::mlp;
       break;
     case Unit::mlp:
-      for (size_t i = 0; i < j.slices.size(); ++i) proj_mlp_rows(card_of(j, i), card_of(j, i).blocks[block], j.slices[i], j.ops);
+      for (size_t i = 0; i < j.slices.size(); ++i)
+        stream_->done(j.cards[i], j.block, proj_mlp_rows(card_of(j, i), block_at(stream_->at(j.cards[i], j.block)), j.slices[i], j.ops));
       j.next = ++j.block < vc_.depth ? Unit::qkv : Unit::merge;
       break;
     case Unit::merge: {

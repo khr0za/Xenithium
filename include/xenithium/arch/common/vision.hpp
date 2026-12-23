@@ -46,6 +46,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "xenithium/arch/common/block_stream.hpp"
 #include "xenithium/model/vision.hpp"
 #include "xenithium/rt/fabric.hpp"
 #include "xenithium/util/image.hpp"
@@ -164,6 +165,7 @@ class VisionTower final : public ImageTower {
 
  private:
   struct Block;
+  Block block_at(const char *bytes) const;  // its tensors in a block's bytes
   struct Card;
   class OpClock;
   struct RowSlice {  // one card's rows of an image: patches [begin, begin + rows), whole merge groups
@@ -186,7 +188,7 @@ class VisionTower final : public ImageTower {
   void exchange_kv(Job &j);
   // q of the card's rows [first, first + rows) (counted from its slice's start), k / v of every row -> o of those rows
   void attend_rows(Card &C, int N, RowSlice s, int first, int rows, const QkvViews &at, OpClock &ops);
-  void proj_mlp_rows(Card &C, const Block &B, RowSlice s, OpClock &ops);
+  sycl::event proj_mlp_rows(Card &C, const Block &B, RowSlice s, OpClock &ops);
   void merge_rows(Card &C, RowSlice s, void *tokens, OpClock &ops);
   void gather_tokens(Job &j);
   // the job's next unit (an attention unit: query rows [attn_row, attn_row + attn_rows) of every card's slice)
@@ -205,6 +207,7 @@ class VisionTower final : public ImageTower {
   // one launch: such a tower runs on one card).
   bool xmx_attention_ = false;
   std::vector<std::unique_ptr<Card>> cards_;  // the cards the tower runs on: the fabric's first ones
+  std::unique_ptr<BlockStream> stream_;       // the blocks' weights
   std::vector<void *> owned_;  // device allocations (released in the destructor)
   std::vector<std::unique_ptr<Job>> jobs_;  // the encodes under way, in the order they began
   std::vector<Finished> finished_;          // ended since the last take_finished()

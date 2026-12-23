@@ -7,8 +7,7 @@
 // before the attention the cards copy each other the k / v rows that they need (every row for a whole-image layer, the
 // window that a cut divides for the others). The last step runs on the first card, which copies the rows to the others.
 //
-// The blocks' weights (3.7 GB) stay in pinned host RAM. Each card has room for kBlocksOnCard blocks: while it computes a
-// block, its copy engine brings the next one.
+// The blocks' weights stay in host RAM and come to the cards one after the other (arch::BlockStream).
 //
 // The rows are the projection's output. The model applies its weightless RMS norm to every gathered embedding, text and
 // image rows alike (qwen35::Head::embed_norm), so the tower does not.
@@ -22,6 +21,7 @@
 #include <string>
 #include <vector>
 
+#include "xenithium/arch/common/block_stream.hpp"
 #include "xenithium/arch/common/vision.hpp"
 #include "xenithium/arch/muse_glimmer/vision.hpp"
 #include "xenithium/rt/fabric.hpp"
@@ -37,7 +37,6 @@ class Tower final : public ImageTower {
   ~Tower() override;
 
   static constexpr int kMinSliceRows = 1024;
-  static constexpr int kBlocksOnCard = 3;  // one computing, one ready, one arriving
   // Bytes on each card of `cards` (weights + scratch).
   static size_t bytes_on(const VisionConfig &vc, int max_patches, int cards);
 
@@ -61,9 +60,7 @@ class Tower final : public ImageTower {
   void prepare_linears();
   void *device_alloc(size_t c, size_t bytes);
   void wait_cards();
-  // Block `layer`'s weights on card i, there when the call returns; starts the copy of the block after it.
   Block block_on(size_t i, int layer);
-  void bring_block(size_t i, int layer);
   // Rows [first, last) of `rows_of(card)`: each card copies the part it owns to the other cards' (the engine's peer copies).
   void share_rows(const Job &j, int first, int last);
   void embed(Job &j);
@@ -75,7 +72,7 @@ class Tower final : public ImageTower {
   int max_patches_ = 0;
   std::vector<std::unique_ptr<Card>> cards_;
   std::vector<void *> owned_;
-  std::vector<char *> host_blocks_;  // a block's weights, laid out as Block reads them
+  std::unique_ptr<BlockStream> stream_;
   std::unique_ptr<Job> job_;
   std::vector<Finished> finished_;
 };
