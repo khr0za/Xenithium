@@ -34,6 +34,7 @@ namespace xenithium::kernels {
 inline constexpr int kCsaTopK = 512;              // rows per selection (CsaShape::top_k)
 inline constexpr int kCsaBlock = 8;               // rows per candidate block (CsaShape::cand_block)
 inline constexpr int kCsaMaxCandBlocks = 2048;    // CsaShape::cand_blocks at most
+inline constexpr int kCsaMaxBlocks = 65535;       // blocks the candidate source ranks (the select counts them in 16 bits)
 inline constexpr float kCsaIdxScale = 0.015625f;  // 1 / sqrt(32 x 128): the indexer head weights' scale
 
 // One layer's weights of this part (replicated on both cards; bf16 or int8). Empty where the role has none.

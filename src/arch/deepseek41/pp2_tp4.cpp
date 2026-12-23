@@ -183,6 +183,7 @@ pp2::SplitPlan plan_pipeline_split(const l0::Loader &loader, Fabric &parent, con
       options.slots > 1 ? static_cast<uint64_t>(kernels::kStepRows64) * static_cast<uint64_t>(cfg.vocab / pp2::ranks) * sizeof(float) : 0;
   in.slots = options.slots;
   in.context = options.context;
+  in.kv_pool_tokens = options.kv_pool_tokens;
   // Step graphs replay at odd layer counts too. A one-slot server keeps the even splits it was measured with.
   in.even_only = options.step_graphs && options.slots == 1;
 

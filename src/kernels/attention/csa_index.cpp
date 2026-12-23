@@ -969,7 +969,7 @@ void topk_f(sycl::nd_item<1> it, uint32_t *H3, int N, uint64_t v, Key key, Id id
       }
     }
   }
-  // ordered compaction: one scan of (keys == T, keys > T) packed in 16-bit halves (counts per group <= 32,768); taken
+  // ordered compaction: one scan of (keys == T, keys > T) packed in unsigned 16-bit halves (N <= 65,535); taken
   // before an item = gt_before + min(eq_before, need).
   const int per = (N + L - 1) / L, i0 = std::min(N, li * per), i1 = std::min(N, i0 + per);
   int ceq = 0, cgt = 0;
@@ -982,8 +982,9 @@ void topk_f(sycl::nd_item<1> it, uint32_t *H3, int N, uint64_t v, Key key, Id id
     cgt += k > T;
     ceq += k == T;
   }
-  const int packed = sycl::exclusive_scan_over_group(grp, (ceq << 16) | cgt, sycl::plus<int>());
-  const int eq_before = packed >> 16, gt_before = packed & 0xFFFF;
+  const uint32_t packed =
+      sycl::exclusive_scan_over_group(grp, (static_cast<uint32_t>(ceq) << 16) | static_cast<uint32_t>(cgt), sycl::plus<uint32_t>());
+  const int eq_before = static_cast<int>(packed >> 16), gt_before = static_cast<int>(packed & 0xFFFFu);
   int o = gt_before + (eq_before < need ? eq_before : need);
   {
     int e = eq_before;
@@ -1160,8 +1161,8 @@ void check(const CsaShape &s, int layer, int rows, const Role &ro, const CsaInde
       throw std::invalid_argument(n + "selection buffers missing");
     if (ro.cand_use && (!sel[s.cand_src].blocks || !sel[s.cand_src].nblocks))
       throw std::invalid_argument(n + "the candidate source's blocks are missing");
-    if (ro.cand_src && (step.pos_bound / ro.ratio + kBS - 1) / kBS >= 32768)
-      throw std::invalid_argument(n + "more than 32,767 candidate blocks");
+    if (ro.cand_src && (step.pos_bound / ro.ratio + kBS - 1) / kBS > kCsaMaxBlocks)
+      throw std::invalid_argument(n + "more than 65,535 candidate blocks");
   }
 }
 

@@ -215,6 +215,7 @@ struct SplitInput {
   uint64_t stage1_extra_bytes = 0;      // Stage 1 prefix_logits (when slots > 1)
   int slots = 1;
   int64_t context = 4096;
+  int64_t kv_pool_tokens = 0;           // 0 = slots x context
   uint64_t stage0_vram_budget = 0;      // usable VRAM minus reserve & fixed overhead (0 = minimize peak)
   uint64_t stage1_vram_budget = 0;      // usable VRAM minus reserve & fixed overhead (0 = minimize peak)
   bool even_only = false;               // true: try even layer counts only, and take the lowest VRAM peak
@@ -245,6 +246,11 @@ inline StageBudget evaluate_stage(const Config &cfg, const SplitInput &in, int s
   const int64_t aligned_ctx = std::max<int64_t>(kSlotPage, (in.context + kSlotPage - 1) / kSlotPage * kSlotPage);
   b.slot_bytes = static_cast<uint64_t>(slot_state_bytes(local, aligned_ctx));
   b.kv_total_bytes = b.slot_bytes * static_cast<uint64_t>(std::max(1, in.slots));
+  if (in.kv_pool_tokens > 0) {
+    const uint64_t fixed = static_cast<uint64_t>(slot_state_bytes(local, 0));
+    b.kv_total_bytes = fixed * static_cast<uint64_t>(std::max(1, in.slots)) +
+                       static_cast<uint64_t>(slot_state_bytes(local, std::max(aligned_ctx, in.kv_pool_tokens))) - fixed;
+  }
   b.total_bytes = b.dense_bytes + b.expert_bytes + b.kv_total_bytes + b.dspark_bytes + b.extra_bytes;
   const uint64_t budget = stage == 0 ? in.stage0_vram_budget : in.stage1_vram_budget;
   if (budget > 0 && b.total_bytes > budget) {

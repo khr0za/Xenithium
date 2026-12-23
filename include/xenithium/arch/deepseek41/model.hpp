@@ -85,6 +85,8 @@ class DSpark;
 struct ModelOptions {
   int64_t context = 4096;            // tokens of each sequence (rounded up to 64)
   int slots = 1;                     // sequences (1..kMaxSlots), each with the whole context (host_attention: 1)
+  int64_t kv_pool_tokens = 0;        // KV pages shared by the slots, in tokens (needs the prefix cache; all of it in VRAM,
+                                     // no RAM tier); 0 = slots x context
   int step_rows_cap = 32;            // rows a step may carry, 1..64 (host_attention: 1)
   int64_t hot_bytes_per_card = -1;   // VRAM for hot expert blobs per card; -1 = the free VRAM after the rest, minus reserve_gib
   double reserve_gib = 3.5;          // VRAM kept free per card (caps hot_bytes_per_card)
@@ -404,6 +406,7 @@ class Model {
   StepTimes t_;
   int nc_ = 2;
   int slots_ = 1;
+  int64_t pool_cap_ = 0;  // ModelOptions::kv_pool_tokens rounded to kPrefixAlign, at least cap_ (0: slots x cap_)
   int64_t cap_ = 0, pos_[kMaxSlots] = {};  // pos_[slot]: the sequence's next position
   int64_t prompt_end_[kMaxSlots] = {};     // noted full prompt end per slot for multi-chunk PromptSkipPlan
   bool prompt_skipped_[kMaxSlots] = {};    // true while upper layers were skipped on an interior prefill chunk
@@ -453,6 +456,8 @@ class Model {
   GroupStats gst_;
   struct PrefixCache;
   void kv_tier_prepare_write(int slot, int64_t pos0, int64_t tokens);
+  // Throws when positions [pos0, pos0 + tokens) of the slot have no KV pages: the kernels would write them to page 0.
+  void kv_check_held(int slot, int64_t pos0, int64_t tokens) const;
   void prefix_upload_pages();
   const int32_t *prefix_page_row(int layer, int slot) const;  // the slot's row of the host page table. nullptr = fixed layout
   void prefix_copy_stage_state(int slot, std::vector<uint8_t> &buf, bool save);

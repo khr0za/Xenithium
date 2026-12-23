@@ -1234,8 +1234,9 @@ void csa_topk_f(sycl::nd_item<1> it, uint32_t *H3, int N, uint64_t v, Key key, I
     cgt += k > T;
     ceq += k == T;
   }
-  const int packed = sycl::exclusive_scan_over_group(grp, (ceq << 16) | cgt, sycl::plus<int>());
-  const int eq_before = packed >> 16, gt_before = packed & 0xFFFF;
+  const uint32_t packed =
+      sycl::exclusive_scan_over_group(grp, (static_cast<uint32_t>(ceq) << 16) | static_cast<uint32_t>(cgt), sycl::plus<uint32_t>());
+  const int eq_before = static_cast<int>(packed >> 16), gt_before = static_cast<int>(packed & 0xFFFFu);
   int o = gt_before + (eq_before < need ? eq_before : need);
   {
     int e = eq_before;
@@ -3159,6 +3160,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
   if (pos0 + n > cap_) throw std::runtime_error("deepseek41 model: the prompt passes the context (" + std::to_string(cap_) + " tokens)");
   for (int r = 0; r < n; ++r)
     if (tokens[r] < 0 || tokens[r] >= cfg_.vocab) throw std::invalid_argument("deepseek41 model: token id outside the vocabulary");
+  kv_check_held(slot, pos0, n);
   kv_tier_prepare_write(slot, pos0, n);
   const k::ScopedXgmiKeepalive keepalive(nc_ == 8);
   const auto t_all = std::chrono::steady_clock::now();

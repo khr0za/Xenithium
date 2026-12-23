@@ -704,7 +704,7 @@ switch with its default; the notes below add measurements.
 ## DeepSeek-V4.1-Flash (arch deepseek41)
 
 The deepseek41 server runs on 2 or 4 cards (TP2 / TP4) with up to 4 slots, and `--reserve` defaults to 3.5 GiB, as for glm53.
-`--context` is at most 262,080 tokens (the indexer takes at most 32,767 candidate blocks). The cold experts need the page cache, so the server refuses to load below `XEN_DS_MIN_MEM_GIB` of MemAvailable. It logs the
+`--context` is at most 524,224 tokens (the indexer ranks at most 65,535 candidate blocks). `--kv-pool-tokens N` shares N tokens of KV pages between the slots (prefix cache on). The cold experts need the page cache, so the server refuses to load below `XEN_DS_MIN_MEM_GIB` of MemAvailable. It logs the
 counts of each request (hit rate, decode step times, drive MB for each decode token, the exchange's copies, the CPU
 pool) when the next request starts and at exit, and MemAvailable every 10 s.
 
