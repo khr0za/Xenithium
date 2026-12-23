@@ -7,7 +7,6 @@
 
 #include "xenithium/kernels/gemm/w8g32.hpp"
 #include "xenithium/kernels/tile/rot_quant.hpp"
-#include "xenithium/util/dec_ab.hpp"
 
 namespace xenithium::kernels {
 namespace {
@@ -509,7 +508,7 @@ sycl::event dispatch_rows(sycl::queue &q, int rows, const bf16 *x, const DenseWe
 template <int M, DenseKind KIND>
 sycl::event dispatch_l2(sycl::queue &q, int rows, const bf16 *x, const DenseWeights &w, float *y, int ks) {
   if constexpr (M <= kStreamMaxShape) {
-    if (w.l2 == DenseL2::stream || (w.bytes() >= kAutoStreamBytes && !util::dec_ab(1)))
+    if (w.l2 == DenseL2::stream || w.bytes() >= kAutoStreamBytes)
       return dispatch_rows<M, KIND, true>(q, rows, x, w, y, ks);
   }
   return dispatch_rows<M, KIND>(q, rows, x, w, y, ks);

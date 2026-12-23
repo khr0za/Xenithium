@@ -9,7 +9,6 @@
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/experimental/esimd/math.hpp>
 
-#include "xenithium/util/dec_ab.hpp"
 #include "xenithium/kernels/gemm/w8g32.hpp"
 
 namespace xenithium::kernels {
@@ -145,7 +144,7 @@ inline Job job_of(const DenseWeights &w, const bf16 *a, int lda, int m) {
   J.lda = lda;
   J.m = m;
   J.a2d = reinterpret_cast<uintptr_t>(a) % 64 == 0 && lda * 2 % 16 == 0;
-  J.stream = m <= 8 && reinterpret_cast<uintptr_t>(w.w) % 16 == 0 && (w.l2 == DenseL2::stream || (w.bytes() >= kStreamBytes && !util::dec_ab(2)));
+  J.stream = m <= 8 && reinterpret_cast<uintptr_t>(w.w) % 16 == 0 && (w.l2 == DenseL2::stream || w.bytes() >= kStreamBytes);
   return J;
 }
 
