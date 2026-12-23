@@ -4,7 +4,7 @@
   live_test.py idle            load on request, two models at the same time, idle unload, watts before and after (the goal)
   live_test.py pair44          Qwen4 on one socket and Muse on the other
   live_test.py four            16 Qwen4 streams, which must start 4 pairs
-  live_test.py context MODEL N one request of about N tokens, with the model's context set to N + 8192
+  live_test.py context MODEL N one request of about N tokens, with the model's context set to N + 8192, then the idle unload
 """
 import argparse, http.client, json, os, shlex, subprocess, sys, threading, time
 
@@ -148,6 +148,33 @@ def stop():
           "| model servers:", ssh("pgrep -a xenithium-serve | cut -c1-200; true") or "none", flush=True)
 
 
+def unload():
+    """The loaded models unload after the idle time, their processes leave the cards, and the watts go down."""
+    watts("models loaded, no request", 15)
+    pids = [s["pid"] for s in call("GET", "/manager/status")[1]["slots"] if "pid" in s]
+    end = time.time() + 180
+    while any("ready" in s or "stopping" in s for s in slots()) and time.time() < end:
+        time.sleep(5)
+    left = ssh("for p in " + " ".join(map(str, pids)) + "; do ls -l /proc/$p/fd 2>/dev/null | grep renderD; done; true")
+    print("PASS" if not left and not any("ready" in s for s in slots()) else "FAIL", "idle unload:", slots(), left, flush=True)
+    watts("after the unload")
+
+
+def full(model):
+    """While the model answers and no other slot is free, a request for a second model gets a clear refusal."""
+    other = M if model != M else Q
+    busy = threading.Thread(target=together, args=([(model, "Write a story of 1500 words.", 3000)],))
+    busy.start()
+    time.sleep(2)
+    now = call("GET", "/manager/status")[1]["slots"]
+    if any(x["state"] == "free" for x in now):
+        print("NOT RUN refusal without a free slot:", slots(), flush=True)
+    else:
+        status, d = call("POST", "/v1/chat/completions", {"model": other, "messages": [{"role": "user", "content": "Hi"}]})
+        print("PASS" if status == 503 else "FAIL", f"no free slot: HTTP {status} {d.get('error')}", flush=True)
+    busy.join()
+
+
 def step_idle():
     start(idle_minutes=1)
     if sum(s.startswith("free") for s in slots()) < 2:
@@ -168,14 +195,7 @@ def step_idle():
     show(a)
     show(b)
     servers()
-    watts("models loaded, no request", 15)
-    pids = [s["pid"] for s in call("GET", "/manager/status")[1]["slots"] if "pid" in s]
-    end = time.time() + 180
-    while any("ready" in s or "stopping" in s for s in slots()) and time.time() < end:
-        time.sleep(5)
-    left = ssh("for p in " + " ".join(map(str, pids)) + "; do ls -l /proc/$p/fd 2>/dev/null | grep renderD; done; true")
-    print("PASS" if not left and not any("ready" in s for s in slots()) else "FAIL", "idle unload:", slots(), left, flush=True)
-    watts("after the unload")
+    unload()
 
 
 def step_pair44():
@@ -207,7 +227,8 @@ def step_four():
 
 def step_context():
     model, want = A.rest[0], int(A.rest[1])
-    start(context={model: want + 8192})
+    start(context={model: want + 8192}, idle_minutes=1)
+    watts("before the load")
     if call("GET", "/manager/status")[1]["models"] and model.startswith("deepseek"):
         print("load", call("POST", "/manager/load", {"model": model})[0], flush=True)
     line = lambda i: f"Entry {i}: the depot stores {i * 37 % 1009} crates.\n"
@@ -215,9 +236,11 @@ def step_context():
     n = int(want / (probe / 1000))
     text = "".join(line(i) if i != n // 3 else "The secret word is marmalade.\n" for i in range(n))
     r = chat(model, text + "What is the secret word? Reply with the word.", 512)
-    print("PASS" if "marmalade" in r["text"].lower() else "FAIL", model, r["usage"], f"{r['end']-r['start']:.0f} s", r["text"][-80:])
+    print("PASS" if "marmalade" in r["text"].lower() else "FAIL", model, r["usage"], f"{r['end']-r['start']:.0f} s", r["text"][-80:], flush=True)
     show(r)
+    full(model)
     servers()
+    unload()
 
 
 A.host = A.host or ssh("ip -4 route get 1.1.1.1 | grep -o 'src [0-9.]*' | cut -d' ' -f2")
