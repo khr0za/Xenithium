@@ -18,3 +18,4 @@
 # the shipped settings are models/presets/
 /models/*
 !/models/presets/
+__pycache__/
