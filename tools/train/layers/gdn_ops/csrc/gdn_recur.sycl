@@ -1,0 +1,120 @@
+// The sequential part of the gated-delta scan, for the forward and the backward, in one launch.
+//
+// Per (batch*head), over the chunks c in order (or in reverse order):
+//   traj[c] = S                               // [DK, DV], the state on entry
+//   v[c]    = u[c] + sx * X[c] @ S            // [C, DV]
+//   S       = d[c] * S + w[c] + sy * Y[c]^T @ v[c]
+// Forward:  X = kc, sx = -1, Y = k,  sy = +1, u = u,          w = none
+// Backward: X = k,  sx = +1, Y = kc, sy = -1, u = a^T @ dout, w = q^T @ dout, reverse order
+// All other work of the scan is independent for each chunk and stays in batched torch matmuls
+// (scan_fn.py).
+//
+// The recurrence is independent for each dv column. A work-group owns DVB columns of one head and
+// has T threads. A thread owns DK/T rows of S (kept in registers, copied to SLM for the others)
+// and C/T rows of v. FP32 vector mads only: the scan must stay FP32.
+#include <torch/extension.h>
+#include <c10/xpu/XPUStream.h>
+#include <sycl/ext/intel/esimd.hpp>
+#include <sycl/sycl.hpp>
+
+namespace esimd = sycl::ext::intel::esimd;
+
+template <int C, int DK, int DV, int DVB, int T>
+class GdnRecurKernel;
+
+template <int C, int DK, int DV, int DVB, int T>
+static void recur_launch(sycl::queue &q, const float *X, const float *Y, const float *U, const float *W, const float *D,
+                         float *TRAJ, float *V, float sx, float sy, bool rev, int BH, int NC) {
+  constexpr int NBLK = DV / DVB, RV = C / T, RS = DK / T, KB = 16;
+  static_assert(DV % DVB == 0 && C % T == 0 && DK % T == 0);
+  constexpr uint32_t kRow = DVB * sizeof(float), kV = DK * kRow;  // SLM: S rows, then v rows
+  q.parallel_for<GdnRecurKernel<C, DK, DV, DVB, T>>(
+      sycl::nd_range<1>(static_cast<size_t>(BH) * NBLK * T, T), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+        esimd::slm_init<(DK + C) * DVB * sizeof(float)>();
+        const int wg = it.get_group(0), t = it.get_local_id(0);
+        const int64_t bh = wg / NBLK;
+        const int j0 = (wg % NBLK) * DVB, rs0 = t * RS, rv0 = t * RV;
+        esimd::simd<float, RS * DVB> S = 0.f;  // this thread's rows of the state
+        for (int r = 0; r < RS; ++r) esimd::slm_block_store<float, DVB>((rs0 + r) * kRow, S.template select<DVB, 1>(r * DVB));
+        esimd::barrier();
+        for (int n = 0; n < NC; ++n) {
+          const int64_t c = bh * NC + (rev ? NC - 1 - n : n);
+          const float *x = X + (c * C + rv0) * DK, *y = Y + c * C * DK + rs0;
+          const float *u = U + (c * C + rv0) * DV + j0;
+          float *vo = V + (c * C + rv0) * DV + j0, *so = TRAJ + (c * DK + rs0) * DV + j0;
+          for (int r = 0; r < RS; ++r) esimd::block_store<float, DVB>(so + r * DV, S.template select<DVB, 1>(r * DVB));
+
+          // v = u + sx X S
+          {
+            esimd::simd<float, RV * DVB> acc = 0.f;
+            esimd::simd<float, RV * KB> xt;
+            for (int k = 0; k < DK; k += KB) {
+#pragma unroll
+              for (int r = 0; r < RV; ++r) xt.template select<KB, 1>(r * KB) = esimd::block_load<float, KB>(x + r * DK + k);
+#pragma unroll
+              for (int kk = 0; kk < KB; ++kk) {
+                const esimd::simd<float, DVB> s = esimd::slm_block_load<float, DVB>((k + kk) * kRow);
+#pragma unroll
+                for (int r = 0; r < RV; ++r) {
+                  const esimd::simd<float, DVB> b = xt.template replicate_w<DVB, 1>(r * KB + kk);
+                  acc.template select<DVB, 1>(r * DVB) += b * s;
+                }
+              }
+            }
+#pragma unroll
+            for (int r = 0; r < RV; ++r) {
+              const esimd::simd<float, DVB> v = esimd::block_load<float, DVB>(u + r * DV) + sx * acc.template select<DVB, 1>(r * DVB);
+              esimd::slm_block_store<float, DVB>(kV + (rv0 + r) * kRow, v);
+              esimd::block_store<float, DVB>(vo + r * DV, v);
+            }
+          }
+          esimd::barrier();
+
+          // S = d S + w + sy Y^T v
+          {
+            esimd::simd<float, RS * DVB> acc = 0.f;
+#pragma unroll 8
+            for (int i = 0; i < C; ++i) {
+              const esimd::simd<float, RS> yr = esimd::block_load<float, RS>(y + i * DK);
+              const esimd::simd<float, DVB> v = esimd::slm_block_load<float, DVB>(kV + i * kRow);
+#pragma unroll
+              for (int r = 0; r < RS; ++r) {
+                const esimd::simd<float, DVB> b = yr.template replicate_w<DVB, 1>(r);
+                acc.template select<DVB, 1>(r * DVB) += b * v;
+              }
+            }
+            S = D[c] * S + sy * acc;
+            if (W) {
+              const float *w = W + (c * DK + rs0) * DV + j0;
+              for (int r = 0; r < RS; ++r) S.template select<DVB, 1>(r * DVB) += esimd::block_load<float, DVB>(w + r * DV);
+            }
+            for (int r = 0; r < RS; ++r) esimd::slm_block_store<float, DVB>((rs0 + r) * kRow, S.template select<DVB, 1>(r * DVB));
+          }
+          esimd::barrier();
+        }
+      });
+}
+
+// X, Y [N, NC, C, DK]; u [N, NC, C, DV]; w [N, NC, DK, DV] or None; d [N, NC]; N = batch * heads.
+// Returns (traj [N, NC, DK, DV], v [N, NC, C, DV]).
+static std::tuple<at::Tensor, at::Tensor> recur(at::Tensor X, at::Tensor Y, at::Tensor u, c10::optional<at::Tensor> w,
+                                                at::Tensor d, double sx, double sy, bool reverse) {
+  const int64_t N = X.size(0), NC = X.size(1), C = X.size(2), DK = X.size(3), DV = u.size(3);
+  TORCH_CHECK(C == 64 && DK == 128 && DV == 128, "recur: compiled for C 64, DK 128, DV 128");
+  TORCH_CHECK(Y.sizes() == X.sizes() && u.sizes() == at::IntArrayRef({N, NC, C, DV}) && d.sizes() == at::IntArrayRef({N, NC}), "recur: shapes");
+  TORCH_CHECK(!w || w->sizes() == at::IntArrayRef({N, NC, DK, DV}), "recur: w shape");
+  for (const at::Tensor &t : {X, Y, u, d, w ? *w : d}) TORCH_CHECK(t.is_xpu() && t.scalar_type() == at::kFloat, "recur: fp32 xpu tensors only");
+  X = X.contiguous(), Y = Y.contiguous(), u = u.contiguous(), d = d.contiguous();
+  const at::Tensor wc = w ? w->contiguous() : at::Tensor();
+  at::Tensor traj = at::empty({N, NC, DK, DV}, X.options()), v = at::empty({N, NC, C, DV}, X.options());
+  sycl::queue &q = c10::xpu::getCurrentXPUStream().queue();
+  // DVB 32, T 8 is the fastest of (32, 8), (64, 8), (32, 16) on a B70.
+  recur_launch<64, 128, 128, 32, 8>(q, X.data_ptr<float>(), Y.data_ptr<float>(), u.data_ptr<float>(), w ? wc.data_ptr<float>() : nullptr, d.data_ptr<float>(),
+         traj.data_ptr<float>(), v.data_ptr<float>(), sx, sy, reverse, N, NC);
+  return {traj, v};
+}
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("recur", &recur, py::arg("X"), py::arg("Y"), py::arg("u"), py::arg("w"), py::arg("d"), py::arg("sx"), py::arg("sy"),
+        py::arg("reverse"));
+}

@@ -1,48 +1,30 @@
 #!/usr/bin/env python3
-"""Drop-in MoE experts forward for Qwen4-35B-A3B, backed by the XPU SYCL kernel.
+"""Drop-in SwiGLU MoE experts forward + backward for Qwen4-35B-A3B, backed by ESIMD XMX kernels.
 
-Segmentation (sort tokens by expert, prefix sums, block offsets) runs with torch
-GPU ops; none of them copies counts to the host. The extension then builds
-single-expert blocks on device and runs the fused forward. The output is cast to
-bf16 here to match the eager reference.
+Segmentation (sort tokens by expert, prefix sums, block offsets) runs on device with zero
+host syncs. Weights stay in raw row-major [E, N, K] BF16 layout (no VNNI pre-packing, no
+weight copies). Forward uses 64-row weight reuse; backward computes dX, dWgu, dWd, dtopw
+with ESIMD XMX DPAS and zero atomics.
 
 Usage:
-    from moe_experts_xpu import qwen4moe_experts_forward_xpu
-    out = qwen4moe_experts_forward_xpu(hidden, top_k_index, top_k_weights,
-                                       gate_up_proj, down_proj)
-
-`backward` is not implemented yet (step 2 forward milestone). The autograd
-Function raises if a backward is requested; call it under torch.no_grad for now.
+    from moe_experts_xpu import qwen4moe_experts_xmx
+    Qwen4MoeTextExperts.forward = qwen4moe_experts_xmx
 """
+import importlib.util
+import os
 import torch
 
-from vnni_pack import vnni_pack
+BLK = 64  # rows per expert block for 64-row weight reuse
 
-BLK = 8  # rows of one expert per block; matches the planned XMX M-tile
-
-_EXT = None
 _XMX = None
-
-
-def _ext():
-    global _EXT
-    if _EXT is None:
-        from build import load_ext
-        _EXT = load_ext(verbose=False)
-    return _EXT
 
 
 def _xmx():
     global _XMX
     if _XMX is None:
-        # Prefer the prebuilt .so (built by `python build.py --xmx`). torch's
-        # load() recompiles with perturbed flags once XPU is initialized, which
-        # breaks the ESIMD dpas compile; loading the prebuilt .so avoids that.
-        import os
         so = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "build_xmx", "moe_experts_xmx_ext.so")
         if os.path.exists(so):
-            import importlib.util
             spec = importlib.util.spec_from_file_location("moe_experts_xmx_ext", so)
             _XMX = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(_XMX)
@@ -52,17 +34,17 @@ def _xmx():
     return _XMX
 
 
-def _segment(top_k_index, E):
-    """Sort routed slots by expert and build block offsets. All on device."""
+def _segment(top_k_index, E, blk=BLK):
+    """Sort routed slots by expert and build block offsets. All on device, zero host sync."""
     N, K = top_k_index.shape
     NK = N * K
     flat = top_k_index.reshape(-1).to(torch.int32)
-    sorted_expert, order = torch.sort(flat)               # order: sorted -> slot
+    sorted_expert, order = torch.sort(flat)
     counts = torch.bincount(sorted_expert, minlength=E).to(torch.int32)
-    eoff = (counts.cumsum(0) - counts).to(torch.int32)    # expert start in order
-    bpe = (counts + (BLK - 1)) // BLK                     # blocks per expert
-    boff = (bpe.cumsum(0) - bpe).to(torch.int32)          # block start per expert
-    maxB = E + NK // BLK + 1                               # static upper bound
+    eoff = (counts.cumsum(0) - counts).to(torch.int32)
+    bpe = (counts + (blk - 1)) // blk
+    boff = (bpe.cumsum(0) - bpe).to(torch.int32)
+    maxB = E + NK // blk + 1
     dev = top_k_index.device
     block_expert = torch.full((maxB,), -1, dtype=torch.int32, device=dev)
     block_first = torch.zeros(maxB, dtype=torch.int32, device=dev)
@@ -70,41 +52,54 @@ def _segment(top_k_index, E):
     return order, counts, eoff, boff, block_expert, block_first, block_n, maxB, K
 
 
-def qwen4moe_experts_forward_xpu(hidden, top_k_index, top_k_weights,
-                                 gate_up_proj, down_proj):
-    """hidden [N,D] bf16, top_k_index/_weights [N,K], gate_up_proj [E,2I,D] bf16,
-    down_proj [E,D,I] bf16 -> [N,D] bf16."""
-    E = gate_up_proj.size(0)
-    (order, counts, eoff, boff, block_expert, block_first, block_n,
-     maxB, K) = _segment(top_k_index, E)
-    topw = top_k_weights.reshape(-1).to(torch.float32).contiguous()
-    out = _ext().experts_forward(
-        hidden.contiguous(), gate_up_proj.contiguous(), down_proj.contiguous(),
-        order.contiguous(), counts, eoff, boff,
-        block_expert, block_first, block_n, topw,
-        int(K), int(maxB), int(BLK))
-    return out.to(hidden.dtype)
+class _GroupedXmxExpertsFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, hidden, top_k_index, top_k_weights, gate_up_proj, down_proj):
+        E = gate_up_proj.size(0)
+        in_dtype = hidden.dtype
+        w_dtype = top_k_weights.dtype
+        x = hidden.to(torch.bfloat16).contiguous()
+        gu = gate_up_proj.to(torch.bfloat16).contiguous()
+        dn = down_proj.to(torch.bfloat16).contiguous()
+        (order, counts, eoff, boff, block_expert, block_first, block_n,
+         maxB, K) = _segment(top_k_index, E, BLK)
+        topw = top_k_weights.reshape(-1).to(torch.float32).contiguous()
+        out, gu_sorted, y_sorted, inv_order = _xmx().experts_xmx_fwd(
+            x, gu, dn, order.contiguous(), counts, eoff, boff,
+            block_expert, block_first, block_n, topw, int(K), int(maxB))
+        ctx.save_for_backward(
+            x, gu, dn, gu_sorted, y_sorted, order, inv_order,
+            counts, eoff, block_expert, block_first, block_n, topw)
+        ctx.meta = (K, maxB, in_dtype, w_dtype, gate_up_proj.dtype, down_proj.dtype,
+                    top_k_weights.shape)
+        return out.to(in_dtype)
+
+    @staticmethod
+    def backward(ctx, dout):
+        (x, gu, dn, gu_sorted, y_sorted, order, inv_order,
+         counts, eoff, block_expert, block_first, block_n, topw) = ctx.saved_tensors
+        K, maxB, in_dtype, w_dtype, gu_dtype, dn_dtype, w_shape = ctx.meta
+        dX, dtopw, dWgu, dWd = _xmx().experts_xmx_bwd(
+            dout.to(torch.bfloat16).contiguous(), x, gu, dn, gu_sorted, y_sorted,
+            order.contiguous(), inv_order, counts, eoff,
+            block_expert, block_first, block_n, topw, int(K), int(maxB))
+        return (dX.to(in_dtype), None, dtopw.view(w_shape).to(w_dtype),
+                dWgu.to(gu_dtype), dWd.to(dn_dtype))
+
+
+def grouped_xmx_experts(hidden, top_k_index, top_k_weights, gate_up_proj, down_proj):
+    """Full forward + backward SwiGLU MoE experts using ESIMD XMX kernels."""
+    return _GroupedXmxExpertsFn.apply(hidden, top_k_index, top_k_weights, gate_up_proj, down_proj)
+
+
+def qwen4moe_experts_xmx(self, hidden_states, top_k_index, top_k_weights):
+    """Drop-in for transformers Qwen4MoeTextExperts.forward."""
+    return grouped_xmx_experts(hidden_states, top_k_index, top_k_weights,
+                               self.gate_up_proj, self.down_proj)
 
 
 def qwen4moe_experts_forward_xmx(hidden, top_k_index, top_k_weights,
                                  gate_up_proj, down_proj, gate_up_p=None,
                                  down_p=None):
-    """XMX (ESIMD DPAS) forward. Weights are VNNI-packed; pass pre-packed
-    gate_up_p/down_p to avoid re-packing each call (training amortizes the pack
-    over forward + recompute + backward)."""
-    E = gate_up_proj.size(0)
-    D = hidden.size(1)
-    I = down_proj.size(2)
-    if gate_up_p is None:
-        gate_up_p = vnni_pack(gate_up_proj.contiguous())   # [E, 2I, D] -> [E, 2I*D]
-    if down_p is None:
-        down_p = vnni_pack(down_proj.contiguous())         # [E, D, I]  -> [E, D*I]
-    (order, counts, eoff, boff, block_expert, block_first, block_n,
-     maxB, K) = _segment(top_k_index, E)
-    topw = top_k_weights.reshape(-1).to(torch.float32).contiguous()
-    out = _xmx().experts_forward_xmx(
-        hidden.contiguous(), gate_up_p.contiguous(), down_p.contiguous(),
-        order.contiguous(), counts, eoff, boff,
-        block_expert, block_first, block_n, topw,
-        int(D), int(I), int(K), int(maxB))
-    return out.to(hidden.dtype)
+    """Compatibility helper matching the old forward-only signature."""
+    return grouped_xmx_experts(hidden, top_k_index, top_k_weights, gate_up_proj, down_proj)

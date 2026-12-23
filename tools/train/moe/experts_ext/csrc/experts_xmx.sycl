@@ -1,24 +1,12 @@
-// BF16 MoE experts forward with ESIMD XMX (DPAS) for Intel Arc Pro B70 (Xe2).
+// BF16 MoE experts forward (64-row weight reuse) and backward (dX, dW, dtopw)
+// using ESIMD XMX (DPAS) on Intel Arc Pro B70 (Xe2).
 //
-// v2 of the experts kernel. Same fused shape as v1 (gather -> gate_up GEMM ->
-// SwiGLU -> down GEMM -> weighted scatter-add) but the two GEMMs use the XMX
-// matrix engine via esimd::xmx::dpas instead of scalar FMA. Weights must be
-// VNNI-packed on the host (see vnni_pack.py). One ESIMD work-item per block of
-// up to BLK=8 routed rows of a single expert.
+// Reads raw row-major [E, N, K] BF16 weights directly (on-the-fly 64B cache-line
+// VNNI register packing) — zero weight pre-packing, zero extra weight VRAM,
+// zero atomics (deterministic token gather-sum via inv_order), zero host syncs.
 //
-// Layout:
-//   x          [N, D]   bf16 row-major
-//   gate_up_p  [E, 2I*D] bf16 VNNI packed (from gate_up [E, 2I, D])
-//   down_p     [E, D*I]  bf16 VNNI packed (from down    [E, D, I])
-//   out        [N, D]   fp32, zero-init, atomic fadd
-//
-// DPAS: xmx::dpas<8, 8, float, float, bf16, bf16>(acc, B, A). A = simd<bf16,128>
-// (8 rows x 16 K, row r at r*16). B = simd<bf16,256> (one 16K x 16N VNNI call).
-// acc = simd<float,128> (8 rows x 16 N). Call(g,t,j) base in packed weight =
-// ((g*(N/16)+t)*8 + j)*256 elements.
-//
-// v2.0 keeps BLK=8 (no weight reuse yet) to validate the DPAS + VNNI path; the
-// 64-row weight-reuse chaining is the follow-up.
+// Requirements: D % 64 == 0, I % 32 == 0, (2*I) % 32 == 0.
+// (Qwen4-35B-A3B: D=2048, I=512, 2I=1024, E=256, K=8.)
 
 #include <torch/extension.h>
 #include <c10/xpu/XPUStream.h>
@@ -33,11 +21,17 @@ static inline const bf16 *bptr(const torch::Tensor &t) {
   return reinterpret_cast<const bf16 *>(t.data_ptr<at::BFloat16>());
 }
 
-// block descriptor builder (same as the plain-SYCL v1; plain SYCL kernel)
-static void build_blocks(sycl::queue &q, const int *counts, const int *eoff,
-                         const int *boff, int E, int BLK,
-                         int *block_expert, int *block_first, int *block_n) {
-  q.parallel_for<class XmxBuildBlocks>(sycl::range<1>(E), [=](sycl::id<1> idx) {
+static inline bf16 *bptr_mut(torch::Tensor &t) {
+  return reinterpret_cast<bf16 *>(t.data_ptr<at::BFloat16>());
+}
+
+// Build BLK=64 expert block descriptors and inverse slot permutation on device.
+static void build_blocks_and_inv(sycl::queue &q, const int *counts, const int *eoff,
+                                 const int *boff, const int64_t *order,
+                                 int E, int NK, int BLK,
+                                 int *block_expert, int *block_first, int *block_n,
+                                 int *inv_order) {
+  q.parallel_for<class XmxBuildBlocks64>(sycl::range<1>(static_cast<size_t>(E)), [=](sycl::id<1> idx) {
     const int e = static_cast<int>(idx[0]);
     const int c = counts[e];
     const int nb = (c + BLK - 1) / BLK;
@@ -49,129 +43,466 @@ static void build_blocks(sycl::queue &q, const int *counts, const int *eoff,
       int n = c - j * BLK;
       block_n[b] = n > BLK ? BLK : n;
     }
-  }).wait();
+  });
+  q.parallel_for<class XmxBuildInvOrder>(sycl::range<1>(static_cast<size_t>(NK)), [=](sycl::id<1> idx) {
+    const int s = static_cast<int>(idx[0]);
+    inv_order[order[s]] = s;
+  });
 }
 
-static void xmx_forward(sycl::queue &q, const bf16 *x, const bf16 *gate_up_p,
-                        const bf16 *down_p, const long *order,
-                        const int *block_expert, const int *block_first,
-                        const int *block_n, const float *topw, float *out,
-                        int N, int D, int I, int K, int maxB) {
-  constexpr int BLK = 8;
-  const int I2 = 2 * I;
-  const int gu_tiles = I2 / 16;   // gate_up output tiles (N-dim)
-  const int d_tiles = D / 16;     // down output tiles
-  const int gk = D / 128;         // gate_up K groups
-  const int dk = I / 128;         // down K groups
-  // SLM: gu [BLK*I2] bf16 then h [BLK*I] bf16.
-  const uint32_t gu_bytes = static_cast<uint32_t>(BLK * I2 * 2);
-  q.submit([&](sycl::handler &cgh) {
-    cgh.parallel_for<class XmxExpertsForward>(
-        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(maxB)),
-                          sycl::range<1>(1)),
-        [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-          esimd::slm_init<24576>();  // BLK*(I2+I)*2 = 8*(1024+512)*2; tight for occupancy
-          const int b = static_cast<int>(it.get_group(0));
-          const int e = block_expert[b];
-          if (e < 0) return;
-          const int first = block_first[b];
-          const int n = block_n[b];
-          int tok[BLK];
-          float wgt[BLK];
-          for (int r = 0; r < n; ++r) {
-            const long slot = order[first + r];
-            tok[r] = static_cast<int>(slot / K);
-            wgt[r] = topw[slot];
-          }
-
-          const bf16 *Wgu = gate_up_p + static_cast<long>(e) * I2 * D;
-          const bf16 *Wd = down_p + static_cast<long>(e) * D * I;
-          const uint32_t h_off = gu_bytes;  // byte base of h in SLM
-
-          // ---- gate_up: gu[r, c] = sum_k x[tok_r,k] * Wgu[c,k] ----
-          for (int t = 0; t < gu_tiles; ++t) {
-            esimd::simd<float, BLK * 16> acc(0.f);
-            for (int g = 0; g < gk; ++g) {
-              for (int j = 0; j < 8; ++j) {
-                const int k0 = g * 128 + j * 16;
-                const bf16 *bp = Wgu + (static_cast<long>(g * gu_tiles + t) * 8 + j) * 256;
-                esimd::simd<bf16, 256> B = esimd::block_load<bf16, 256>(bp);
-                esimd::simd<bf16, BLK * 16> A(bf16(0.f));
-                for (int r = 0; r < n; ++r)
-                  A.template select<16, 1>(r * 16) =
-                      esimd::block_load<bf16, 16>(x + static_cast<long>(tok[r]) * D + k0);
-                acc = xmx::dpas<8, BLK, float, float, bf16, bf16>(acc, B, A);
-              }
-            }
-            for (int r = 0; r < n; ++r) {
-              esimd::simd<float, 16> v = acc.template select<16, 1>(r * 16);
-              esimd::slm_block_store<bf16, 16>(
-                  static_cast<uint32_t>((r * I2 + t * 16) * 2), esimd::simd<bf16, 16>(v));
-            }
-          }
-
-          // ---- SwiGLU: h[r,i] = silu(gu[r,i]) * gu[r,I+i] ----
-          for (int r = 0; r < n; ++r) {
-            for (int i = 0; i < I; i += 16) {
-              esimd::simd<float, 16> gv = esimd::slm_block_load<bf16, 16>(
-                  static_cast<uint32_t>((r * I2 + i) * 2));
-              esimd::simd<float, 16> uv = esimd::slm_block_load<bf16, 16>(
-                  static_cast<uint32_t>((r * I2 + I + i) * 2));
-              esimd::simd<float, 16> s = gv / (1.f + esimd::exp(-gv));
-              esimd::slm_block_store<bf16, 16>(
-                  h_off + static_cast<uint32_t>((r * I + i) * 2), esimd::simd<bf16, 16>(s * uv));
-            }
-          }
-
-          // ---- down: y[r,d] = (sum_i h[r,i] * Wd[d,i]) * wgt_r, atomic add ----
-          for (int t = 0; t < d_tiles; ++t) {
-            esimd::simd<float, BLK * 16> acc(0.f);
-            for (int g = 0; g < dk; ++g) {
-              for (int j = 0; j < 8; ++j) {
-                const int k0 = g * 128 + j * 16;
-                const bf16 *bp = Wd + (static_cast<long>(g * d_tiles + t) * 8 + j) * 256;
-                esimd::simd<bf16, 256> B = esimd::block_load<bf16, 256>(bp);
-                esimd::simd<bf16, BLK * 16> A(bf16(0.f));
-                for (int r = 0; r < n; ++r)
-                  A.template select<16, 1>(r * 16) = esimd::slm_block_load<bf16, 16>(
-                      h_off + static_cast<uint32_t>((r * I + k0) * 2));
-                acc = xmx::dpas<8, BLK, float, float, bf16, bf16>(acc, B, A);
-              }
-            }
-            esimd::simd<uint32_t, 16> lane(0, 1);  // 0,1,..,15
-            for (int r = 0; r < n; ++r) {
-              esimd::simd<float, 16> y = acc.template select<16, 1>(r * 16) * wgt[r];
-              esimd::simd<uint32_t, 16> off = (static_cast<uint32_t>(tok[r]) * D + t * 16 + lane) * 4u;
-              esimd::atomic_update<esimd::atomic_op::fadd, float, 16>(
-                  out, off, y, esimd::simd_mask<16>(1));
-            }
-          }
-        });
-  }).wait();
+// Gather x [N, D] -> x_sorted [NK, D] according to order[s] // K.
+static void launch_gather_rows(sycl::queue &q, const bf16 *x, const int64_t *order,
+                               bf16 *x_sorted, int NK, int D, int K) {
+  q.parallel_for<class XmxGatherRows>(
+      sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(NK), static_cast<size_t>(D / 32)),
+                        sycl::range<2>(1, 1)),
+      [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+        const int64_t s = static_cast<int64_t>(it.get_group(0));
+        const int64_t d0 = static_cast<int64_t>(it.get_group(1)) * 32;
+        const int64_t tok = order[s] / K;
+        auto v = esimd::block_load<bf16, 32>(x + tok * D + d0);
+        esimd::block_store<bf16, 32>(x_sorted + s * D + d0, v);
+      });
 }
 
-torch::Tensor experts_forward_xmx(torch::Tensor x, torch::Tensor gate_up_p,
-                                  torch::Tensor down_p, torch::Tensor order,
-                                  torch::Tensor counts, torch::Tensor eoff,
-                                  torch::Tensor boff, torch::Tensor block_expert,
-                                  torch::Tensor block_first, torch::Tensor block_n,
-                                  torch::Tensor topw, int64_t D, int64_t I,
-                                  int64_t K, int64_t maxB) {
+// Deterministic gather-sum across K slots per token:
+// dst[tok, d] = sum_{k=0..K-1} (use_w ? topw[tok*K+k] : 1) * src_sorted[inv_order[tok*K+k], d].
+template <bool USE_W>
+class XmxGatherSum;
+
+template <bool USE_W>
+static void launch_gather_sum(sycl::queue &q, const bf16 *src_sorted, const int *inv_order,
+                              const float *topw, bf16 *dst, int N, int D, int K) {
+  q.parallel_for<XmxGatherSum<USE_W>>(
+      sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(N), static_cast<size_t>(D / 32)),
+                        sycl::range<2>(1, 1)),
+      [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+        const int64_t tok = static_cast<int64_t>(it.get_group(0));
+        const int64_t d0 = static_cast<int64_t>(it.get_group(1)) * 32;
+        esimd::simd<float, 32> acc(0.f);
+        for (int k = 0; k < K; ++k) {
+          const int64_t slot = tok * K + k;
+          const int64_t s = static_cast<int64_t>(inv_order[slot]);
+          esimd::simd<float, 32> v = esimd::block_load<bf16, 32>(src_sorted + s * D + d0);
+          if constexpr (USE_W) {
+            acc += v * topw[slot];
+          } else {
+            acc += v;
+          }
+        }
+        esimd::block_store<bf16, 32>(dst + tok * D + d0, esimd::simd<bf16, 32>(acc));
+      });
+}
+
+// Gather dy_sorted[s, :] = topw[order[s]] * dout[tok, :] and compute dtopw[order[s]] = dot(dout[tok], y_sorted[s]).
+static void launch_gather_dy_dtopw(sycl::queue &q, const bf16 *dout, const bf16 *y_sorted,
+                                   const int64_t *order, const float *topw,
+                                   bf16 *dy_sorted, float *dtopw, int NK, int D, int K) {
+  q.parallel_for<class XmxGatherDyDtopw>(
+      sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(NK)), sycl::range<1>(1)),
+      [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+        const int64_t s = static_cast<int64_t>(it.get_group(0));
+        const int64_t slot = order[s];
+        const int64_t tok = slot / K;
+        const float w = topw[slot];
+        esimd::simd<float, 64> dot_acc(0.f);
+        const bf16 *dp = dout + tok * D;
+        const bf16 *yp = y_sorted + s * D;
+        bf16 *op = dy_sorted + s * D;
+        for (int d0 = 0; d0 < D; d0 += 64) {
+          esimd::simd<float, 64> dy = esimd::block_load<bf16, 64>(dp + d0);
+          esimd::simd<float, 64> yv = esimd::block_load<bf16, 64>(yp + d0);
+          dot_acc += dy * yv;
+          esimd::block_store<bf16, 64>(op + d0, esimd::simd<bf16, 64>(dy * w));
+        }
+        auto s32 = dot_acc.template select<32, 1>(0) + dot_acc.template select<32, 1>(32);
+        auto s16 = s32.template select<16, 1>(0) + s32.template select<16, 1>(16);
+        auto s8 = s16.template select<8, 1>(0) + s16.template select<8, 1>(8);
+        auto s4 = s8.template select<4, 1>(0) + s8.template select<4, 1>(4);
+        auto s2 = s4.template select<2, 1>(0) + s4.template select<2, 1>(2);
+        dtopw[slot] = s2[0] + s2[1];
+      });
+}
+
+// Fused SwiGLU forward: gu [NK, 2I] -> h [NK, I].
+static void launch_swiglu_fwd(sycl::queue &q, const bf16 *gu, bf16 *h, int NK, int I) {
+  const int64_t I2 = static_cast<int64_t>(I) * 2;
+  q.parallel_for<class XmxSwigluFwd>(
+      sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(NK), static_cast<size_t>(I / 32)),
+                        sycl::range<2>(1, 1)),
+      [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+        const int64_t s = static_cast<int64_t>(it.get_group(0));
+        const int64_t i0 = static_cast<int64_t>(it.get_group(1)) * 32;
+        esimd::simd<float, 32> g = esimd::block_load<bf16, 32>(gu + s * I2 + i0);
+        esimd::simd<float, 32> u = esimd::block_load<bf16, 32>(gu + s * I2 + I + i0);
+        esimd::simd<float, 32> sg = g / (1.f + esimd::exp(-g));
+        esimd::block_store<bf16, 32>(h + s * I + i0, esimd::simd<bf16, 32>(sg * u));
+      });
+}
+
+// Fused SwiGLU backward: dh [NK, I], gu [NK, 2I] -> dgu [NK, 2I], h [NK, I].
+static void launch_swiglu_bwd(sycl::queue &q, const bf16 *dh, const bf16 *gu,
+                              bf16 *dgu, bf16 *h, int NK, int I) {
+  const int64_t I2 = static_cast<int64_t>(I) * 2;
+  q.parallel_for<class XmxSwigluBwd>(
+      sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(NK), static_cast<size_t>(I / 32)),
+                        sycl::range<2>(1, 1)),
+      [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+        const int64_t s = static_cast<int64_t>(it.get_group(0));
+        const int64_t i0 = static_cast<int64_t>(it.get_group(1)) * 32;
+        esimd::simd<float, 32> g = esimd::block_load<bf16, 32>(gu + s * I2 + i0);
+        esimd::simd<float, 32> u = esimd::block_load<bf16, 32>(gu + s * I2 + I + i0);
+        esimd::simd<float, 32> d = esimd::block_load<bf16, 32>(dh + s * I + i0);
+        esimd::simd<float, 32> sig = 1.f / (1.f + esimd::exp(-g));
+        esimd::simd<float, 32> sg = g * sig;
+        esimd::simd<float, 32> dsig = sig * (1.f + g * (1.f - sig));
+        esimd::block_store<bf16, 32>(h + s * I + i0, esimd::simd<bf16, 32>(sg * u));
+        esimd::block_store<bf16, 32>(dgu + s * I2 + i0, esimd::simd<bf16, 32>(d * u * dsig));
+        esimd::block_store<bf16, 32>(dgu + s * I2 + I + i0, esimd::simd<bf16, 32>(d * sg));
+      });
+}
+
+// Grouped NT GEMM (forward): Y[first+r, n] = sum_k A[first+r, k] * W[e, n, k].
+// 64-row weight reuse: each 16N x 32K weight tile is loaded once (16 x 64B cache lines)
+// and reused across up to 8 chains of 8 rows (16 DPAS calls per weight tile).
+// Uses explicit register accumulators (no indexed array) to avoid GRF stack spilling.
+static void launch_grouped_gemm_nt(sycl::queue &q, const bf16 *A, const bf16 *W,
+                                   const int *block_expert, const int *block_first,
+                                   const int *block_n, bf16 *Y,
+                                   int N_dim, int K_dim, int maxB) {
+  q.parallel_for<class XmxGroupedGemmNT64>(
+      sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(maxB), static_cast<size_t>(N_dim / 16)),
+                        sycl::range<2>(1, 1)),
+      [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+        const int b = static_cast<int>(it.get_group(0));
+        const int e = block_expert[b];
+        if (e < 0) return;
+        const int first = block_first[b];
+        const int n = block_n[b];
+        const int n0 = static_cast<int>(it.get_group(1)) * 16;
+
+        esimd::simd<float, 128> acc0(0.f), acc1(0.f), acc2(0.f), acc3(0.f);
+        esimd::simd<float, 128> acc4(0.f), acc5(0.f), acc6(0.f), acc7(0.f);
+
+        const uint32_t *Wu = reinterpret_cast<const uint32_t *>(
+            W + (static_cast<int64_t>(e) * N_dim + n0) * K_dim);
+        const int64_t K_u32 = K_dim >> 1;
+
+#define NT_CHUNK(ACC, RBASE)                                                       \
+  do {                                                                             \
+    esimd::simd<bf16, 128> A0(bf16(0.f));                                          \
+    esimd::simd<bf16, 128> A1(bf16(0.f));                                          \
+    const int r_lim = (n - (RBASE)) < 8 ? (n - (RBASE)) : 8;                       \
+    for (int r = 0; r < r_lim; ++r) {                                              \
+      auto av = esimd::block_load<bf16, 32>(                                       \
+          A + static_cast<int64_t>(first + (RBASE) + r) * K_dim + k0);             \
+      A0.template select<16, 1>(r * 16) = av.template select<16, 1>(0);            \
+      A1.template select<16, 1>(r * 16) = av.template select<16, 1>(16);           \
+    }                                                                              \
+    ACC = xmx::dpas<8, 8, float, float, bf16, bf16>(ACC, B0, A0);                  \
+    ACC = xmx::dpas<8, 8, float, float, bf16, bf16>(ACC, B1, A1);                  \
+  } while (0)
+
+        for (int k0 = 0; k0 < K_dim; k0 += 32) {
+          esimd::simd<uint32_t, 128> B0_u, B1_u;
+#pragma unroll
+          for (int lane = 0; lane < 16; ++lane) {
+            auto row = esimd::block_load<uint32_t, 16>(
+                Wu + static_cast<int64_t>(lane) * K_u32 + (k0 >> 1));
+            B0_u.template select<8, 16>(lane) = row.template select<8, 1>(0);
+            B1_u.template select<8, 16>(lane) = row.template select<8, 1>(8);
+          }
+          esimd::simd<bf16, 256> B0 = B0_u.template bit_cast_view<bf16>().read();
+          esimd::simd<bf16, 256> B1 = B1_u.template bit_cast_view<bf16>().read();
+
+          NT_CHUNK(acc0, 0);
+          if (n > 8)  NT_CHUNK(acc1, 8);
+          if (n > 16) NT_CHUNK(acc2, 16);
+          if (n > 24) NT_CHUNK(acc3, 24);
+          if (n > 32) NT_CHUNK(acc4, 32);
+          if (n > 40) NT_CHUNK(acc5, 40);
+          if (n > 48) NT_CHUNK(acc6, 48);
+          if (n > 56) NT_CHUNK(acc7, 56);
+        }
+#undef NT_CHUNK
+
+#define NT_STORE(ACC, RBASE)                                                       \
+  do {                                                                             \
+    const int r_lim = (n - (RBASE)) < 8 ? (n - (RBASE)) : 8;                       \
+    for (int r = 0; r < r_lim; ++r) {                                              \
+      esimd::simd<bf16, 16> outv = ACC.template select<16, 1>(r * 16);             \
+      esimd::block_store<bf16, 16>(                                                \
+          Y + static_cast<int64_t>(first + (RBASE) + r) * N_dim + n0, outv);       \
+    }                                                                              \
+  } while (0)
+
+        NT_STORE(acc0, 0);
+        if (n > 8)  NT_STORE(acc1, 8);
+        if (n > 16) NT_STORE(acc2, 16);
+        if (n > 24) NT_STORE(acc3, 24);
+        if (n > 32) NT_STORE(acc4, 32);
+        if (n > 40) NT_STORE(acc5, 40);
+        if (n > 48) NT_STORE(acc6, 48);
+        if (n > 56) NT_STORE(acc7, 56);
+#undef NT_STORE
+      });
+}
+
+// Grouped NN GEMM (backward dX / dh): Y[first+r, n] = sum_k A[first+r, k] * W[e, k, n].
+// Reuses BLK=64 block list via 2 sub-tiles of 32 rows x 32 cols (64B coalesced loads/stores).
+static void launch_grouped_gemm_nn(sycl::queue &q, const bf16 *A, const bf16 *W,
+                                   const int *block_expert, const int *block_first,
+                                   const int *block_n, bf16 *Y,
+                                   int K_dim, int N_dim, int maxB) {
+  q.parallel_for<class XmxGroupedGemmNN32>(
+      sycl::nd_range<3>(
+          sycl::range<3>(static_cast<size_t>(maxB), 2, static_cast<size_t>(N_dim / 32)),
+          sycl::range<3>(1, 1, 1)),
+      [=](sycl::nd_item<3> it) SYCL_ESIMD_KERNEL {
+        const int b = static_cast<int>(it.get_group(0));
+        const int e = block_expert[b];
+        if (e < 0) return;
+        const int sub = static_cast<int>(it.get_group(1));
+        const int n_rem = block_n[b] - sub * 32;
+        if (n_rem <= 0) return;
+        const int n = n_rem > 32 ? 32 : n_rem;
+        const int first = block_first[b] + sub * 32;
+        const int n0 = static_cast<int>(it.get_group(2)) * 32;
+
+        esimd::simd<float, 128> a00(0.f), a01(0.f), a10(0.f), a11(0.f);
+        esimd::simd<float, 128> a20(0.f), a21(0.f), a30(0.f), a31(0.f);
+
+        const bf16 *We = W + static_cast<int64_t>(e) * K_dim * N_dim + n0;
+
+#define NN_CHUNK(C0, C1, RBASE)                                                    \
+  do {                                                                             \
+    esimd::simd<bf16, 128> Am(bf16(0.f));                                          \
+    const int r_lim = (n - (RBASE)) < 8 ? (n - (RBASE)) : 8;                       \
+    for (int r = 0; r < r_lim; ++r) {                                              \
+      Am.template select<16, 1>(r * 16) = esimd::block_load<bf16, 16>(             \
+          A + static_cast<int64_t>(first + (RBASE) + r) * K_dim + k0);             \
+    }                                                                              \
+    C0 = xmx::dpas<8, 8, float, float, bf16, bf16>(C0, B0, Am);                    \
+    C1 = xmx::dpas<8, 8, float, float, bf16, bf16>(C1, B1, Am);                    \
+  } while (0)
+
+        for (int k0 = 0; k0 < K_dim; k0 += 16) {
+          esimd::simd<bf16, 256> B0, B1;
+#pragma unroll
+          for (int p = 0; p < 8; ++p) {
+            auto r0 = esimd::block_load<bf16, 32>(We + static_cast<int64_t>(k0 + 2 * p) * N_dim);
+            auto r1 = esimd::block_load<bf16, 32>(We + static_cast<int64_t>(k0 + 2 * p + 1) * N_dim);
+            B0.template select<16, 2>(p * 32) = r0.template select<16, 1>(0);
+            B0.template select<16, 2>(p * 32 + 1) = r1.template select<16, 1>(0);
+            B1.template select<16, 2>(p * 32) = r0.template select<16, 1>(16);
+            B1.template select<16, 2>(p * 32 + 1) = r1.template select<16, 1>(16);
+          }
+
+          NN_CHUNK(a00, a01, 0);
+          if (n > 8)  NN_CHUNK(a10, a11, 8);
+          if (n > 16) NN_CHUNK(a20, a21, 16);
+          if (n > 24) NN_CHUNK(a30, a31, 24);
+        }
+#undef NN_CHUNK
+
+#define NN_STORE(C0, C1, RBASE)                                                    \
+  do {                                                                             \
+    const int r_lim = (n - (RBASE)) < 8 ? (n - (RBASE)) : 8;                       \
+    for (int r = 0; r < r_lim; ++r) {                                              \
+      esimd::simd<bf16, 32> outv;                                                  \
+      outv.template select<16, 1>(0) = C0.template select<16, 1>(r * 16);          \
+      outv.template select<16, 1>(16) = C1.template select<16, 1>(r * 16);         \
+      esimd::block_store<bf16, 32>(                                                \
+          Y + static_cast<int64_t>(first + (RBASE) + r) * N_dim + n0, outv);       \
+    }                                                                              \
+  } while (0)
+
+        NN_STORE(a00, a01, 0);
+        if (n > 8)  NN_STORE(a10, a11, 8);
+        if (n > 16) NN_STORE(a20, a21, 16);
+        if (n > 24) NN_STORE(a30, a31, 24);
+#undef NN_STORE
+      });
+}
+
+// Grouped TN GEMM (backward dW): dW[e, m, n] = sum_{r=0..counts[e]-1} A[eoff[e]+r, m] * B[eoff[e]+r, n].
+// 32x32 output tile per work-item; writes all elements directly (no pre-zeroing needed).
+static void launch_grouped_gemm_tn(sycl::queue &q, const bf16 *A, const bf16 *B,
+                                   const int *counts, const int *eoff,
+                                   bf16 *dW, int E, int M_dim, int N_dim) {
+  q.parallel_for<class XmxGroupedGemmTN32>(
+      sycl::nd_range<3>(
+          sycl::range<3>(static_cast<size_t>(E), static_cast<size_t>(M_dim / 32),
+                         static_cast<size_t>(N_dim / 32)),
+          sycl::range<3>(1, 1, 1)),
+      [=](sycl::nd_item<3> it) SYCL_ESIMD_KERNEL {
+        const int e = static_cast<int>(it.get_group(0));
+        const int m0 = static_cast<int>(it.get_group(1)) * 32;
+        const int n0 = static_cast<int>(it.get_group(2)) * 32;
+        const int c = counts[e];
+        const int off = eoff[e];
+
+        esimd::simd<float, 128> acc0[4], acc1[4];
+#pragma unroll
+        for (int mc = 0; mc < 4; ++mc) {
+          acc0[mc] = 0.f;
+          acc1[mc] = 0.f;
+        }
+
+        if (c > 0) {
+          const bf16 *Ae = A + static_cast<int64_t>(off) * M_dim + m0;
+          const bf16 *Be = B + static_cast<int64_t>(off) * N_dim + n0;
+
+          for (int r0 = 0; r0 < c; r0 += 16) {
+            esimd::simd<bf16, 256> B0, B1;
+#pragma unroll
+            for (int p = 0; p < 8; ++p) {
+              const int k0 = r0 + 2 * p;
+              const int k1 = k0 + 1;
+              esimd::simd<bf16, 32> rb0 = (k0 < c)
+                  ? esimd::block_load<bf16, 32>(Be + static_cast<int64_t>(k0) * N_dim)
+                  : esimd::simd<bf16, 32>(bf16(0.f));
+              esimd::simd<bf16, 32> rb1 = (k1 < c)
+                  ? esimd::block_load<bf16, 32>(Be + static_cast<int64_t>(k1) * N_dim)
+                  : esimd::simd<bf16, 32>(bf16(0.f));
+              B0.template select<16, 2>(p * 32) = rb0.template select<16, 1>(0);
+              B0.template select<16, 2>(p * 32 + 1) = rb1.template select<16, 1>(0);
+              B1.template select<16, 2>(p * 32) = rb0.template select<16, 1>(16);
+              B1.template select<16, 2>(p * 32 + 1) = rb1.template select<16, 1>(16);
+            }
+
+            esimd::simd<bf16, 128> AT0(bf16(0.f)), AT1(bf16(0.f)), AT2(bf16(0.f)), AT3(bf16(0.f));
+            const int r_lim = (c - r0) < 16 ? (c - r0) : 16;
+            for (int k = 0; k < r_lim; ++k) {
+              auto ra = esimd::block_load<bf16, 32>(Ae + static_cast<int64_t>(r0 + k) * M_dim);
+              AT0.template select<8, 16>(k) = ra.template select<8, 1>(0);
+              AT1.template select<8, 16>(k) = ra.template select<8, 1>(8);
+              AT2.template select<8, 16>(k) = ra.template select<8, 1>(16);
+              AT3.template select<8, 16>(k) = ra.template select<8, 1>(24);
+            }
+
+            acc0[0] = xmx::dpas<8, 8, float, float, bf16, bf16>(acc0[0], B0, AT0);
+            acc1[0] = xmx::dpas<8, 8, float, float, bf16, bf16>(acc1[0], B1, AT0);
+            acc0[1] = xmx::dpas<8, 8, float, float, bf16, bf16>(acc0[1], B0, AT1);
+            acc1[1] = xmx::dpas<8, 8, float, float, bf16, bf16>(acc1[1], B1, AT1);
+            acc0[2] = xmx::dpas<8, 8, float, float, bf16, bf16>(acc0[2], B0, AT2);
+            acc1[2] = xmx::dpas<8, 8, float, float, bf16, bf16>(acc1[2], B1, AT2);
+            acc0[3] = xmx::dpas<8, 8, float, float, bf16, bf16>(acc0[3], B0, AT3);
+            acc1[3] = xmx::dpas<8, 8, float, float, bf16, bf16>(acc1[3], B1, AT3);
+          }
+        }
+
+        bf16 *We = dW + (static_cast<int64_t>(e) * M_dim + m0) * N_dim + n0;
+#pragma unroll
+        for (int mc = 0; mc < 4; ++mc) {
+          for (int mr = 0; mr < 8; ++mr) {
+            esimd::simd<bf16, 32> outv;
+            outv.template select<16, 1>(0) = acc0[mc].template select<16, 1>(mr * 16);
+            outv.template select<16, 1>(16) = acc1[mc].template select<16, 1>(mr * 16);
+            esimd::block_store<bf16, 32>(
+                We + static_cast<int64_t>(mc * 8 + mr) * N_dim, outv);
+          }
+        }
+      });
+}
+
+// Forward: returns (out [N,D], gu_sorted [NK,2I], y_sorted [NK,D], inv_order [NK]).
+static std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+experts_xmx_fwd(torch::Tensor x, torch::Tensor gate_up_proj, torch::Tensor down_proj,
+                torch::Tensor order, torch::Tensor counts, torch::Tensor eoff,
+                torch::Tensor boff, torch::Tensor block_expert, torch::Tensor block_first,
+                torch::Tensor block_n, torch::Tensor topw, int64_t K, int64_t maxB) {
   const int N = static_cast<int>(x.size(0));
+  const int D = static_cast<int>(x.size(1));
   const int E = static_cast<int>(counts.size(0));
-  auto out = torch::zeros({N, static_cast<long>(D)}, x.options().dtype(torch::kFloat32));
+  const int I = static_cast<int>(down_proj.size(2));
+  const int NK = N * static_cast<int>(K);
+  TORCH_CHECK(D % 64 == 0 && I % 32 == 0, "experts_xmx_fwd: require D % 64 == 0 and I % 32 == 0");
+
+  auto opts_bf16 = x.options().dtype(torch::kBFloat16);
+  auto opts_i32 = counts.options().dtype(torch::kInt32);
+  auto inv_order = torch::empty({NK}, opts_i32);
+  auto x_sorted = torch::empty({NK, D}, opts_bf16);
+  auto gu_sorted = torch::empty({NK, 2 * I}, opts_bf16);
+  auto h_sorted = torch::empty({NK, I}, opts_bf16);
+  auto y_sorted = torch::empty({NK, D}, opts_bf16);
+  auto out = torch::empty({N, D}, opts_bf16);
+
   sycl::queue &q = c10::xpu::getCurrentXPUStream().queue();
-  build_blocks(q, counts.data_ptr<int>(), eoff.data_ptr<int>(),
-               boff.data_ptr<int>(), E, 8, block_expert.data_ptr<int>(),
-               block_first.data_ptr<int>(), block_n.data_ptr<int>());
-  xmx_forward(q, bptr(x), bptr(gate_up_p), bptr(down_p), order.data_ptr<long>(),
-              block_expert.data_ptr<int>(), block_first.data_ptr<int>(),
-              block_n.data_ptr<int>(), topw.data_ptr<float>(),
-              out.data_ptr<float>(), N, static_cast<int>(D), static_cast<int>(I),
-              static_cast<int>(K), static_cast<int>(maxB));
-  return out;
+  build_blocks_and_inv(q, counts.data_ptr<int>(), eoff.data_ptr<int>(), boff.data_ptr<int>(),
+                       order.data_ptr<int64_t>(), E, NK, 64,
+                       block_expert.data_ptr<int>(), block_first.data_ptr<int>(),
+                       block_n.data_ptr<int>(), inv_order.data_ptr<int>());
+  launch_gather_rows(q, bptr(x), order.data_ptr<int64_t>(), bptr_mut(x_sorted), NK, D, static_cast<int>(K));
+  launch_grouped_gemm_nt(q, bptr(x_sorted), bptr(gate_up_proj),
+                         block_expert.data_ptr<int>(), block_first.data_ptr<int>(),
+                         block_n.data_ptr<int>(), bptr_mut(gu_sorted), 2 * I, D, static_cast<int>(maxB));
+  launch_swiglu_fwd(q, bptr(gu_sorted), bptr_mut(h_sorted), NK, I);
+  launch_grouped_gemm_nt(q, bptr(h_sorted), bptr(down_proj),
+                         block_expert.data_ptr<int>(), block_first.data_ptr<int>(),
+                         block_n.data_ptr<int>(), bptr_mut(y_sorted), D, I, static_cast<int>(maxB));
+  launch_gather_sum<true>(q, bptr(y_sorted), inv_order.data_ptr<int>(), topw.data_ptr<float>(),
+                          bptr_mut(out), N, D, static_cast<int>(K));
+  return {out, gu_sorted, y_sorted, inv_order};
+}
+
+// Backward: returns (dX [N,D], dtopw [NK] fp32, dWgu [E,2I,D], dWd [E,D,I]).
+static std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+experts_xmx_bwd(torch::Tensor dout, torch::Tensor x, torch::Tensor gate_up_proj,
+                torch::Tensor down_proj, torch::Tensor gu_sorted, torch::Tensor y_sorted,
+                torch::Tensor order, torch::Tensor inv_order, torch::Tensor counts,
+                torch::Tensor eoff, torch::Tensor block_expert, torch::Tensor block_first,
+                torch::Tensor block_n, torch::Tensor topw, int64_t K, int64_t maxB) {
+  const int N = static_cast<int>(x.size(0));
+  const int D = static_cast<int>(x.size(1));
+  const int E = static_cast<int>(counts.size(0));
+  const int I = static_cast<int>(down_proj.size(2));
+  const int NK = N * static_cast<int>(K);
+  TORCH_CHECK(D % 64 == 0 && I % 32 == 0, "experts_xmx_bwd: require D % 64 == 0 and I % 32 == 0");
+
+  auto opts_bf16 = x.options().dtype(torch::kBFloat16);
+  auto dy_sorted = torch::empty({NK, D}, opts_bf16);
+  auto dtopw = torch::empty({NK}, topw.options().dtype(torch::kFloat32));
+  auto dh_sorted = torch::empty({NK, I}, opts_bf16);
+  auto dgu_sorted = torch::empty({NK, 2 * I}, opts_bf16);
+  auto h_sorted = torch::empty({NK, I}, opts_bf16);
+  auto dx_sorted = torch::empty({NK, D}, opts_bf16);
+  auto dX = torch::empty({N, D}, opts_bf16);
+  auto x_sorted = torch::empty({NK, D}, opts_bf16);
+  auto dWd = torch::empty({E, D, I}, opts_bf16);
+  auto dWgu = torch::empty({E, 2 * I, D}, opts_bf16);
+
+  sycl::queue &q = c10::xpu::getCurrentXPUStream().queue();
+  // 1. Gather dy_sorted and compute dtopw
+  launch_gather_dy_dtopw(q, bptr(dout), bptr(y_sorted), order.data_ptr<int64_t>(),
+                         topw.data_ptr<float>(), bptr_mut(dy_sorted), dtopw.data_ptr<float>(),
+                         NK, D, static_cast<int>(K));
+  // 2. dh_sorted = dy_sorted @ down_proj[e]
+  launch_grouped_gemm_nn(q, bptr(dy_sorted), bptr(down_proj),
+                         block_expert.data_ptr<int>(), block_first.data_ptr<int>(),
+                         block_n.data_ptr<int>(), bptr_mut(dh_sorted), D, I, static_cast<int>(maxB));
+  // 3. SwiGLU backward -> dgu_sorted and recomputed h_sorted
+  launch_swiglu_bwd(q, bptr(dh_sorted), bptr(gu_sorted), bptr_mut(dgu_sorted),
+                    bptr_mut(h_sorted), NK, I);
+  // 4. dx_sorted = dgu_sorted @ gate_up_proj[e], then sum across K slots -> dX
+  launch_grouped_gemm_nn(q, bptr(dgu_sorted), bptr(gate_up_proj),
+                         block_expert.data_ptr<int>(), block_first.data_ptr<int>(),
+                         block_n.data_ptr<int>(), bptr_mut(dx_sorted), 2 * I, D, static_cast<int>(maxB));
+  launch_gather_sum<false>(q, bptr(dx_sorted), inv_order.data_ptr<int>(), nullptr,
+                           bptr_mut(dX), N, D, static_cast<int>(K));
+  // 5. Weight gradients: dWd = dy_sorted^T @ h_sorted, dWgu = dgu_sorted^T @ x_sorted
+  launch_grouped_gemm_tn(q, bptr(dy_sorted), bptr(h_sorted),
+                         counts.data_ptr<int>(), eoff.data_ptr<int>(),
+                         bptr_mut(dWd), E, D, I);
+  launch_gather_rows(q, bptr(x), order.data_ptr<int64_t>(), bptr_mut(x_sorted), NK, D, static_cast<int>(K));
+  launch_grouped_gemm_tn(q, bptr(dgu_sorted), bptr(x_sorted),
+                         counts.data_ptr<int>(), eoff.data_ptr<int>(),
+                         bptr_mut(dWgu), E, 2 * I, D);
+
+  return {dX, dtopw, dWgu, dWd};
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-  m.def("experts_forward_xmx", &experts_forward_xmx, "MoE experts forward (XPU ESIMD DPAS, bf16)");
+  m.def("experts_xmx_fwd", &experts_xmx_fwd, "MoE experts forward (ESIMD XMX 64-row, bf16)");
+  m.def("experts_xmx_bwd", &experts_xmx_bwd, "MoE experts backward (ESIMD XMX dX+dW+dtopw, bf16)");
 }
