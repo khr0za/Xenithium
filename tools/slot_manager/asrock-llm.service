@@ -9,6 +9,8 @@ After=network-online.target tailscaled.service asrock-gpu-power-limit.service
 
 [Service]
 User=agents
+# The engine writes its hot-expert file to .cache in this folder.
+WorkingDirectory=/home/agents/asrock-llm/serve
 Slice=inference.slice
 AllowedCPUs=0-23 48-71 96-119 144-167
 DevicePolicy=closed

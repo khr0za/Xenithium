@@ -517,8 +517,13 @@ class SlotManagerTest(unittest.TestCase):
         self.assertEqual(self.call("POST", "/manager/load", {"model": "big", "confirm": True})[1]["error"]["type"], "slots_busy")
         # A test that wants the slot of a loaded model waits until it unloads.
         self.assertEqual(subprocess.run(["flock", "-n", paths[2], "true"]).returncode, 1)
-        self.call("POST", "/manager/unload", {"model": "a"})
-        self.assertEqual(subprocess.run(["flock", "-n", paths[2], "true"]).returncode, 0)
+        # A load that replaces a model keeps the lock between the two, also when a test already waits for it.
+        lock(paths[2])
+        status, data = self.call("POST", "/manager/load", {"model": "d", "slot": 2, "confirm": True})
+        self.assertEqual((status, data["slots"]), (200, [2]))
+        self.call("POST", "/manager/unload", {"model": "d"})
+        self.until(lambda: self.slots()[2] == "external")
+        self.assertEqual(self.m.kept, {})
         lock(self.m.gpu_lock_path)  # It cannot get the lock now, because models are loaded.
         self.call("POST", "/manager/unload", {"model": "b"})
         self.call("POST", "/manager/unload", {"model": "c"})

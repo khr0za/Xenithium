@@ -50,7 +50,7 @@ class Replica:
         self.draining = None  # Since when it takes no new requests.
         self.started = self.last_used = time.monotonic()
         self.inflight = self.tokens = 0  # The running requests, and the KV tokens that they can need.
-        self.healthy, self.locks = True, []
+        self.healthy, self.locks = True, {}  # locks: {lock file: descriptor}
         self.together = 1  # How many servers loaded at the same time as this one.
         self.keeps_sessions = False  # The engine has a KV store with session keys.
         self.kv, self.engine_slots, self.counters, self.rates = {}, ENGINE_SLOTS, None, {"answer": None, "prompt": None}
@@ -112,6 +112,7 @@ class Manager:
         self.max_waiting = config.get("max_waiting", 64)
         self.failures = {}
         self.claims = {}  # {slot: the model whose load waits for it}
+        self.kept = {}  # The locks of claimed slots, from the stop of the old model to the start of the new one.
         self.load_times_file = os.path.join(run_dir, "load_times.json")
         self.load_times = {}
         if os.path.exists(self.load_times_file):
@@ -303,20 +304,23 @@ class Manager:
 
     def take_slot_locks(self, slots):
         """A model holds the locks of its slots alone, from its start until its server is gone."""
-        fds = []
+        locks = {}
         for path in [p for s in slots for p in self.slot_locks[s]]:
-            fds.append(os.open(path, os.O_RDONLY | os.O_CREAT, 0o664))
+            if path in self.kept:
+                locks[path] = self.kept.pop(path)
+                continue
+            locks[path] = os.open(path, os.O_RDONLY | os.O_CREAT, 0o664)
             try:
-                fcntl.flock(fds[-1], fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(locks[path], fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                self.free_locks(fds)
+                self.free_locks(locks)
                 raise Refused(503, "slots_busy", f"another program holds {path}")
-        return fds
+        return locks
 
     @staticmethod
-    def free_locks(fds):
-        while fds:
-            os.close(fds.pop())
+    def free_locks(locks):
+        while locks:
+            os.close(locks.popitem()[1])
 
     @staticmethod
     def lock_holder(path, kinds=("READ", "WRITE")):
@@ -557,6 +561,7 @@ class Manager:
         finally:
             for s in group:
                 self.claims.pop(s, None)
+                self.free_locks({p: self.kept.pop(p) for p in self.slot_locks[s] if p in self.kept})
             self.drop_gpu_lock()
             self.lock.notify_all()
 
@@ -826,6 +831,8 @@ class Manager:
             return
         with self.lock:
             self.replicas.remove(r)
+            for path in [p for s in r.slots if s in self.claims for p in self.slot_locks[s] if p in r.locks]:
+                self.kept[path] = r.locks.pop(path)  # The next model gets it, so no test can take the cards between the two.
             self.free_locks(r.locks)
             with contextlib.suppress(FileNotFoundError):
                 os.remove(self.pid_file(r))
