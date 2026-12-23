@@ -8,6 +8,7 @@ import signal
 import sys
 import tempfile
 import threading
+import time
 
 from catalog import load_config
 from dp4_router import Server
@@ -28,8 +29,12 @@ class MockManager(Manager):
         return vram, {s: [os.getpid()] for s in self.foreign_slots}
 
     def read_watts(self):
-        self.watts = {c: round(random.uniform(120, 150) if r.inflight else random.uniform(28, 34), 1)
-                      for c in range(8) if (r := self.on_slot(c // 2)) and r.state != "stopping"}
+        self.watts = {c: self.watts.get(c) if self.is_quiet(r) and c in self.watts else (round(random.uniform(120, 150), 1), int(time.time() * 1000))
+                      for c in range(8) if (r := self.on_slot(c // 2)) and r.state in ("ready", "draining")}
+
+    def asleep(self, card):
+        r = self.on_slot(card // 2)
+        return r is None or self.is_quiet(r) and time.monotonic() - r.last_used > 10
 
 
 def main():
