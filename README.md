@@ -29,7 +29,7 @@ Measured on Arc Pro B70 cards with a limit of 150 W for each card. The speeds ar
 **KLD** is the distance from the full-precision model. Lower is better, and our limit is 0.02. DeepSeek UD-IQ3_XXS is at that limit, and the other rows are below it.
 
 ¹ Measured on December 22, 2026, with older builds and a [different test](#how-we-measured). We did not measure DeepSeek again with the present code, and we do not know yet if it runs on 8 cards ([limits](#limits)). Do not compare these rows with the other rows. "–" means that we have no value.<br>
-² Published by Unsloth for these files, not measured in Blueshift. UD-IQ3_XXS is compared with BF16, and UD-Q4_K_XL with UD-Q8_K_XL.
+² Published by Unsloth, not measured in Blueshift. UD-IQ3_XXS is compared with BF16. UD-Q4_K_XL is compared with UD-Q8_K_XL, and Unsloth measured it with a lossless Engram table. The file has a Q8_0 table.
 
 The table shows short tests at temperature 0. A normal chat is slower: with 1 stream, Qwen4-35B-A3B wrote about 235 tokens per second (mean of 3 chats).
 
@@ -296,7 +296,7 @@ The tree also has code for GLM-5.3-Flash, DeepSeek-V4-Flash, Inkling 2 Mini, and
 - **KLD of Muse on prompts:** the table's value is for written tokens. On the tokens of long prompts, the highest of three text sets has 0.0024 ([test](docs/muse-glimmer-kld.md)).
 - **DeepSeek, 16 streams:** 16 different code requests of about 2,360 tokens, with 2,176 of them in the prefix cache. Each stream gets 512 tokens at temperature 0, with the DSpark drafter. UD-Q4_K_XL does not fit on the cards, so a part of its experts was in RAM. The 16-stream values use two groups of 4 cards (`XEN_DS41_PP2_TP4=1`), the other DeepSeek values one group of 8.
 - **DeepSeek, 1 stream and 16K prompt:** no drafter. The 98 tokens per second come after a prompt of 16,249 tokens.
-- **DeepSeek KLD:** [Unsloth's values](https://unsloth.ai/docs/models/deepseek-v4.1-flash) for the same files, UD-IQ3_XXS against BF16 and UD-Q4_K_XL against UD-Q8_K_XL. We did not measure the KLD of our engine with DeepSeek. It rounds some weights to int8, so its KLD can be higher.
+- **DeepSeek KLD:** [Unsloth's values](https://unsloth.ai/docs/models/deepseek-v4.1-flash) for the files of December 14, 2026 (1214). UD-IQ3_XXS: against BF16, the mean of 10 task areas. UD-Q4_K_XL: against UD-Q8_K_XL, on 40 chunks of 4,096 tokens, with a lossless Engram table in place of the Q8_0 table of the file. We did not measure the KLD of our engine with DeepSeek. It rounds some weights to int8, so its KLD can be higher.
 - **Weak point of Qwen4:** its KLD depends on the text. For code it is 0.004, for maths 0.014 and for prose 0.044, which is above our limit.
 
 <details>
