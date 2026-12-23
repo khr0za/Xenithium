@@ -54,17 +54,32 @@ def main():
     ap.add_argument("--shapes", nargs="+", default=["27b", "35b"])
     ap.add_argument("--T", type=int, default=4096)
     ap.add_argument("--no-test", action="store_true", help="build only, no card")
+    ap.add_argument("--bench", action="store_true", help="also time kernel vs torch _scan")
+    ap.add_argument("--iters", type=int, default=30)
     a = ap.parse_args()
     mod = build()
     if a.no_test:
         return 0
+    import time
+
     import torch
     from gdn import _scan
     assert torch.xpu.is_available(), "no xpu"
+
+    def timed(fn):
+        fn()
+        torch.xpu.synchronize()
+        t0 = time.perf_counter()
+        for _ in range(a.iters):
+            fn()
+            torch.xpu.synchronize()
+        return (time.perf_counter() - t0) / a.iters * 1e3
+
     ok = True
     for shape in a.shapes:
         q, k, u, kc, aa, d = make_pre(shape, 1, a.T, "xpu")
-        out_ref, s_ref = _scan(q, k, u, kc, aa, d[..., None, None], None)
+        dd = d[..., None, None]
+        out_ref, s_ref = _scan(q, k, u, kc, aa, dd, None)
         torch.xpu.synchronize()
         out_k, s_k = mod.scan_forward(q, k, u, kc, aa, d, None)
         torch.xpu.synchronize()
@@ -75,6 +90,10 @@ def main():
         print(f"[{shape} T{a.T}] out abs={eo:.3e} rel={ro:.3e}  state abs={es:.3e} rel={rs:.3e}")
         if ro > 1e-4 or rs > 1e-4:
             ok = False
+        if a.bench:
+            tt = timed(lambda: _scan(q, k, u, kc, aa, dd, None))
+            tk = timed(lambda: mod.scan_forward(q, k, u, kc, aa, d, None))
+            print(f"    torch _scan {tt:7.3f} ms   kernel {tk:7.3f} ms   speedup {tt/tk:4.1f}x")
     print("ALL OK" if ok else "SCAN KERNEL OUT OF TOLERANCE")
     return 0 if ok else 1
 
