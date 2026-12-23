@@ -135,6 +135,13 @@ std::string drafter_feature_of(const serve::Options &o, const Config &c) {
   return o.drafter_feature;
 }
 
+// --prefill-owner-rows: on for Qwen4 on two cards (16K prompts +16 %, the same bits) unless it is named or the
+// layer-ahead expert fetch, which it cannot run beside, is on. Flash-Next is slower with it.
+bool prefill_owner_rows_of(const serve::Options &o, const Config &c) {
+  if (c.family == Config::Family::qwen4 && o.tp == 2 && o.prefill_fetch == 0 && !setting_named("XEN_PREFILL_OWNER_ROWS", "--prefill-owner-rows")) return true;
+  return o.prefill_owner_rows;
+}
+
 ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cfg) {
   ModelOptions mo;
   mo.slots = o.slots;
@@ -151,7 +158,7 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.reserve_gib = o.reserve_gib + vision_plan(o, cfg).max_gib();  // the tower's VRAM stays free for it
   mo.graphs = o.graphs;
   mo.prefill_graphs = o.prefill_graphs;
-  mo.prefill_owner_rows_tp2 = o.prefill_owner_rows;
+  mo.prefill_owner_rows_tp2 = prefill_owner_rows_of(o, Config::parse(cfg));
   mo.ple_ram = o.ple_ram;
   mo.ple_read_ahead = o.ple_read_ahead && !o.ple_ram;  // (in RAM: nothing to read ahead)
   mo.prefill_chunk = o.prefill_chunk > 0 ? o.prefill_chunk : 4096;
