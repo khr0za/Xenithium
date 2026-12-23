@@ -353,7 +353,7 @@ struct Model::Graphs {
     int end_wire_parity = 0;
     int end_rows_wire_parity = 0;
   };
-  // Keyed by (batch, start_wire_parity, sparse_bucket) for plain step.
+  // Keyed by (batch, start_parity, sparse_bucket) for plain step.
   std::map<std::tuple<int, int, int>, Entry> map;
   // Keyed by (n_segs, seg_rows, start_parity, sparse_bucket) for speculative verify_batch.
   std::map<std::tuple<int, int, int, int>, Entry> verify_map;
@@ -2416,14 +2416,14 @@ void Model::step(const std::vector<int> &slots, const int32_t *tokens) {
   }
 
   // Fast path: SYCL command_graph replay for BOTH short context (bucket 0) and sparse long context up to 1M!
-  if (use_graphs_ && batch <= 8) {
+  if (use_graphs_) {
     namespace sx = sycl::ext::oneapi::experimental;
     if (!graphs_) graphs_ = std::make_unique<Graphs>();
-    const auto key = std::make_tuple(batch, wire_parity_, sparse_bucket);
+    const auto key = std::make_tuple(batch, batch <= 8 ? wire_parity_ : rows_wire_parity_, sparse_bucket);
     auto it = graphs_->map.find(key);
     if (it == graphs_->map.end()) {
       for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
-      const int start_par = wire_parity_;
+      const int start_par = wire_parity_, start_rows_par = rows_wire_parity_;
       std::vector<sx::command_graph<sx::graph_state::modifiable>> g;
       g.reserve(static_cast<size_t>(nc_));
       for (int c = 0; c < nc_; ++c) {
@@ -2443,6 +2443,7 @@ void Model::step(const std::vector<int> &slots, const int32_t *tokens) {
         run_head(batch, 0);
       } catch (...) {
         wire_parity_ = start_par;
+        rows_wire_parity_ = start_rows_par;
         for (int c = 0; c < nc_; ++c) g[static_cast<size_t>(c)].end_recording();
         throw;
       }
@@ -2451,6 +2452,7 @@ void Model::step(const std::vector<int> &slots, const int32_t *tokens) {
       ent.end_wire_parity = wire_parity_;
       ent.end_rows_wire_parity = rows_wire_parity_;
       wire_parity_ = start_par;
+      rows_wire_parity_ = start_rows_par;
       ent.exec.reserve(static_cast<size_t>(nc_));
       for (int c = 0; c < nc_; ++c) ent.exec.push_back(g[static_cast<size_t>(c)].finalize());
       it = graphs_->map.emplace(key, std::move(ent)).first;
