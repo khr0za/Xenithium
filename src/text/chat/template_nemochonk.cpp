@@ -4,6 +4,7 @@
 #include "chat_internal.hpp"
 #include "xenithium/text/chat_formats.hpp"
 
+#include <algorithm>
 #include <unordered_map>
 #include <unordered_set>
 
