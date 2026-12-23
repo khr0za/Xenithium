@@ -29,6 +29,7 @@
   "kv_store_disk_gib": 200,
   "max_waiting": 64,
   "card_vram_gib": 32,
+  "card_watt_limit": 150,
   "models": {
     "qwen4-35b": {
       "name": "Qwen4-35B-A3B",

@@ -131,6 +131,7 @@ class Manager:
         self.store_env = {"XEN_KV_STORE_DIR": store, "XEN_KV_STORE_DAYS": str(self.sessions.keep_days),
                           "XEN_KV_STORE_DISK_GIB": str(config["kv_store_disk_gib"])} if store else {}
         self.watts, self.energy = {}, {}  # {card: watts}, and {card: (time, energy counter)}
+        self.limit_warnings = {}  # {card: why its power limit is wrong}, from the last load on it
         self.closing = False
         self.card_cache = (0.0, {}, {})
         self.gpu_lock_path = config.get("gpu_lock")
@@ -414,6 +415,31 @@ class Manager:
                     before, was = self.energy[card]
                     self.watts[card] = round((joules - was) / (now - before), 1)
                 self.energy[card] = (now, joules)
+
+    def limit_file(self, card):
+        return glob.glob(f"/sys/class/drm/{os.path.basename(self.nodes[card][0])}/device/hwmon/hwmon*/power1_cap")[0]
+
+    @staticmethod
+    def write_limit(path, microwatts):
+        """Only root can write the file, so this needs sudo without a password."""
+        subprocess.run(["sudo", "-n", "tee", path], input=str(microwatts), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=5, check=True)
+
+    def check_power_limit(self, slots):
+        """Another program can leave a card at a different power limit. Called under the lock of the slot, before a load. A failure is a warning only."""
+        want = self.config.get("card_watt_limit")
+        for card in [2 * s + i for s in slots for i in (0, 1)] if want and self.nodes else []:
+            self.limit_warnings.pop(card, None)
+            is_now = "unknown"
+            try:
+                path = self.limit_file(card)
+                is_now = f"{int(pathlib.Path(path).read_text()) / 1e6:g} W"
+                if is_now == f"{want:g} W":
+                    continue
+                self.write_limit(path, int(want * 1e6))
+                self.log(f"card {card}: the power limit was {is_now}, set to {want:g} W")
+            except (OSError, IndexError, ValueError, subprocess.SubprocessError) as e:
+                self.limit_warnings[card] = f"the power limit is {is_now}, not {want:g} W, and the service could not set it"
+                self.log(f"card {card}: {self.limit_warnings[card]}: {type(e).__name__}")
 
     @staticmethod
     def holder(pid):
@@ -806,6 +832,7 @@ class Manager:
                     raise Refused(502, "load_failed", f"port {r.port} is in use by another process")
             cmd, env = self.command(r)
             r.locks = self.take_slot_locks(slots)
+            self.check_power_limit(slots)
             with open(f"{self.logs}/replica_{r.key}.log", "w") as log:
                 try:
                     r.proc = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=log,
@@ -1144,7 +1171,8 @@ class Manager:
             slot = slots[c // 2]
             note = None if c in self.watts else ("not read: the card sleeps" if slot["state"] == "free" else "not known yet" if slot["model"] else "not read")
             out.append({"card": c, "slot": c // 2, "model": slot["model"], "vram_used_gib": round(vram[c], 1) if c in vram else None,
-                        "vram_total_gib": self.config.get("card_vram_gib"), "watts": self.watts.get(c), "watts_note": note})
+                        "vram_total_gib": self.config.get("card_vram_gib"), "watts": self.watts.get(c), "watts_note": note,
+                        "warning": self.limit_warnings.get(c) if slot["model"] else None})
         return out
 
     def store_use(self):

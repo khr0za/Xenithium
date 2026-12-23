@@ -4,6 +4,7 @@ import http.client
 import ipaddress
 import json
 import os
+import pathlib
 import shutil
 import socket
 import subprocess
@@ -173,6 +174,26 @@ class SlotManagerTest(unittest.TestCase):
         self.assertEqual(sorted(self.slots()), ["a", "b", "c", "d"])
         keep[0].join()
         self.assertEqual(keep[1][0][0], 200)
+
+    @unittest.skipUnless(os.path.exists("/dev/dri/renderD128") and shutil.which("bwrap"), "needs bwrap and a render node")
+    def test_sets_the_power_limit_before_a_load(self):
+        self.m.nodes = [("/dev/dri/renderD128", 0)] * 8
+        self.m.config["card_watt_limit"] = 150
+        files = [os.path.join(self.tmp, f"cap{c}") for c in range(8)]
+        for f in files:
+            pathlib.Path(f).write_text("175000000\n")
+        self.m.limit_file = lambda card: files[card]
+
+        def write(path, microwatts):
+            if path == files[1]:
+                raise subprocess.CalledProcessError(1, "sudo")
+            pathlib.Path(path).write_text(str(microwatts))
+        self.m.write_limit = write
+        self.assertEqual(self.chat("a")[0], 200)  # The load goes on.
+        self.assertEqual([int(pathlib.Path(f).read_text()) // 10**6 for f in files[:3]], [150, 175, 175])
+        warnings = [c["warning"] for c in self.call("GET", "/manager/state")[1]["cards"]]
+        self.assertEqual((warnings[0], warnings[2]), (None, None))
+        self.assertIn("175 W, not 150 W", warnings[1])
 
     def test_big_model_loads_only_on_request_and_drains(self):
         self.assertEqual(self.chat("big")[1]["error"]["type"], "model_not_loaded")
