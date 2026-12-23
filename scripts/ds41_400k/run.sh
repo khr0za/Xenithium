@@ -69,7 +69,13 @@ p_kld() { local b
 p_one() { server one $NEW $SB "${TP8[@]}" -- --slots 1 --context 409600 --kv-pool-tokens 409600 --reserve 1.5 || return 1
   client 700 one $R/source.txt $R/out/one.json 402500 600; local rc=$?; end one; return $rc; }
 p_shared() { server shared $NEW $SB "${PP2[@]}" -- --slots 16 --context 409600 --kv-pool-tokens 507904 --reserve 0.8 --graphs 1 --prefix-cache 1 --prefix-cache-gib 64 --mtp $PACK/dspark_pinned || return 1
-  client 1100 shared $R/source.txt $R/out/shared.json 402500 900 16; local rc=$?; end shared; return $rc; }
+  client 1100 shared $R/source.txt $R/out/shared.json 402500 900 16; local rc=$?
+  # The 16-stream bench of 685.7 tok/s (Wave 8) again, with its prompts, and now with its texts: that build had the page error.
+  timeout 150 python3 $A/results/task789-deepseek-v6p20/fasttrack/tools/sync_b16_probe_v2.py --url http://127.0.0.1:$PORT/v1/chat/completions --timeout 90 \
+    --prompt-tokens 2048 --max-tokens 512 --concurrency 16 --workload code --quant iq3_xxs --seed v6p28w8_pp2d3_1797965629 --distinct-prompts --ignore-eos \
+    --prewarm-prompts --require-all-cached --temperature 0.0 --label short16 --out-json $R/out/short16.json --dump-texts $R/out/short16.texts > $R/logs/short16.log 2>&1
+  say "SHORT16 rc=$? $(grep -oE "SYNC_B=.*" $R/logs/short16.log | tail -1 | cut -c1-300)"
+  end shared; return $rc; }
 p_max() { server max $NEW $SB "${TP8[@]}" -- --slots 1 --context 524224 --kv-pool-tokens 524224 --reserve 1.0 || return 1
   client 900 one $R/source.txt $R/out/max.json 523000 800; local rc=$?; end max; return $rc; }
 say "START load=$(cut -d' ' -f1-3 /proc/loadavg) phases: $*"
