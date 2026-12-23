@@ -5,7 +5,9 @@
 Every request has its own secret word and topic. No word of another request may appear in its answer. The answers have very
 different lengths, a new request starts when one ends, and the number of requests goes up and down, so the engine
 changes the draft rows of a step all the time. The JSON kind shortens the drafts by its constraint: a recorded step graph that
-is found without its number of rows shows there first (nemochonk's accept graph, December 2026).
+is found without its number of rows shows there. Nemochonk's accept graph had this fault (December 2026): `mix_check.py 110 6 1`
+gave 31 of 110 answers with broken text and without their own word, and 0 of 110 after the correction. 16 at the same time, or
+text only, did not show it.
 
   mix_check.py REQUESTS PARALLEL [KINDS]      KINDS: digits of 0 tool call, 1 JSON by a schema, 2 text (default 2)
   PORT=8000  TEMP=1  WAVE=0 (a steady number of requests)
