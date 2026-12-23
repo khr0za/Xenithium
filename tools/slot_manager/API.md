@@ -16,7 +16,8 @@ python3 tools/slot_manager/mock_manager.py --port 8100 --load-s 20 --idle-minute
 ```
 
 It needs Python 3 only: no GPU, no model files. `--load-s` is the time of each load, `--tok-s` the speed of each answer.
-`--foreign 3` shows slot 3 as used by another program. The model list is the real `models.json`.
+`--foreign 3` shows slot 3 as used by another program. `--all-models` also offers the 8-card model, which is not installed yet.
+`--kv-tokens 20000` makes the cache memory small: then a few chats at the same time make a queue. The model list is the real `models.json`.
 In the mock, the text of the answer, the watts and the VRAM are not real.
 
 ## Words
@@ -39,6 +40,7 @@ One entry for each variant. The site can group them by `root`.
   "cards_needed": 2, "slots_needed": 1, "images": false,
   "kld": {"value": 0.0185, "unit": "nats per token", "note": "code 0.004, prose 0.039"},
   "speed": {"unit": "tokens/s", "streams": {"1": 261, "4": 529, "8": 608, "16": 690}, "prompt": 8850, "note": null},
+  "long_chats": {"tokens_each": 400000, "count": 2, "note": null}, "kv_limit_tokens": 819200,
   "available": true, "unavailable_reason": null, "loads_on_request": true,
   "state": "loading",
   "progress": {"stage": "loading", "percent": 42, "elapsed_s": 11, "left_s": 16, "detail": null},
@@ -50,7 +52,9 @@ One entry for each variant. The site can group them by `root`.
 - `progress` is `null` except in `loading`. `stage`: `waiting` (running requests must end first), `unloading` (another model leaves the cards), `loading`.
   `percent` and `left_s` come from the time that the last load of this variant took, so they are estimates. `percent` stays at 99 or less until the model is ready. In `waiting` and `unloading`, `left_s` is `null` and `detail` says what the load waits for.
 - `context` and `drafter` are the values of the loaded copy, else the defaults.
-- `kld` and `speed` are `null` if nobody measured this variant.
+- `long_chats`: how many chats of `tokens_each` tokens one copy runs at the same time at full speed. The owner chooses the KV format by this number. More chats wait in the queue.
+- `kv_limit_tokens`: the cache memory of one copy at full speed.
+- `kld`, `speed`, `long_chats` and `kv_limit_tokens` are `null` if nobody measured this variant.
 - `loads_on_request`: a chat request loads this model by itself. The 8-card model is `false`: it loads only with `POST /manager/load`.
 - `last_error`: `{"at_ms", "message"}` of the last failed load, until the next load.
 
@@ -62,7 +66,7 @@ One entry for each variant. The site can group them by `root`.
    "model": "qwen4-35b:fp8-bf16", "claimed_by": null, "note": null,
    "running": 2, "idle_s": 0, "unload_in_s": null,
    "tokens_per_s": {"answer": 310.5, "prompt": 0.0},
-   "kv": {"used_tokens": 61000, "pool_tokens": 842560}}],
+   "kv": {"used_tokens": 61000, "pool_tokens": 819200, "limit_tokens": 819200, "planned_tokens": 77000}}],
  "cards": [{"card": 0, "slot": 0, "model": "qwen4-35b:fp8-bf16", "vram_used_gib": 27.9, "vram_total_gib": 32, "watts": 118.0, "watts_note": null}],
  "queue": [{"model": "qwen4-35b:fp8-bf16", "session_id": "chat-81", "place": 1, "of": 2, "waited_s": 4}],
  "models": ["(the entries of GET /v1/models)"],
@@ -70,6 +74,7 @@ One entry for each variant. The site can group them by `root`.
 ```
 
 - Slot `state`: `free`, `loading`, `ready`, `draining` (it finishes its requests, then it unloads), `stopping`, `reserved` (kept free, `note` says why), `external` (another program holds the cards, `note` says which).
+- `kv`: `used_tokens` and `pool_tokens` come from the engine. `planned_tokens` is what the running requests can need, prompt and answer. A new request waits if it brings `planned_tokens` above `limit_tokens`.
 - `claimed_by`: a load waits for this slot.
 - `unload_in_s`: seconds until the automatic unload. It is `null` while a request runs. Each request sets it back to `idle_minutes`.
 - `watts` is `null` for a card with no model, because a read can wake the card. `watts_note` then says `not read: the card sleeps`.
@@ -163,6 +168,7 @@ If the request waited (see below), the headers were sent before a slot was known
 `place` 1 is next. Then the HTTP status 200 is already sent, so a later error comes as `data: {"error": {"type", "message"}}` and the stream ends without `[DONE]`.
 Other comments, for example `: keep-alive`, have no meaning. A request that is not streamed only waits. Its place is in `queue` in `/manager/state`.
 
+A request waits when no copy has cache memory for it. If a slot is free, the manager first starts one more copy of the model there.
 The queue is fair between sessions: a session with many requests cannot hold back a session with one. If the client closes the connection, its request leaves the queue or stops.
 
 ## Sessions
@@ -197,6 +203,7 @@ The queue is fair between sessions: a session with many requests cannot hold bac
 | 409 | `model_not_loaded` | the 8-card model loads only with `POST /manager/load` |
 | 429 | `queue_full` | too many requests wait for this model |
 | 502 | `load_failed` | the model did not start |
+| 502 | `no_answer` | the model server does not answer |
 | 503 | `slots_busy` | no cards are free for this model |
 | 503 | `gpus_locked` | a benchmark holds the cards |
 | 503 | `model_not_available` | the model is not installed yet |

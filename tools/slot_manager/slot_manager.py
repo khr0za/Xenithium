@@ -1,11 +1,13 @@
-"""Starts and stops model servers on four card pairs ("slots") for dp4_router.py --manage. Standard library only.
+"""Starts and stops model servers on four card pairs ("slots"), and gives each request a slot. Standard library only.
 
-One lock guards all state, and the router's pools share it: a replica leaves its pool in the same step that finds it
-idle, so no request can reach a replica that stops. The manager never reads a GPU sensor, because a read wakes the card.
+One lock guards all state: a copy ("replica") stops taking requests in the same step that finds it idle, so no request can reach
+a replica that stops. The manager reads the power of a card only while a model is on it, because a read can wake an idle card.
+API.md has the calls, and manager_http.py serves them.
 """
 import contextlib
 import fcntl
 import glob
+import hashlib
 import http.client
 import json
 import os
@@ -17,8 +19,11 @@ import subprocess
 import sys
 import threading
 import time
+from collections import OrderedDict
 
-from dp4_router import CONNECT_TIMEOUT, Pool
+from catalog import MIN_CONTEXT, Catalog
+from dp4_router import CONNECT_TIMEOUT, MAX_SESSIONS
+from sessions import Sessions
 
 SOCKETS = (0, 0, 1, 1)
 CPUS = ("0-23,96-119", "48-71,144-167")
@@ -26,22 +31,39 @@ ALL = (0, 1, 2, 3)
 GROUPS = {1: ((0,), (1,), (2,), (3,)), 2: ((0, 1), (2, 3)), 4: (ALL,)}
 FOREIGN_VRAM_KIB = 1 << 20  # Below 1 GiB, for example a browser, the engine's own VRAM reserve is enough.
 DRAIN_TIMEOUT = 3600
+ENGINE_SLOTS = 16  # Requests that one engine runs at the same time, if it does not say another number.
+LOAD_GUESS_S = 60
 
 
 class Refused(Exception):
-    def __init__(self, status, kind, message):
+    def __init__(self, status, kind, message, **extra):
         super().__init__(message)
-        self.status, self.kind = status, kind
+        self.status, self.kind, self.extra = status, kind, extra
 
 
 class Replica:
-    def __init__(self, model, slots, port):
-        self.model, self.slots, self.port = model, slots, port
+    def __init__(self, model, slots, port, options):
+        self.model, self.slots, self.port, self.options = model, slots, port, options
         self.state, self.proc = "loading", None
+        self.draining = None  # Since when it takes no new requests.
+        self.started = self.last_used = time.monotonic()
+        self.inflight = self.tokens = 0  # The running requests, and the KV tokens that they can need.
+        self.healthy = True
+        self.keeps_sessions = False  # The engine has a KV store with session keys.
+        self.kv, self.engine_slots, self.counters, self.rates = {}, ENGINE_SLOTS, None, {"answer": None, "prompt": None}
 
     @property
     def key(self):
         return self.slots[0]
+
+
+class Ticket:
+    """One request, from its arrival to its end."""
+
+    def __init__(self, model, session, user, tokens):
+        self.model, self.session, self.user, self.tokens = model, session, user, tokens
+        self.joined = time.monotonic()
+        self.replica, self.tried, self.turn = None, set(), None
 
 
 def render_nodes():
@@ -65,7 +87,8 @@ class Manager:
         self.logs = os.path.join(os.path.dirname(run_dir), "logs")
         os.makedirs(self.run, exist_ok=True)
         os.makedirs(self.logs, exist_ok=True)
-        self.specs = config["models"]
+        self.catalog = Catalog(config)
+        self.specs = self.catalog.specs
         self.idle_s = config["idle_minutes"] * 60
         self.load_timeout = config.get("load_timeout_s", 1200)
         self.pin = config.get("pin", True)
@@ -76,14 +99,23 @@ class Manager:
         if live:
             raise SystemExit(f"model servers from an earlier run are alive ({live}). Run stop_dp4.sh {self.run} first.")
         self.lock = threading.Condition()
-        self.aliases = {a.lower(): m for m, s in self.specs.items() for a in s.get("aliases", [])}
-        self.pools = {m: Pool([], self.lock, s.get("streams", 4)) for m, s in self.specs.items()}
-        self.demand = dict.fromkeys(self.specs, 0)
         self.replicas = []
+        self.tickets = []
+        self.turns = {}  # {model: the turn of the request that got a slot last}, for the fair queue
+        self.last_turns = {}  # {(model, user): the turn after the user's last request}
+        self.homes = OrderedDict()  # {(model, hash of the first messages): slot}, for requests without a session
+        self.sessions = Sessions(os.path.join(run_dir, "sessions.json"), config.get("session_days", 14))
+        self.max_waiting = config.get("max_waiting", 64)
         self.failures = {}
-        self.draining = None
+        self.claims = {}  # {slot: the model whose load waits for it}
+        self.load_times_file = os.path.join(run_dir, "load_times.json")
+        self.load_times = {}
+        if os.path.exists(self.load_times_file):
+            with open(self.load_times_file) as f:
+                self.load_times = json.load(f)
+        self.watts, self.energy = {}, {}  # {card: watts}, and {card: (time, energy counter)}
         self.closing = False
-        self.foreign_cache = (0.0, {})
+        self.card_cache = (0.0, {}, {})
         self.gpu_lock_path = config.get("gpu_lock")
         self.gpu_lock = None
         self.reserved_file = os.path.join(self.run, "reserved.json")
@@ -100,46 +132,136 @@ class Manager:
         if self.power_script:
             threading.Thread(target=self.keep_idle_power, daemon=True).start()
 
-    # ---- requests
+    # ---- requests: a ticket waits in the queue of its model until a replica has room for it
 
-    @contextlib.contextmanager
-    def use(self, model):
+    def choose_loaded(self, ids, session):
+        """The variant for a chat: the one of the session if it is loaded, else a loaded one, else the default."""
+        with self.lock:
+            live = [i for i in ids if self.live(i) or i in self.claims.values()]
+            return next((i for i in live if self.sessions.home(session, i) is not None), (live or ids)[0])
+
+    def join(self, model, session, user, tokens):
         self.check_available(model)
+        t = Ticket(model, session, user, min(tokens, self.specs[model]["context_max"]))
         with self.lock:
-            if self.draining and self.draining != model:
-                raise Refused(503, "slots_busy", f"{self.draining} is about to load on all cards. No other model can start now.")
-            self.demand[model] += 1
-        try:
-            self.ensure(model)
-            yield
-        finally:
-            with self.lock:
-                self.demand[model] -= 1
-                self.lock.notify_all()
+            if len(self.waiting(model)) >= self.max_waiting:
+                raise Refused(429, "queue_full", f"{self.max_waiting} requests already wait for {model}")
+            # Start-time fair queueing: each request of a user gets a later turn, so one busy session cannot hold back the others.
+            now = self.turns.get(model, 0)
+            start = max(now, self.last_turns.get((model, user), 0))
+            self.last_turns[model, user] = start + 1
+            for k in [k for k, v in self.last_turns.items() if v <= self.turns.get(k[0], 0)]:
+                del self.last_turns[k]
+            t.turn = (start, t.joined)
+            self.tickets.append(t)
+        return t
 
-    def ensure(self, model):
-        """Return when a replica of the model is ready. Start the first one, or one more when the streams need it."""
-        spec, began = self.specs[model], time.monotonic()
+    def admit(self, t, wait=1.0):
+        """Give the ticket a replica and return True, or do what brings it nearer, wait up to `wait` seconds and return False."""
         with self.lock:
-            while True:
-                mine = self.live(model)
-                if not mine:
-                    self.check_failure(model, began)
-                    if spec["slots"] == 4 and self.draining != model:
-                        raise Refused(409, "model_not_loaded", f"{model} uses all cards and loads only on request: "
-                                                               f'POST /manager/load {{"model": "{model}"}}')
-                    if spec["slots"] == 1:
-                        self.place(model, 1)
-                elif spec["slots"] == 1 and self.demand[model] > spec.get("streams", 4) * len(mine):
-                    group = self.pick_free(model, 1)
-                    if group:
-                        try:
-                            self.start(model, group)
-                        except Refused as e:  # The model still has the replicas that it had.
-                            self.log(f"no extra replica: {e}")
-                if any(r.state == "ready" for r in mine):
-                    return
-                self.wait(began, self.load_timeout, f"{model} did not load in time")
+            if self.closing:
+                raise Refused(503, "stopping", "the server is about to stop")
+            spec = self.specs[t.model]
+            mine = [r for r in self.replicas if r.model == t.model and r.state in ("loading", "ready") and self.takes(r, t)]
+            ready = [r for r in mine if r.state == "ready" and r.key not in t.tried]
+            if mine and not ready and all(r.state == "ready" for r in mine):
+                raise Refused(502, "no_answer", f"the model server of {t.model} does not answer")
+            if not mine:
+                self.check_failure(t.model, t.joined)
+                if t.model not in self.claims.values():
+                    if self.whole(t.model):
+                        raise Refused(409, "model_not_loaded", f"{t.model} uses all cards and loads only on request: "
+                                                               f'POST /manager/load {{"model": "{t.model}"}}')
+                    self.place(t.model)
+            first = self.waiting(t.model)[0] is t
+            pick = self.pick(t, ready) if ready and first else None
+            no_room = ready and first and not pick and all(r.state == "ready" for r in mine)
+            if mine and not self.whole(t.model) and (no_room or self.demand(t.model) > spec.get("streams", 4) * len(mine)):
+                self.start_spare(t.model, mine[0].options)
+            if pick:
+                t.replica = pick
+                pick.inflight += 1
+                pick.tokens += t.tokens
+                self.turns[t.model] = max(self.turns.get(t.model, 0), t.turn[0])
+                self.lock.notify_all()  # The next one is first in the queue now.
+                return True
+            if not ready and t.model not in self.claims.values() and time.monotonic() - t.joined > self.load_timeout:
+                raise Refused(504, "timeout", f"{t.model} did not load in time")
+            self.lock.wait(wait)
+            return False
+
+    def takes(self, r, t):
+        """A draining replica still serves the requests that came before the drain."""
+        return r.draining is None or t.joined <= r.draining
+
+    def pick(self, t, ready):
+        ready = [r for r in ready if r.healthy] or ready
+        ready = [r for r in ready if r.draining is None] or ready
+        fits = [r for r in ready if self.fits(r, t.tokens)]
+        if not fits:
+            return None
+        if t.session:
+            home = self.sessions.home(t.session, t.model)
+        else:
+            home = self.homes.get((t.model, t.user))
+        full = float("inf") if t.session else self.specs[t.model].get("streams", 4)
+        r = next((r for r in fits if r.key == home and r.inflight < full), None) or min(fits, key=lambda r: (
+            r.inflight, r.key != home, hashlib.sha256(f"{t.user}/{r.key}".encode()).digest()))
+        if t.session:
+            self.sessions.used(t.session, t.model, r.key)
+        elif t.user:
+            if home not in [x.key for x in ready]:  # Many requests can share the first messages, so their home stays.
+                self.homes[t.model, t.user] = r.key
+            self.homes.move_to_end((t.model, t.user))
+            if len(self.homes) > MAX_SESSIONS:
+                self.homes.popitem(last=False)
+        return r
+
+    def kv_limit(self, r):
+        """The KV tokens that run at full speed: the engine's own number, else the one of models.json, but never more than its pool."""
+        limit = r.kv.get("full_speed_tokens") or self.specs[r.model].get("kv_limit_tokens")
+        return min((n for n in (limit, r.kv.get("pool_tokens")) if n), default=float("inf"))
+
+    def fits(self, r, tokens):
+        return not r.inflight or (r.inflight < r.engine_slots and r.tokens + tokens <= self.kv_limit(r))
+
+    def start_spare(self, model, options):
+        group = self.pick_free(model, 1)
+        if group:
+            try:
+                self.start(model, group, options)
+            except Refused as e:  # The model still has the replicas that it had.
+                self.log(f"no extra replica: {e}")
+
+    def leave_replica(self, t):
+        with self.lock:
+            r, t.replica = t.replica, None
+            r.inflight -= 1
+            r.tokens -= t.tokens
+            r.last_used = time.monotonic()
+            self.lock.notify_all()
+
+    def leave(self, t):
+        with self.lock:
+            if t.replica:
+                self.leave_replica(t)
+            self.tickets.remove(t)
+            self.lock.notify_all()
+
+    def demand(self, model):
+        return sum(t.model == model for t in self.tickets)
+
+    def waiting(self, model):
+        return sorted((t for t in self.tickets if t.model == model and t.replica is None), key=lambda t: t.turn)
+
+    def wait_status(self, t):
+        """What a waiting request waits for."""
+        with self.lock:
+            line = self.waiting(t.model)
+            if any(r.model == t.model and r.state == "ready" for r in self.replicas):
+                return {"state": "queued", "model": t.model, "place": line.index(t) + 1, "of": len(line)}
+            p = self.progress(t.model) or {"stage": "waiting", "percent": 0, "left_s": None}
+            return {"state": "loading", "model": t.model, **{k: p[k] for k in ("stage", "percent", "left_s")}}
 
     def check_available(self, model):
         if "unavailable" in self.specs[model]:
@@ -166,36 +288,61 @@ class Manager:
     # ---- slots
 
     def live(self, model):
-        return [r for r in self.replicas if r.model == model and r.state != "stopping"]
+        return [r for r in self.replicas if r.model == model and r.state != "stopping" and r.draining is None]
 
     def on_slot(self, slot):
         return next((r for r in self.replicas if slot in r.slots), None)
 
-    def foreign(self):
-        """Slots whose cards hold the memory of a process that this manager did not start: {slot: [pid]}."""
-        at, found = self.foreign_cache
+    def scan_cards(self):
+        """Who holds the memory of each card, from /proc. This does not open a card and does not wake it.
+        Return {card: GiB} and the slots of processes that this manager did not start: {slot: [pid]}."""
+        at, vram, foreign = self.card_cache
         if time.monotonic() - at < 2:
-            return found
+            return vram, foreign
         own = {r.proc.pid for r in self.replicas if r.proc}
-        slot_of = {node: i // 2 for i, (node, _) in enumerate(self.nodes)}
-        found = {}
-        for link in glob.glob("/proc/[0-9]*/fd/*") if slot_of else ():
+        card_of = {node: i for i, (node, _) in enumerate(self.nodes)}
+        clients = {}  # One client can have several open files, and each one shows the same memory.
+        for link in glob.glob("/proc/[0-9]*/fd/*") if card_of else ():
             try:
-                slot = slot_of.get(os.readlink(link))
-                if slot is None:
-                    continue
-                pid = int(link.split("/")[2])
-                if os.getsid(pid) in own:
+                card = card_of.get(os.readlink(link))
+                if card is None:
                     continue
                 with open(link.replace("/fd/", "/fdinfo/")) as f:
                     info = dict(line.split(":", 1) for line in f if ":" in line)
-                if int(info.get("drm-resident-vram0", "0").split()[0]) > FOREIGN_VRAM_KIB:
-                    found.setdefault(slot, set()).add(pid)
-            except OSError:
+                clients[card, info.get("drm-client-id", link).strip()] = (int(info.get("drm-resident-vram0", "0").split()[0]), int(link.split("/")[2]))
+            except (OSError, ValueError, IndexError):
                 continue
-        found = {s: sorted(p) for s, p in found.items()}
-        self.foreign_cache = (time.monotonic(), found)
-        return found
+        vram, foreign = dict.fromkeys(card_of.values(), 0.0), {}
+        for (card, _), (kib, pid) in clients.items():
+            vram[card] += kib / (1 << 20)
+            with contextlib.suppress(OSError):
+                if kib > FOREIGN_VRAM_KIB and os.getsid(pid) not in own:
+                    foreign.setdefault(card // 2, set()).add(pid)
+        foreign = {s: sorted(p) for s, p in foreign.items()}
+        self.card_cache = (time.monotonic(), vram, foreign)
+        return vram, foreign
+
+    def foreign(self):
+        return self.scan_cards()[1]
+
+    def vram(self):
+        return self.scan_cards()[0]
+
+    def read_watts(self):
+        """Mean watts since the last read, only for cards with a model. The others sleep, and a read can wake them."""
+        for card, (node, _) in enumerate(self.nodes):
+            r = self.on_slot(card // 2)
+            if r is None or r.state == "stopping":
+                self.watts.pop(card, None)
+                self.energy.pop(card, None)
+                continue
+            with contextlib.suppress(OSError, IndexError, ValueError):
+                path = glob.glob(f"/sys/class/drm/{os.path.basename(node)}/device/hwmon/hwmon*/energy1_input")[0]
+                now, joules = time.monotonic(), int(pathlib.Path(path).read_text()) / 1e6
+                if card in self.energy:
+                    before, was = self.energy[card]
+                    self.watts[card] = round((joules - was) / (now - before), 1)
+                self.energy[card] = (now, joules)
 
     @staticmethod
     def holder(pid):
@@ -209,7 +356,7 @@ class Manager:
         return f"{pid} ({', '.join(about)})" if about else str(pid)
 
     def closed(self, slot):
-        return slot in self.reserved or slot in self.foreign()
+        return slot in self.reserved or slot in self.claims or slot in self.foreign()
 
     def pick_free(self, model, n):
         """A group of n slots that are free or already the model's own. None if there is no such group."""
@@ -230,10 +377,9 @@ class Manager:
     def can_stop(self, group):
         """True if no request is on these replicas, and each model in use keeps a ready replica."""
         for r in group:
-            pool = self.pools[r.model]
-            if r.state != "ready" or pool.inflight.get(r.key, 0):
+            if r.state != "ready" or r.inflight or r.draining is not None:
                 return False
-            if self.demand[r.model] and not any(o.state == "ready" and o not in group for o in self.live(r.model)):
+            if self.demand(r.model) and not any(o.state == "ready" and o not in group for o in self.live(r.model)):
                 return False
         return True
 
@@ -246,101 +392,190 @@ class Manager:
 
     def idle_since(self, r):
         """Sort key for eviction: models with no request first, the longest idle first, then spare replicas."""
-        used = self.pools[r.model].last_used
-        if self.demand[r.model]:
-            return 1, used[r.key]
-        return 0, max(used.values())
+        if self.demand(r.model):
+            return 1, r.last_used
+        return 0, max(o.last_used for o in self.replicas if o.model == r.model)
 
-    def place(self, model, n):
-        """Start the model on n slots, or stop idle models to make room. The caller waits and calls again."""
-        group = self.pick_free(model, n)
+    def place(self, model):
+        """Start a small model for a request on a free slot, or stop an idle model to make room. The caller waits and calls again."""
+        group = self.pick_free(model, 1)
         if group:
-            return self.start(model, group)
+            return self.start(model, group, self.default_options(model))
         choices = []
-        for g in GROUPS[n]:
-            there = {self.on_slot(s) for s in g} - {None}
-            others = [r for r in there if r.model != model or r.state == "stopping"]
-            if any(self.closed(s) and self.on_slot(s) is None for s in g) or any(s in self.reserved for s in g):
+        for s in ALL:
+            r = self.on_slot(s)
+            if r is None or s in self.claims or s in self.reserved:
                 continue
-            running = [r for r in others if r.state != "stopping"]
-            if not running:
-                return None  # The slots become free soon.
-            if self.can_evict(running):
-                choices.append((max(self.idle_since(r) for r in running), g, running))
+            if r.state == "stopping":
+                return None  # The slot becomes free soon.
+            if self.can_evict([r]):
+                choices.append((self.idle_since(r), s, r))
         big = next((r.model for r in self.replicas if self.whole(r.model)), None)
-        if big:
+        if big and not self.claims:
             raise Refused(503, "slots_busy", f"{big} uses all slots, so {model} cannot load. {big} unloads after "
                                              f"{self.idle_s / 60:g} minutes without a request, or on POST /manager/unload.")
         if not choices:
             raise Refused(503, "slots_busy", f"no slot is free for {model}, and no loaded model is idle. {self.describe()}")
-        for r in min(choices, key=lambda c: c[:2])[2]:
-            self.stop(r)
-        return None
+        self.stop(min(choices, key=lambda c: c[:2])[2])
 
     def describe(self):
         parts = []
         for s in self.slot_status():
-            who = s.get("model") or s.get("note") or ""
-            parts.append(f"slot {s['slot']}: {s['state']}" + (f" ({who})" if who else ""))
+            who = s["model"] or s["note"] or ""
+            parts.append(f"slot {s['slot']}: {s['state']}" + (f" ({who})" if who else "") + (f", {s['claimed_by']} is about to load" if s["claimed_by"] else ""))
         return "; ".join(parts)
 
     # ---- load, unload, reserve, release
 
-    def load(self, model, n=None):
-        spec = self.specs[model]
+    def default_options(self, model):
+        return {"context": self.specs[model]["context"], "drafter": self.specs[model].get("drafter", "drafter_off" in self.specs[model])}
+
+    def plan(self, model, options, slot, n):
+        """The group of n slots that costs the least: (slots, replicas that must unload first). No group: Refused."""
+        live = self.live(model)
+        same = [r for r in live if r.options == options]
+        other = [r for r in live if r.options != options]  # All copies of a variant have the same options.
+        held = {s for r in same for s in r.slots}
+        choices = []
+        for g in GROUPS[n]:
+            if slot is not None and slot not in g:
+                continue
+            if held.issuperset(g):
+                return g, other
+            if any(self.closed(s) and self.on_slot(s) not in same for s in g):
+                continue
+            victims = list(dict.fromkeys([r for s in g if (r := self.on_slot(s)) and r not in same] + other))
+            choices.append((sum(r.inflight + 1 for r in victims), -len(held & set(g)), max((r.last_used for r in victims), default=0),
+                            not any(SOCKETS[s] == SOCKETS[g[0]] for s in held), -sum(self.on_slot(s) is None and not self.closed(s)
+                                                                                    for s in ALL if SOCKETS[s] == SOCKETS[g[0]]), g, victims))
+        if not choices:
+            raise Refused(503, "slots_busy", f"no cards can become free for {model}. {self.describe()}")
+        return min(choices, key=lambda c: c[:-1])[-2:]
+
+    def load(self, model, options=(), slot=None, n=None, confirm=False, dry_run=False, wait=True):
+        spec, options = self.specs[model], {**self.default_options(model), **dict(options)}
         n = spec["slots"] if n is None else n
         if type(n) is not int or n not in GROUPS or n < spec["slots"]:
-            raise Refused(400, "invalid_request_error", f"slots for {model} must be " +
-                          ("4" if spec["slots"] == 4 else "1, 2 or 4"))
+            raise Refused(400, "invalid_request_error", f"slots for {model} must be " + ("4" if spec["slots"] == 4 else "1, 2 or 4"))
+        low, high = min(MIN_CONTEXT, spec["context_max"]), spec["context_max"]
+        if type(options["context"]) is not int or not low <= options["context"] <= high:
+            raise Refused(400, "invalid_request_error", f"context for {model} must be {low} to {high}")
+        if type(options["drafter"]) is not bool or (options["drafter"] != self.default_options(model)["drafter"] and "drafter_off" not in spec):
+            raise Refused(400, "invalid_request_error", f"drafter must be true or false, and {model} must have that choice")
         self.check_available(model)
-        began = time.monotonic()
         with self.lock:
-            if self.draining:
-                raise Refused(409, "slots_busy", f"{self.draining} is about to load on all cards")
-            if spec["slots"] == 4 and not self.live(model):
-                self.drain(model)
-            while len(ready := [r for r in self.live(model) if r.state == "ready"]) < (1 if spec["slots"] == 4 else n):
-                self.check_failure(model, began)
-                if spec["slots"] == 1 and not self.covered(model, n):
-                    self.place(model, n)
-                elif not self.live(model):
-                    raise Refused(409, "model_not_loaded", f"{model} was unloaded while it loaded")
-                self.wait(began, self.load_timeout, f"{model} did not load in time")
-            for r in ready:
-                self.pools[model].last_used[r.key] = time.monotonic()
+            if model in self.claims.values():
+                raise Refused(503, "slots_busy", f"{model} already waits for its cards. {self.describe()}")
+            group, victims = self.plan(model, options, slot, n)
+            must = self.must_unload([r for r in victims if r.state != "stopping"])
+            answer = {"id": model, "slots": list(group), "must_unload": must}
+            if dry_run:
+                return {"result": "dry_run", **answer}
+            if must and not confirm:
+                raise Refused(409, "confirm_needed", f"{model} needs cards that are in use. Send confirm: true to unload "
+                              f"{', '.join(m['id'] for m in must)} after their running requests.", slots=list(group), must_unload=must)
+            began = time.monotonic()
+            held = {s for r in self.live(model) if r.options == options for s in r.slots}
+            if victims or not held.issuperset(group):
+                self.take_gpu_lock()
+                self.claims.update(dict.fromkeys(group, model))
+                if not victims:  # Nothing to wait for, so an error comes back at once.
+                    self.take_cards(model, options, group, victims, began)
+        if wait:
+            self.finish_load(model, options, group, victims, began)
+            return {"result": "ready", **answer}
+        threading.Thread(target=self.load_quietly, args=(model, options, group, victims, began), daemon=True).start()
+        return {"result": "loading", **answer}
 
-    def covered(self, model, n):
-        held = {s for r in self.live(model) for s in r.slots}
-        return any(held.issuperset(g) for g in GROUPS[n])
+    def must_unload(self, replicas):
+        return [{"id": m, "slots": sorted(s for r in replicas if r.model == m for s in r.slots),
+                 "running": sum(r.inflight for r in replicas if r.model == m), "waiting": len(self.waiting(m))}
+                for m in dict.fromkeys(r.model for r in replicas)]
 
-    def drain(self, model):
-        """Refuse new requests for the other models, let the running ones finish, then take all slots."""
-        taken = [s for s in ALL if self.closed(s)]
-        if taken:
-            raise Refused(409, "slots_busy", f"{model} needs all 4 slots, and slots {taken} are not free. {self.describe()}")
-        self.take_gpu_lock()
-        self.draining, began = model, time.monotonic()
+    def take_cards(self, model, options, group, victims, began):
+        """Unload what is on the cards, and start the model. The caller holds the lock."""
         try:
-            while any(n for m, n in self.demand.items() if m != model) or any(r.state == "loading" for r in self.replicas):
-                self.wait(began, DRAIN_TIMEOUT, "the running requests did not finish in time")
-            for r in self.replicas:
-                if r.state == "ready":
-                    self.stop(r)
-            while self.replicas:
-                self.wait(began, DRAIN_TIMEOUT, "the loaded models did not stop in time")
-            self.start(model, ALL)
+            self.vacate(victims, began)
+            self.start(model, group, options)
         finally:
-            self.draining = None
+            for s in group:
+                self.claims.pop(s, None)
             self.drop_gpu_lock()
             self.lock.notify_all()
 
-    def unload(self, model):
+    def finish_load(self, model, options, group, victims, began):
         with self.lock:
-            if self.demand[model]:
-                raise Refused(409, "model_busy", f"{model} has {self.demand[model]} requests in progress")
-            for r in self.live(model):
-                self.stop(r)
-            self.wait_stopped(lambda r: r.model == model)
+            if model in self.claims.values():
+                self.take_cards(model, options, group, victims, began)
+            loading = time.monotonic()
+            while True:
+                there = [r for r in self.live(model) if set(r.slots) & set(group)]
+                if not {s for r in there for s in r.slots}.issuperset(group):
+                    self.check_failure(model, began)
+                    raise Refused(409, "model_not_loaded", f"{model} was unloaded while it loaded")
+                if all(r.state == "ready" for r in there):
+                    break
+                self.wait(loading, self.load_timeout, f"{model} did not load in time")
+            for r in there:
+                r.last_used = time.monotonic()
+
+    def load_quietly(self, model, options, group, victims, began):
+        try:
+            self.finish_load(model, options, group, victims, began)
+        except Refused as e:
+            self.log(f"load of {model}: {e}")
+            with self.lock:
+                self.failed(model, str(e))
+
+    def failed(self, model, message):
+        self.failures[model] = (time.monotonic(), message, int(time.time() * 1000))
+
+    def vacate(self, replicas, began):
+        """Take no new requests on these replicas, let the present ones end, and stop them. The caller holds the lock."""
+        for r in replicas:
+            r.draining = time.monotonic()
+        try:
+            while left := [r for r in replicas if r in self.replicas]:
+                for r in left:
+                    if r.state != "stopping" and not r.inflight and not self.awaited(r):
+                        self.stop(r)
+                self.wait(began, DRAIN_TIMEOUT, "the running requests did not end in time")
+        finally:
+            for r in replicas:
+                if r.state != "stopping":
+                    r.draining = None
+
+    def awaited(self, r):
+        """A request from before the drain waits, and only this replica or another one that drains can serve it."""
+        return not any(o.state == "ready" for o in self.live(r.model)) and any(t.joined <= r.draining for t in self.waiting(r.model))
+
+    def unload(self, models, slot=None, confirm=False, wait=True):
+        """Unload these models, or what is on this slot, or these models on this slot."""
+        with self.lock:
+            there = [r for r in self.replicas if (models is None or r.model in models) and (slot is None or slot in r.slots)]
+            slots = sorted(s for r in there for s in r.slots)
+            if not there:
+                return {"result": "not_loaded", "slots": []}
+            if any(set(r.slots) & set(self.claims) for r in there):
+                raise Refused(503, "slots_busy", f"another load already waits for these cards. {self.describe()}")
+            busy = [r for r in there if r.state != "stopping" and (r.inflight or self.waiting(r.model))]
+            if busy and not confirm:
+                raise Refused(409, "confirm_needed", f"{', '.join(dict.fromkeys(r.model for r in busy))} has requests. "
+                              "Send confirm: true to unload after they end.", slots=slots, must_unload=self.must_unload(busy))
+            if wait:
+                self.vacate(there, time.monotonic())
+                return {"result": "unloaded", "slots": slots}
+            for r in there:
+                r.draining = time.monotonic()
+        threading.Thread(target=self.vacate_quietly, args=(there,), daemon=True).start()
+        return {"result": "unloading", "slots": slots}
+
+    def vacate_quietly(self, replicas):
+        try:
+            with self.lock:
+                self.vacate(replicas, time.monotonic())
+        except Refused as e:
+            self.log(f"unload: {e}")
 
     def check_slots(self, slots):
         if not isinstance(slots, list) or not slots or any(type(s) is not int or s not in ALL for s in slots):
@@ -351,7 +586,7 @@ class Manager:
         self.check_slots(slots)
         with self.lock:
             there = [r for r in self.replicas if r.state != "stopping" and set(r.slots) & set(slots)]
-            if self.draining or not self.can_evict(there):
+            if set(slots) & set(self.claims) or not self.can_evict(there):
                 raise Refused(409, "slots_busy", f"slots {slots} are in use. {self.describe()}")
             self.reserved.update(dict.fromkeys(slots, str(note)))
             self.save_reserved()
@@ -387,7 +622,7 @@ class Manager:
             self.lock.wait(1)
 
     def check_failure(self, model, began):
-        at, message = self.failures.get(model, (0, ""))
+        at, message, _ = self.failures.get(model, (0, "", 0))
         if at > began and not self.live(model):
             raise Refused(502, "load_failed", message)
 
@@ -398,8 +633,10 @@ class Manager:
         server = spec.get("server", self.config["server"])
         cmd = [server] if isinstance(server, str) else list(server)
         cmd_server = cmd[0]  # Its folder holds its kernel library.
+        off = {} if r.options["drafter"] else spec.get("drafter_off", {})
+        kv = ["--kv", spec["kv_format"]] if spec["variant"] else []
         cmd += ["--settings", "", "--host", "127.0.0.1", "--port", str(r.port), "--model", spec["path"],
-                "--context", str(spec["context"]), *spec.get("args", [])]
+                "--context", str(r.options["context"]), *kv, *spec["args"], *off.get("args", [])]
         if self.pin:
             sockets = sorted({SOCKETS[s] for s in r.slots})
             bind = ["--physcpubind=" + ",".join(CPUS[k] for k in sockets)]
@@ -413,26 +650,27 @@ class Manager:
                    *(a for c in cards for a in ("--dev-bind", self.nodes[c][0], self.nodes[c][0])), *cmd]
             cards = range(len(cards))  # The mask counts the cards that the server can see.
         libs = ":".join(filter(None, [os.path.dirname(cmd_server), os.environ.get("LD_LIBRARY_PATH")]))
-        env = {**os.environ, "LD_LIBRARY_PATH": libs, **spec.get("env", {}), "XEN_SERVED_NAME": r.model,
+        env = {**os.environ, "LD_LIBRARY_PATH": libs, **spec["env"], **off.get("env", {}), "XEN_SERVED_NAME": r.model,
                "ZE_AFFINITY_MASK": ",".join(map(str, cards))}
         return cmd, env
 
-    def start(self, model, group):
+    def start(self, model, group, options):
         """Start one replica on each free slot of the group. A 4-slot model is one replica on all slots."""
         self.take_gpu_lock()
         try:
-            self.launch(model, group)
+            self.launch(model, group, options)
         finally:
             self.drop_gpu_lock()
 
-    def launch(self, model, group):
+    def launch(self, model, group, options):
+        self.failures.pop(model, None)
         whole = self.whole(model)
         with self.power_lock:
             pass  # No model starts on a card whose links change now. No new change can start, because self.lock is held.
         if not os.path.isdir(self.specs[model]["path"]):
             raise Refused(502, "load_failed", f"the model folder of {model} is missing: {self.specs[model]['path']}")
         for slots in [group] if whole else [(s,) for s in group if self.on_slot(s) is None]:
-            r = Replica(model, slots, self.config.get("base_port", 8001) + slots[0])
+            r = Replica(model, slots, self.config.get("base_port", 8001) + slots[0], options)
             with socket.socket() as probe:
                 if probe.connect_ex(("127.0.0.1", r.port)) == 0:
                     raise Refused(502, "load_failed", f"port {r.port} is in use by another process")
@@ -458,17 +696,23 @@ class Manager:
         began = time.monotonic()
         while r.state == "loading":
             if self.healthy(r.port) and r.proc.poll() is None:
+                self.poll(r)
+                with contextlib.suppress(OSError, http.client.HTTPException):
+                    r.keeps_sessions = self.ask(r, "sessions")[0] == 200
+                self.delete_pending(r)
                 with self.lock:
                     if r.state == "loading":
-                        r.state = "ready"
-                        self.pools[r.model].add(r.key, ("127.0.0.1", r.port))
+                        r.state, r.last_used = "ready", time.monotonic()
+                        self.load_times[r.model] = round(time.monotonic() - began, 1)
+                        with open(self.load_times_file, "w") as f:
+                            json.dump(self.load_times, f)
                         self.log(f"ready {r.model} on slots {list(r.slots)} after {time.monotonic() - began:.0f} s")
+                        self.lock.notify_all()
                 return
             if r.proc.poll() is not None or time.monotonic() - began > self.load_timeout:
                 with self.lock:
                     why = "exited" if r.proc.poll() is not None else "did not become ready"
-                    self.failures[r.model] = (time.monotonic(), f"{r.model} {why} while it loaded. "
-                                                                f"Log: {self.logs}/replica_{r.key}.log")
+                    self.failed(r.model, f"{r.model} {why} while it loaded. Log: {self.logs}/replica_{r.key}.log")
                     self.stop(r)
                 return
             time.sleep(0.2 if not self.pin else 1)
@@ -489,7 +733,7 @@ class Manager:
         if r.state == "stopping":
             return
         r.state = "stopping"
-        self.pools[r.model].remove(r.key)
+        self.lock.notify_all()
         self.log(f"stopping {r.model} on slots {list(r.slots)}")
         threading.Thread(target=self.finish_stop, args=(r,), daemon=True).start()
 
@@ -520,7 +764,7 @@ class Manager:
             with contextlib.suppress(FileNotFoundError):
                 os.remove(self.pid_file(r))
             self.log(f"stopped {r.model} on slots {list(r.slots)}")
-            if not self.draining:
+            if not self.claims:
                 self.drop_gpu_lock()
             self.lock.notify_all()
         self.power_queue.put(r.slots)
@@ -564,9 +808,12 @@ class Manager:
     def watch(self):
         while True:
             time.sleep(min(2, self.idle_s / 4))
-            for pool in self.pools.values():
-                pool.probe()
+            for r in list(self.replicas):
+                if r.state == "ready":
+                    self.poll(r)
             with self.lock:
+                self.read_watts()
+                self.sessions.save()
                 now = time.monotonic()
                 for r in list(self.replicas):
                     if r.state != "ready":
@@ -574,8 +821,108 @@ class Manager:
                     if r.proc.poll() is not None:
                         self.log(f"{r.model} on slots {list(r.slots)} exited with code {r.proc.returncode}")
                         self.stop(r)
-                    elif now - self.pools[r.model].last_used[r.key] > self.idle_s and self.can_stop([r]):
+                    elif now - r.last_used > self.idle_s and self.can_stop([r]):
                         self.stop(r)
+
+    @staticmethod
+    def ask(r, path, method="GET"):
+        """One call to an engine: (status, JSON or {}). Status 0: it is too busy to answer in time."""
+        conn = http.client.HTTPConnection("127.0.0.1", r.port, timeout=CONNECT_TIMEOUT)
+        try:
+            conn.request(method, "/xenithium/v1/" + path)
+            resp = conn.getresponse()
+            data = json.loads(resp.read() or b"{}")
+            return resp.status, data if isinstance(data, dict) else {}
+        except TimeoutError:
+            return 0, {}
+        except ValueError:
+            return resp.status, {}
+        finally:
+            conn.close()
+
+    def poll(self, r):
+        """The engine's KV pool and speeds. It answers from its counters, so this does not touch the cards."""
+        try:
+            status, now = self.ask(r, "status")
+            got, stats = self.ask(r, "stats")
+        except (OSError, http.client.HTTPException):
+            r.healthy = False
+            return
+        r.healthy = True
+        if status == 200:
+            r.kv, r.engine_slots = now.get("kv") or {}, now.get("slots") or ENGINE_SLOTS
+        if got == 200:
+            count = {k: stats["counters"][c] for k, c in (("answer", "generation_tokens_total"), ("prompt", "prompt_tokens_computed_total"))}
+            t = stats["t_ms"]
+            if r.counters and t > r.counters[0]:
+                r.rates = {k: round(1000 * (v - r.counters[1][k]) / (t - r.counters[0]), 1) for k, v in count.items()}
+            r.counters = (t, count)
+
+    # ---- sessions
+
+    def session_list(self, only=None):
+        with self.lock:
+            ready = [r for r in self.replicas if r.state == "ready"]
+        said = {}  # {model: {session id: the engine's row}}. An engine without this call is not in it.
+        for r in ready:
+            with contextlib.suppress(OSError, http.client.HTTPException):
+                status, data = self.ask(r, "sessions")
+                if status == 200:
+                    said.setdefault(r.model, {}).update({row["id"]: row for row in data.get("sessions", [])})
+        with self.lock:
+            rows = {}
+            for sid, row in self.sessions.rows.items():
+                rows[sid] = {"id": sid, "model": row["model"], "slot": row["slot"], "cache": "unknown", "tokens": row["tokens"],
+                             "last_cached_tokens": row["last_cached_tokens"], "turns": row["turns"], "last_used_at_ms": row["last_used_at_ms"],
+                             "expires_at_ms": self.sessions.expires(row), "engine": {}}
+                if row["model"] in said:
+                    row["stored"] = sid in said[row["model"]]  # So that it is also known after the unload.
+                    rows[sid]["cache"] = "ready" if row["stored"] else "none"
+                elif "stored" in row and not self.live(row["model"]):
+                    rows[sid]["cache"] = "stored" if row["stored"] else "none"
+            for model, listed in said.items():
+                for sid, row in listed.items():
+                    mine = rows.setdefault(sid, {"id": sid, "model": model, "slot": None, "cache": "ready", "tokens": None, "last_cached_tokens": None,
+                                                 "turns": None, "last_used_at_ms": row.get("last_used_at_ms"), "expires_at_ms": None, "engine": {}})
+                    if mine["model"] == model:
+                        mine.update(engine=row, tokens=row.get("tokens", mine["tokens"]), expires_at_ms=row.get("expires_at_ms", mine["expires_at_ms"]))
+        out = sorted(rows.values(), key=lambda r: -(r["last_used_at_ms"] or 0))
+        if only is not None:
+            if only not in rows:
+                raise Refused(404, "not_found", f"no session {only!r}")
+            return rows[only]
+        return {"keep_days": self.sessions.keep_days, "sessions": out}
+
+    def delete_session(self, sid):
+        known = self.session_list(sid)
+        with self.lock:
+            row = self.sessions.rows.pop(sid, None)
+            self.sessions.dirty = True
+            models = row["models"] if row else [known["model"]]
+            ready = {r.model: r for r in self.replicas if r.state == "ready"}
+            for m in models:
+                if m not in ready:
+                    self.sessions.pending.setdefault(m, []).append(sid)
+        results = {self.delete_in(ready[m], sid) if m in ready else "pending" for m in models}
+        return {"deleted": True, "engine": next(x for x in ("pending", "unsupported", "deleted") if x in results)}
+
+    def delete_in(self, r, sid):
+        with contextlib.suppress(OSError, http.client.HTTPException):
+            if not r.keeps_sessions:
+                return "unsupported"
+            if self.ask(r, "sessions/" + sid, "DELETE")[0] in (200, 404):
+                return "deleted"
+        with self.lock:
+            self.sessions.pending.setdefault(r.model, []).append(sid)
+            self.sessions.dirty = True
+        return "pending"
+
+    def delete_pending(self, r):
+        with self.lock:
+            sids = self.sessions.pending.pop(r.model, [])
+            self.sessions.dirty |= bool(sids)
+        for sid in sids:
+            self.delete_in(r, sid)
 
     def close(self):
         with self.lock:
@@ -606,43 +953,71 @@ class Manager:
     def log(message):
         print(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), message, file=sys.stderr, flush=True)
 
-    # ---- status
+    # ---- state
 
     def slot_status(self):
         foreign, now, out = self.foreign(), time.monotonic(), []
         for s in ALL:
             r = self.on_slot(s)
-            row = {"slot": s, "cards": [2 * s, 2 * s + 1], "socket": SOCKETS[s]}
+            row = {"slot": s, "cards": [2 * s, 2 * s + 1], "socket": SOCKETS[s], "state": "free", "model": None, "claimed_by": self.claims.get(s),
+                   "note": None, "running": 0, "idle_s": None, "unload_in_s": None, "tokens_per_s": {"answer": None, "prompt": None}, "kv": None}
             if r:
-                row.update(state=r.state, model=r.model, port=r.port, pid=r.proc.pid)
-                pool = self.pools[r.model]
+                drains = r.draining is not None and r.state != "stopping"
+                row.update(state="draining" if drains else r.state, model=r.model, port=r.port, pid=r.proc.pid, running=r.inflight)
                 if r.state == "ready":
-                    busy = pool.inflight[r.key]
-                    row.update(inflight=busy, idle_s=0 if busy else round(now - pool.last_used[r.key]))
+                    idle = 0 if r.inflight else round(now - r.last_used)
+                    row.update(idle_s=idle, unload_in_s=None if r.inflight or drains else max(0, round(self.idle_s - idle)),
+                               tokens_per_s=r.rates, kv={**r.kv, "limit_tokens": None if (k := self.kv_limit(r)) == float("inf") else k, "planned_tokens": r.tokens})
             elif s in self.reserved:
                 row.update(state="reserved", note=self.reserved[s])
             elif s in foreign:
                 row.update(state="external", note="cards held by PID " + ", ".join(map(self.holder, foreign[s])))
-            else:
-                row["state"] = "free"
             out.append(row)
         return out
 
-    def status(self):
+    def progress(self, model):
+        """How far the load of a model is, or None. The percentage is a guess from the time of the last load."""
+        now, loading = time.monotonic(), [r for r in self.replicas if r.model == model and r.state == "loading"]
+        if model in self.claims.values():
+            there = {r for s, m in self.claims.items() if m == model and (r := self.on_slot(s))}
+            busy = sum(r.inflight for r in there)
+            names = ", ".join(sorted({r.model for r in there}))
+            return {"stage": "waiting" if busy else "unloading", "percent": 0, "elapsed_s": 0, "left_s": None,
+                    "detail": f"{busy} running request{'s' if busy != 1 else ''} of {names}" if busy else names or None}
+        if not loading:
+            return None
+        took = now - max(r.started for r in loading)
+        expected = self.load_times.get(model) or self.specs[model].get("load_s", LOAD_GUESS_S)
+        return {"stage": "loading", "percent": min(99, int(100 * took / expected)), "elapsed_s": round(took), "left_s": max(0, round(expected - took)), "detail": None}
+
+    def cards(self, slots):
+        vram, out = self.vram(), []
+        for c in range(8):
+            slot = slots[c // 2]
+            note = None if c in self.watts else ("not read: the card sleeps" if slot["state"] == "free" else "not known yet" if slot["model"] else "not read")
+            out.append({"card": c, "slot": c // 2, "model": slot["model"], "vram_used_gib": round(vram[c], 1) if c in vram else None,
+                        "vram_total_gib": self.config.get("card_vram_gib"), "watts": self.watts.get(c), "watts_note": note})
+        return out
+
+    def state(self):
         with self.lock:
-            return {"slots": self.slot_status(), "models": self.models()["data"], "draining_for": self.draining,
-                    "idle_minutes": self.idle_s / 60}
+            now, slots = time.monotonic(), self.slot_status()
+            line = [{"model": m, "session_id": t.session, "place": i + 1, "of": len(w), "waited_s": round(now - t.joined)}
+                    for m in self.specs for w in [self.waiting(m)] for i, t in enumerate(w)]
+            return {"slots": slots, "cards": self.cards(slots), "queue": line, "models": self.models()["data"], "idle_minutes": self.idle_s / 60}
 
     def models(self):
         with self.lock:
             data = []
-            for m, spec in self.specs.items():
+            for m in self.specs:
                 mine = [r for r in self.replicas if r.model == m]
-                states = {r.state for r in mine}
-                data.append({"id": m, "object": "model", "created": 0, "owned_by": "local",
-                             "state": next((s for s in ("ready", "loading", "stopping") if s in states), "unloaded"),
-                             "slots": sorted(s for r in mine for s in r.slots), "slots_needed": spec["slots"],
-                             "available": "unavailable" not in spec, "loads_on_request": spec["slots"] != 4,
-                             "max_model_len": spec["context"],
-                             "requests": self.demand[m]})
+                states, options = {r.state for r in mine}, mine[0].options if mine else self.default_options(m)
+                state = next((s for s in ("ready", "loading", "stopping") if s in states), "unloaded")
+                if state != "ready" and m in self.claims.values():
+                    state = "loading"
+                failure = self.failures.get(m)
+                data.append({**self.catalog.entry(m), **options, "max_model_len": options["context"], "state": state,
+                             "progress": self.progress(m) if state == "loading" else None, "slots": sorted(s for r in mine for s in r.slots),
+                             "running": sum(r.inflight for r in mine), "waiting": len(self.waiting(m)),
+                             "last_error": {"at_ms": failure[2], "message": failure[1]} if failure else None})
             return {"object": "list", "data": data}

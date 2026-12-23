@@ -76,12 +76,16 @@
             "prompt": 8850,
             "note": null
           },
-          "kv_limit_tokens": 842560,
+          "kv_limit_tokens": 819200,
           "long_chats": {
             "tokens_each": 400000,
             "count": 2,
             "note": null
-          }
+          },
+          "args": [
+            "--kv-pool-tokens",
+            "819200"
+          ]
         },
         "fp8-int8": {
           "kv_format": "int8",
@@ -102,17 +106,21 @@
           "env": {
             "XEN_KV_V4_CENTRE": "1"
           },
-          "kv_limit_tokens": 2000000,
+          "kv_limit_tokens": 2048000,
           "long_chats": {
             "tokens_each": 400000,
             "count": 5,
-            "note": "The limit is counted from full streams of 400,000 tokens, so the true one can be higher."
+            "note": "The limit is calculated."
           },
           "kld": {
             "value": 0.0213,
             "unit": "nats per token",
             "note": "Above the limit of 0.02."
-          }
+          },
+          "args": [
+            "--kv-pool-tokens",
+            "2048000"
+          ]
         }
       }
     },

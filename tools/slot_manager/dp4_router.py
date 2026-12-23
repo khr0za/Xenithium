@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """Sticky-session OpenAI-compatible router for local TP2 replicas, one pool per model. Standard library only.
 
-With --manage FILE, slot_manager.py starts and stops the replicas on demand."""
+With --manage FILE, slot_manager.py starts and stops the replicas on demand, and manager_http.py serves its API."""
 import argparse
 import contextlib
 import hashlib
-import hmac
 import http.client
 import ipaddress
 import json
@@ -63,29 +62,13 @@ def session_key(headers, body):
 
 
 class Pool:
-    def __init__(self, backends, lock=None, cap=CAP):
+    def __init__(self, backends):
         self.backends = dict(enumerate(backends))
         self.inflight = dict.fromkeys(self.backends, 0)
         self.healthy = dict.fromkeys(self.backends, True)
-        self.last_used = {}
-        self.cap = cap
         self.homes = OrderedDict()
         self.routes = Counter({"new": 0, "sticky": 0, "overflow": 0, "rehomed": 0, "unkeyed": 0})
-        self.lock = lock or threading.Condition()
-
-    def add(self, i, address):
-        with self.lock:
-            self.backends[i] = address
-            self.inflight[i] = 0
-            self.healthy[i] = True
-            self.last_used[i] = time.monotonic()
-            self.lock.notify_all()
-
-    def remove(self, i):
-        with self.lock:
-            for d in (self.backends, self.inflight, self.healthy, self.last_used):
-                d.pop(i, None)
-            self.lock.notify_all()
+        self.lock = threading.Lock()
 
     def acquire(self, key, tried):
         with self.lock:
@@ -95,7 +78,7 @@ class Pool:
             if not up:
                 return None
             home = self.homes.get(key) if key else None
-            if home in up and self.inflight[home] < self.cap:
+            if home in up and self.inflight[home] < CAP:
                 pick = home
             else:
                 # Ties go to the home, then to a per-key hash order.
@@ -122,20 +105,17 @@ class Pool:
 
     def release(self, i):
         with self.lock:
-            if i in self.inflight:
-                self.inflight[i] -= 1
-                self.last_used[i] = time.monotonic()
-            self.lock.notify_all()
+            self.inflight[i] -= 1
 
     def status(self):
         with self.lock:
             replicas = [{"url": f"http://{h}:{p}", "port": p, "healthy": self.healthy[i], "inflight": self.inflight[i]}
                         for i, (h, p) in self.backends.items()]
-            return {"healthy": sum(self.healthy.values()), "active": sum(self.inflight.values()), "cap_per_replica": self.cap,
+            return {"healthy": sum(self.healthy.values()), "active": sum(self.inflight.values()), "cap_per_replica": CAP,
                     "cached_sessions": len(self.homes), "routing": dict(self.routes), "replicas": replicas}
 
     def probe(self):
-        for i, (host, port) in list(self.backends.items()):
+        for i, (host, port) in self.backends.items():
             conn = http.client.HTTPConnection(host, port, timeout=CONNECT_TIMEOUT)
             try:
                 conn.request("GET", "/health")
@@ -150,26 +130,13 @@ class Pool:
             finally:
                 conn.close()
             with self.lock:
-                if i in self.backends:
-                    self.healthy[i] = ok
+                self.healthy[i] = ok
 
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     pools = None
     named = False
-    manager = None
-    api_key = None
-
-    def authorized(self):
-        if self.api_key is None:
-            return True
-        scheme, _, token = self.headers.get("Authorization", "").partition(" ")
-        if scheme.lower() == "bearer" and hmac.compare_digest(token.strip().encode(), self.api_key.encode()):
-            return True
-        self.reply_early(401, {"error": {"message": "missing or wrong API key. Send: Authorization: Bearer <key>",
-                                         "type": "authentication_error"}})
-        return False
 
     def find_model(self, name):
         if not isinstance(name, str):
@@ -180,8 +147,7 @@ class Handler(BaseHTTPRequestHandler):
         for model in self.pools:
             if model.lower() == low:
                 return model
-        aliases = self.manager.aliases if self.manager else ALIASES
-        return aliases.get(low) if aliases.get(low) in self.pools else None
+        return ALIASES.get(low) if ALIASES.get(low) in self.pools else None
 
     def log_message(self, fmt, *args):
         pass
@@ -215,12 +181,6 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path.split("?")[0]
-        if path == "/health" and self.manager:
-            return self.reply(200, {"status": "ok"})
-        if not self.authorized():
-            return
-        if self.manager and path in ("/v1/models", "/manager/status"):
-            return self.reply(200, self.manager.models() if path == "/v1/models" else self.manager.status())
         if path in ("/health", "/stats"):
             models = {m: p.status() for m, p in self.pools.items()}
             ok = all(v["healthy"] for v in models.values())
@@ -236,22 +196,23 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.reply(404, {"error": {"message": "not found"}})
 
-    def do_POST(self):
-        if not self.authorized():
-            return
-        path = self.path.split("?")[0]
-        action = path.removeprefix("/manager/") if self.manager and path.startswith("/manager/") else None
-        if path not in ("/v1/chat/completions", "/v1/completions") and action not in ("load", "unload", "reserve", "release"):
-            return self.reply_early(404, {"error": {"message": "not found"}})
+    def read_body(self):
+        """The request body, or None after an answer that refuses it."""
         try:
             length = int(self.headers["Content-Length"])
         except (TypeError, ValueError):
             length = -1
         if not 0 <= length <= MAX_BODY:
-            return self.reply_early(411 if length < 0 else 413, {"error": {"message": "bad Content-Length"}})
-        body = self.rfile.read(length)
-        if action:
-            return self.manage(action, body)
+            return self.reply_early(411 if length < 0 else 413, {"error": {"message": "bad Content-Length", "type": "invalid_request_error"}})
+        return self.rfile.read(length)
+
+    def do_POST(self):
+        path = self.path.split("?")[0]
+        if path not in ("/v1/chat/completions", "/v1/completions"):
+            return self.reply_early(404, {"error": {"message": "not found"}})
+        body = self.read_body()
+        if body is None:
+            return
         pool = next(iter(self.pools.values()))
         if self.named:
             try:
@@ -268,44 +229,12 @@ class Handler(BaseHTTPRequestHandler):
                     body = json.dumps(req).encode()
             elif len(self.pools) > 1:
                 return self.reply(400, {"error": {
-                    "message": f"unknown model {name!r}. {'Known' if self.manager else 'Loaded'} models: {', '.join(self.pools)}",
+                    "message": f"unknown model {name!r}. Loaded models: {', '.join(self.pools)}",
                     "type": "invalid_request_error", "param": "model"}})
-        key = session_key(self.headers, body)
-        if self.manager is None:
-            return self.proxy(pool, "POST", body, key)
-        try:
-            with self.manager.use(model):
-                self.proxy(pool, "POST", body, key)
-        except self.manager.Refused as e:
-            self.refuse(e)
-
-    def refuse(self, e):
-        self.reply(e.status, {"error": {"message": str(e), "type": e.kind}})
-
-    def manage(self, action, body):
-        try:
-            req = json.loads(body or b"{}")
-            if not isinstance(req, dict):
-                raise ValueError
-        except ValueError:
-            return self.reply(400, {"error": {"message": "body is not a JSON object", "type": "invalid_request_error"}})
-        try:
-            if action in ("load", "unload"):
-                model = self.find_model(req.get("model"))
-                if model is None:
-                    raise self.manager.Refused(400, "unknown_model", f"unknown model {req.get('model')!r}. "
-                                                                     f"Known models: {', '.join(self.pools)}")
-                args = (model, req.get("slots")) if action == "load" else (model,)
-            else:
-                args = (req.get("slots"), req.get("note", "")) if action == "reserve" else (req.get("slots"),)
-            getattr(self.manager, action)(*args)
-            self.reply(200, self.manager.status())
-        except self.manager.Refused as e:
-            self.refuse(e)
+        self.proxy(pool, "POST", body, session_key(self.headers, body))
 
     def proxy(self, pool, method, body, key):
-        headers = {k: v for k, v in self.headers.items()
-                   if k.lower() in FORWARD and not (self.api_key and k.lower() == "authorization")}
+        headers = {k: v for k, v in self.headers.items() if k.lower() in FORWARD}
         tried = set()
         while True:
             picked = pool.acquire(key, tried)
@@ -324,8 +253,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(504, {"error": {"message": "backend timeout"}})
                 except (OSError, http.client.HTTPException):
                     with pool.lock:
-                        if i in pool.healthy:
-                            pool.healthy[i] = False
+                        pool.healthy[i] = False
                     tried.add(i)
                     continue
                 return self.relay(resp, address, i)
@@ -573,13 +501,6 @@ def multi_selftest(mock_class, start, gate):
                     x.shutdown()
 
 
-def managed_handler(manager, api_key):
-    if not api_key:
-        raise ValueError("the API key is empty")
-    return type("ManagedHandler", (Handler,), {"pools": manager.pools, "named": True, "manager": manager,
-                                               "api_key": api_key})
-
-
 def local_addresses():
     """The addresses to listen on: loopback, the network cards' private IPv4 addresses, and the tailnet address.
     Also the networks that may connect. Linux lets a VM on a bridge reach the LAN address, so the listen address alone
@@ -622,6 +543,7 @@ def follow_addresses(servers, port, handler, find=local_addresses):
 
 
 def serve_managed(args):
+    from manager_http import managed_handler
     from slot_manager import Manager
 
     with open(args.api_key_file) as f:
