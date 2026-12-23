@@ -42,7 +42,8 @@ def status_text(status, names):
     if status.get("state") == "queued":
         return f"Your place in the queue: {status.get('place')} of {status.get('of')}."
     if status.get("stage") in ("waiting", "unloading"):
-        return f"{name} waits for its cards. {status.get('detail') or ''}".strip()
+        detail = status.get("detail") or ""
+        return f"{name} waits for free cards and then starts by itself. {detail[:1].upper()}{detail[1:]}".strip()
     percent, left = status.get("percent"), status.get("left_s")
     return f"{name} loads now." + (f" {percent:.0f} %." if percent is not None else "") + (f" About {left:.0f} seconds left." if left else "")
 
@@ -167,7 +168,8 @@ class Api:
     def options(self, model):
         """All options of one model, with its own defaults and choices."""
         found = self.fresh("/manager/options?model=" + urllib.parse.quote(model, safe=""), 60)["options"]
-        return [self.option(o) for o in [SYSTEM, *found]]
+        notes = {m["id"]: m.get("context_note") for m in self.fresh("/manager/state", 1.5)["models"]}
+        return [{**self.option(o), "warning": notes.get(model) if o["key"] == "context" else None} for o in [SYSTEM, *found]]
 
     @staticmethod
     def slot_note(slot):
@@ -187,6 +189,7 @@ class Api:
             "long_chats": m.get("long_chats"),
             "live_speed": sum((s.get("tokens_per_s") or {}).get("answer") or 0 for s in slots),
             "cards_needed": m["cards_needed"], "cards": sorted(c for s in slots for c in s["cards"]), "state": m["state"],
+            "loads_on_request": m.get("loads_on_request", True),
             "available": m["available"], "why": m.get("unavailable_reason"), "waiting": m.get("waiting", 0),
             "unload_in_s": max(ends, default=None), "error": (m.get("last_error") or {}).get("message"),
             "progress": progress and {"percent": progress["percent"], "left_s": progress["left_s"],

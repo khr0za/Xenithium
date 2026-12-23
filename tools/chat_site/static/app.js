@@ -29,7 +29,7 @@ async function call(path, body) {
     throw new Error('The site does not answer. Check your connection and Tailscale.');
   }
   const data = await answer.json().catch(() => ({}));
-  if (!answer.ok) throw new Error(data.error || 'The site had an error. Try again.');
+  if (!answer.ok) throw Object.assign(new Error(data.error || 'The site had an error. Try again.'), { kind: data.kind });
   return data;
 }
 
@@ -256,7 +256,17 @@ async function startLoad(model, options, seen = []) {
 }
 
 const loadOptions = async model => Object.fromEntries((await loadFields(model)).map(o => [o.key, settings().options[o.key]]).filter(([, v]) => v !== undefined));
-const mayLoad = async model => model.state !== 'unloaded' || startLoad(model, await loadOptions(model));
+
+/** Before a chat: loads its model. If no cards are free, the chat itself waits for them, and the answer shows why. */
+async function mayLoad(model) {
+  if (model.state !== 'unloaded') return true;
+  try {
+    return await startLoad(model, await loadOptions(model));
+  } catch (e) {
+    if (model.loads_on_request && ['slots_busy', 'gpus_locked'].includes(e.kind)) return true;
+    throw e;
+  }
+}
 
 async function send(text, images, parent) {
   if (!text.trim() && !images.length) return false;
@@ -483,7 +493,7 @@ function option(o, values, changed) {
     box.className = 'option' + (o.key in values ? ' changed' : '');
     box.replaceChildren(el('div', { class: 'row' }, el('label', { htmlFor: id }, o.label),
       o.key in values && el('button', { type: 'button', class: 'plain', onclick: () => set(undefined) }, 'Reset')),
-    el('p', {}, o.help + range), input);
+    el('p', {}, o.help + range), o.warning ? el('p', { class: 'wait' }, o.warning) : '', input);
   };
   draw();
   return box;
