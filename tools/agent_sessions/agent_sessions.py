@@ -9,6 +9,7 @@ A session has a fixed system text with tools, 20 to 40 turns and a pause for the
 grows from about 10,000 to about 100,000 tokens. Every turn sends the whole chat again, with the model's own answers in it.
   runner   every turn brings a new screenshot (1280x800, JPEG) and the page's text; the answer describes the page and clicks a button
   coder    every turn brings a tool result (source code, 200 to 5,000 tokens); the answer is a tool call with a note or an edit
+  user     no agent: every turn is a new chat with one short question (--kinds user,runner,coder,runner,coder,runner,coder,coder)
 The long session (the last coder, from 4 sessions on) starts a minute later with a prompt of 60,000 tokens and grows to 200,000.
 Everything that is sent follows from --seed, except the model's own answers.
 
@@ -125,9 +126,14 @@ class Session:
         self.index, self.kind, self.a = index, kind, a
         rng = self.rng = random.Random(f"{a.seed} {index} {kind}")
         self.long = index == a.sessions - 1 and a.sessions >= 4 and not a.no_long
-        self.turns = a.turns or (40 if self.long else rng.randint(20, 40))
+        self.turns = a.turns or (40 if self.long else 50 if kind == "user" else rng.randint(20, 40))
         self.start = 60.0 if self.long else rng.uniform(0, 6)
         self.pauses = [math.exp(rng.uniform(math.log(0.5), math.log(20))) for _ in range(self.turns)]
+        if kind == "user":
+            self.system, self.tools, self.words = "You are a helpful assistant.", None, []
+            sums = [(rng.randrange(100, 900), rng.randrange(100, 900)) for _ in range(self.turns)]
+            self.parts = [(f"I have {x} boxes and I buy {y} more. How many boxes do I have then? Give the number, then say in about 40 words how you add two such numbers.", str(x + y)) for x, y in sums]
+            return
         first, last = (60000, 200000) if self.long else (a.first, a.context)
         per_picture = 1100 if kind == "runner" else 0
         sizes = [math.exp(rng.uniform(math.log(200), math.log(5000))) for _ in range(self.turns - 1)]
@@ -169,6 +175,8 @@ class Session:
 
     def messages(self, answers):
         """The chat before answer number len(answers)."""
+        if self.kind == "user":
+            return [{"role": "system", "content": self.system}, {"role": "user", "content": self.parts[len(answers)][0]}]
         out, now = [{"role": "system", "content": self.system}, *EXAMPLE[self.kind]], len(answers)
         for i in range(now + 1):
             content = self.parts[i][0]
@@ -185,6 +193,8 @@ class Session:
         return out
 
     def right(self, i, message):
+        if self.kind == "user":
+            return self.parts[i][1] in message["content"].replace(",", "")
         if self.kind == "coder":
             return self.words[i] in json.dumps(message).lower()
         try:
@@ -241,7 +251,7 @@ def play(a, session, model, t0, queue):
     for i in range(session.turns):
         if a.minutes and time.time() - t0 > 60 * a.minutes:
             break
-        body = {"model": model, "messages": session.messages(answers), "tools": session.tools, "max_tokens": a.max_tokens, "stream": True,
+        body = {"model": model, "messages": session.messages(answers), **({"tools": session.tools} if session.tools else {}), "max_tokens": a.max_tokens, "stream": True,
                 "stream_options": {"include_usage": True}, **a.extra}
         r = {"session": session.index, "kind": session.kind + (" long" if session.long else ""), "turn": i + 1, "t": round(time.time() - t0, 2)}
         try:
@@ -251,7 +261,7 @@ def play(a, session, model, t0, queue):
             break
         new = m["prompt"] - m["cached"]
         r.update(m, new=new, again=max(0, before - m["cached"]), right=session.right(i, message), answer=message)
-        before = m["prompt"] + m["out"]
+        before = m["prompt"] + m["out"] if session.tools else 0
         queue.put(r)
         answers.append(message)
         if i + 1 < session.turns:
@@ -320,7 +330,7 @@ def main():
             print(f"######## session {s.index} {s.kind}: {s.turns} turns, starts at {s.start:.0f} s, pauses {[round(x, 1) for x in s.pauses]}")
             print("SYSTEM", s.system[:700], f"... ({len(s.system)} characters, tools {len(json.dumps(s.tools))})")
             for i in range(a.show):
-                text = s.parts[i][0] if s.kind == "coder" else s.parts[i][0][1]["text"] + f"  [picture, button at {s.parts[i][1]}]"
+                text = s.parts[i][0] if s.kind != "runner" else s.parts[i][0][1]["text"] + f"  [picture, button at {s.parts[i][1]}]"
                 print(f"---- turn {i + 1}, {len(text)} characters\n{text[:500]}\n ...\n{text[-400:]}")
         return
     with urllib.request.urlopen(f"http://{a.host}:{a.port}/v1/models", timeout=20) as f:
