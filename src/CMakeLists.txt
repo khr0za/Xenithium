@@ -96,7 +96,7 @@ target_link_libraries(xenithium_gpu_engine PUBLIC xenithium_arch xenithium_serve
 # ---- offline bake ----------------------------------------------------------------------------------------------------
 # Calibration mix (native parquet / snappy / JSON readers), AutoRound tuning of the routed experts on the cards and / or
 # the CPU, baked engine-native weights + an AutoRound export.
-add_library(xenithium_quant STATIC quant/parquet.cpp quant/calib.cpp quant/autoround.cpp quant/export.cpp)
+add_library(xenithium_quant STATIC quant/parquet.cpp quant/calib.cpp quant/autoround.cpp quant/export.cpp quant/nvfp4.cpp)
 xenithium_host(xenithium_quant)
 target_compile_options(xenithium_quant PRIVATE -O3)
 target_link_libraries(xenithium_quant PUBLIC xenithium_text Threads::Threads)
