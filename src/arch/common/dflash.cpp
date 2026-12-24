@@ -26,6 +26,7 @@
 #include "xenithium/kernels/residual/rmsnorm.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/config.hpp"
+#include "xenithium/model/linear_form.hpp"
 #include "xenithium/model/nvfp4.hpp"
 #include "xenithium/util/env.hpp"
 #include "xenithium/util/fused.hpp"
@@ -675,7 +676,7 @@ void DFlash::load_dspine(const std::string &dir, const std::string &target_dir) 
   const k::DenseWeights w_tg = pack0(wl_t, Rk, H, m_wl), w_tsv = pack0(p2, 2 * Rk, Cd, m_p2);
   const model::Checkpoint tck = model::Checkpoint::open(target_dir);
   // TG rows: bf16 lm_head.weight, or the GPTQ int4 head dequantised to bf16 a chunk at a time (no dense copy kept).
-  if (!tck.find("lm_head.weight") && !tck.find("lm_head.qweight"))
+  if (!model::linear_tensor(tck, "lm_head.weight") && !tck.find("lm_head.qweight"))
     throw std::runtime_error("dflash (DSpine): the target needs lm_head.weight bf16 [vocab][hidden] or GPTQ lm_head.qweight (int4, dequantised at load)");
   constexpr int kChunk = 4096;
   auto *stage = static_cast<uint16_t *>(fab_.alloc_host(static_cast<size_t>(kChunk) * H * 2));

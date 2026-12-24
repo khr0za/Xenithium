@@ -4,7 +4,8 @@
 // blueshift-bake dense-nvfp4 --src BF16_DIR --out DIR [--linears mlp.,self_attn.,linear_attn.,lm_head] [--keep NAME,...]
 //   [--from NVFP4_DIR] [--rule lsq|amax] [--threads 32]
 // A text Linear becomes NVFP4 when its tensor name holds one of --linears and none of --keep (e.g. "layers.63.,o_proj").
-// --from: take those Linears from another folder (codes and scales as stored there) instead of rounding them here.
+// --from: another folder of the same model gives those Linears (codes and scales as stored there) instead of a rounding here,
+// and every other tensor that it holds in the source's type and shape: a model trained for NVFP4 has its own norms.
 // The kernels hold gate|up, q|k|v and qkv|z in one matrix each: keep or convert the parts of one together.
 #include <algorithm>
 #include <atomic>
@@ -127,8 +128,10 @@ int cmd_dense_nvfp4(const Args &a) {
       const bool linear = text_linear(t);
       if (linear) linear_weights += static_cast<uint64_t>(t.numel());
       if (!linear || !holds_any(t.name, linears) || holds_any(t.name, keep)) {
+        const m::TensorInfo *g = given.find(t.name);
+        const bool take = g && g->dtype == t.dtype && g->shape == t.shape;
         raw[i].resize(t.bytes);
-        read_tensor_range(ck, t, 0, t.bytes, raw[i].data());
+        read_tensor_range(take ? given : ck, take ? *g : t, 0, t.bytes, raw[i].data());
         st.push_back({t.name, t.dtype_str, t.shape, raw[i].data(), t.bytes});
         continue;
       }
@@ -140,15 +143,18 @@ int cmd_dense_nvfp4(const Args &a) {
       if (from.empty()) {
         e = quantize(w, n, k, rule, threads, x);
       } else {
-        if (m::linear_form(given, t.name) != m::LinearForm::nvfp4) throw std::runtime_error(t.name + " is not NVFP4 in " + from + " (add it to --keep)");
+        const m::LinearForm form = m::linear_form(given, t.name);
+        if (!m::is_nvfp4(form)) throw std::runtime_error(t.name + " is not NVFP4 in " + from + " (add it to --keep)");
         if (const std::string p = m::linear_problem(given, t.name, n, k); !p.empty()) throw std::runtime_error(from + ": " + p);
         const auto read = [&](const m::TensorInfo &g, std::vector<uint8_t> &to) {
           to.resize(g.bytes);
           read_tensor_range(given, g, 0, g.bytes, to.data());
         };
-        read(given.at(t.name), x.codes);
-        read(m::linear_part(given, t.name, "weight_scale"), x.scales);
-        read_tensor_range(given, m::linear_part(given, t.name, "weight_scale_2"), 0, 4, &x.scale2);
+        read(*m::linear_tensor(given, t.name), x.codes);
+        read(m::linear_scale(given, t.name), x.scales);
+        std::vector<uint8_t> scale2;
+        read(m::linear_scale2(given, t.name), scale2);
+        x.scale2 = m::nvfp4_scale2(form, scale2.data());
         std::vector<float> v(static_cast<size_t>(k));
         for (int64_t r = 0; r < n; ++r) {
           q::nvfp4_row_values(x.codes.data() + r * k / 2, x.scales.data() + r * k / q::kNvfp4K, static_cast<int>(k), x.scale2, v.data());

@@ -33,7 +33,7 @@ struct DenseSlice {
   size_t spec = 0;  // index in the plan
   int card = 0;
   const model::TensorInfo *t = nullptr;
-  model::LinearForm form = model::LinearForm::dense;  // how the source tensors store it; not dense: src_s = weight_scale, src_z = weight_scale_2
+  model::LinearForm form = model::LinearForm::dense;  // how the source tensors store it; not dense: src_s = linear_scale, src_z = linear_scale2
   std::vector<std::pair<int64_t, int64_t>> src_rows{};  // source row ranges, in slice order
   std::vector<const model::TensorInfo *> src_t{};  // the tensor of each range (appends)
   std::vector<const model::TensorInfo *> src_s{};  // w4: the scale tensor of each range
