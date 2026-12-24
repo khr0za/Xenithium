@@ -13,7 +13,7 @@ namespace xenithium::quant {
 namespace {
 
 constexpr int kG = kNvfp4K;
-constexpr int kTop = 126;  // E4M3's largest finite code, 448
+constexpr int kLow = 8, kTop = 126;  // E4M3's normal codes, 2^-6 .. 448: the kernels read a subnormal scale as 0
 constexpr std::array<float, 8> kMag = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
 
 // The positive E4M3 values by code.
@@ -78,12 +78,12 @@ Nvfp4Error nvfp4_quantize_row(const float *w, int k, float matrix_scale, uint8_t
     const float *iw = input_weight ? input_weight + g : kOnes.data();
     // amax / 6 on the scale grid, to nearest
     const float want = amax * to_code;
-    int best = static_cast<int>(std::lower_bound(e4.begin() + 1, e4.end(), want) - e4.begin());
+    int best = static_cast<int>(std::lower_bound(e4.begin() + kLow, e4.end(), want) - e4.begin());
     best = std::min(best, kTop);
-    if (best > 1 && want - e4[static_cast<size_t>(best - 1)] < e4[static_cast<size_t>(best)] - want) --best;
+    if (best > kLow && want - e4[static_cast<size_t>(best - 1)] < e4[static_cast<size_t>(best)] - want) --best;
     const auto scale = [&](int c) { return e4[static_cast<size_t>(c)] * matrix_scale; };
     if (rule == Nvfp4Rule::lsq && amax > 0.f) {
-      const int lo = std::max(1, best - 8), hi = std::min(kTop, best + 16);
+      const int lo = std::max(kLow, best - 8), hi = std::min(kTop, best + 16);
       float least = INFINITY;
       for (int c = lo; c <= hi; ++c)
         if (const float s = scale(c), e = error_at(a, iw, s, 1.f / s); e < least) least = e, best = c;

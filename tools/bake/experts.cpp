@@ -11,6 +11,9 @@
 // blueshift-bake rtn --bits 8 --group 32 --src BF16_DIR --out DIR [--layers A-B] [--threads 32]
 // The same files with one bf16 scale per 32 consecutive inputs of a row (format w8g32, kernels/moe/i8g32_experts.hpp):
 // weight_scale BF16 [out][in / 32]. From a BF16 source only.
+// blueshift-bake rtn --format nvfp4 [--rule lsq|amax] --src BF16_DIR --out DIR [--layers A-B] [--threads 32]
+// The same files as ModelOpt's NVFP4 (quant/nvfp4.hpp): weight U8 [out][in / 2], weight_scale F8_E4M3 [out][in / 16] and one
+// F32 weight_scale_2, a power of two. The rule picks each group's scale: least squared error (the default) or amax / 6.
 // blueshift-bake check-layout --src BF16_DIR --ref W4A16_DIR [--layer 0] [--experts 8]
 // Dequantised weights vs BF16 per expert: ours (RTN from BF16, through the export) and the
 // reference checkpoint's. Both must be a few % off BF16; a layout error reads ~100 %.
@@ -35,6 +38,7 @@
 #include "xenithium/model/bulk_read.hpp"
 #include "xenithium/model/config.hpp"
 #include "xenithium/quant/export.hpp"
+#include "xenithium/quant/nvfp4.hpp"
 
 namespace xenithium::bake {
 
@@ -148,6 +152,47 @@ double write_i8g32_experts(const q::ArShape &s, const std::vector<uint16_t> &gu,
   return r2 > 0 ? std::sqrt(e2 / r2) : 0.0;
 }
 
+// The same fused experts -> ModelOpt's NVFP4.
+double write_nvfp4_experts(const q::ArShape &s, const std::vector<uint16_t> &gu, const std::vector<uint16_t> &dn, const std::string &prefix,
+                           const std::string &path, int threads, q::Nvfp4Rule rule) {
+  const size_t E = static_cast<size_t>(s.experts), W = static_cast<size_t>(s.inter) * static_cast<size_t>(s.hidden), G = W / q::kNvfp4K;
+  std::vector<uint8_t> codes(E * 3 * W / 2), scales(E * 3 * G);  // [expert][gate, up, down]
+  std::vector<float> mul(E * 3);
+  std::vector<q::Nvfp4Error> err(E);
+  pfor(s.experts, threads, [&](int ei) {
+    const size_t e = static_cast<size_t>(ei);
+    q::Nvfp4Error sum;
+    for (size_t p = 0; p < 3; ++p) {
+      const uint16_t *w = p < 2 ? gu.data() + (e * 2 + p) * W : dn.data() + e * W;
+      const size_t rows = static_cast<size_t>(p < 2 ? s.inter : s.hidden), k = W / rows;
+      float amax = 0.f;
+      for (size_t i = 0; i < W; ++i) amax = std::max(amax, std::fabs(q::ar_bf16(w[i])));
+      const float ms = mul[e * 3 + p] = q::nvfp4_matrix_scale(amax);
+      uint8_t *c = codes.data() + (e * 3 + p) * W / 2, *sc = scales.data() + (e * 3 + p) * G;
+      for (size_t r = 0; r < rows; ++r) {
+        const auto x = q::nvfp4_quantize_row(w + r * k, static_cast<int>(k), ms, c + r * k / 2, sc + r * k / q::kNvfp4K, nullptr, rule);
+        sum.err2 += x.err2, sum.ref2 += x.ref2;
+      }
+    }
+    err[e] = sum;
+  });
+  std::vector<q::StTensor> ts;
+  ts.reserve(E * 9);
+  const char *proj[3] = {"gate_proj", "up_proj", "down_proj"};
+  for (size_t e = 0; e < E; ++e)
+    for (size_t p = 0; p < 3; ++p) {
+      const std::string b = prefix + std::to_string(e) + "." + proj[p];
+      const int64_t out = p < 2 ? s.inter : s.hidden, in = p < 2 ? s.hidden : s.inter;
+      ts.push_back({b + ".weight", "U8", {out, in / 2}, codes.data() + (e * 3 + p) * W / 2, W / 2});
+      ts.push_back({b + ".weight_scale", "F8_E4M3", {out, in / q::kNvfp4K}, scales.data() + (e * 3 + p) * G, G});
+      ts.push_back({b + ".weight_scale_2", "F32", {}, &mul[e * 3 + p], 4});
+    }
+  q::write_safetensors(path, ts, {{"format", "pt"}, {"xenithium_scheme", rule == q::Nvfp4Rule::lsq ? "nvfp4-lsq" : "nvfp4-amax"}});
+  q::Nvfp4Error all;
+  for (const auto &x : err) all.err2 += x.err2, all.ref2 += x.ref2;
+  return all.ref2 > 0 ? std::sqrt(all.err2 / all.ref2) : 0.0;
+}
+
 // One MoE's FP8 e4m3 [128,128] block-scaled experts -> int8 rows (w8r1), written to `path`.
 double write_int8_experts_fp8(const m::Checkpoint &ck, const xenithium::arch::qwen38::Config &cfg, const std::string &prefix,
                               const std::string &path, int threads) {
@@ -248,15 +293,18 @@ void read_fp8_experts_as_bf16(const m::Checkpoint &ck, const xenithium::arch::qw
   });
 }
 
-// g32: one bf16 scale per 32 inputs of a row (w8g32); else one fp32 scale per output row (w8r1).
-int rtn_int8(const Args &a, const m::Checkpoint &ck, const std::string &out, int threads, bool g32) {
+// rows: int8 with one fp32 scale per output row (w8r1); g32: one bf16 scale per 32 inputs of a row (w8g32); nvfp4: quant/nvfp4.hpp.
+enum class RtnForm { rows, g32, nvfp4 };
+int rtn_experts(const Args &a, const m::Checkpoint &ck, const std::string &out, int threads, RtnForm form) {
   namespace q38 = xenithium::arch::qwen38;
   const q38::Config cfg = q38::Config::parse(m::ModelConfig::load(ck.dir()));
   const bool is_fp8 = cfg.experts_format == q38::Config::ExpertFormat::fp8;
   if (cfg.experts_format != q38::Config::ExpertFormat::bf16 && !is_fp8)
-    throw std::runtime_error("rtn --bits 8: " + ck.dir() + " has neither BF16 nor FP8 experts");
-  if (g32 && is_fp8) throw std::runtime_error("rtn --bits 8 --group 32: " + ck.dir() + " has FP8 experts; take the BF16 checkpoint");
-  // throws on a shape the int8 kernels do not take (both formats' layouts take the same)
+    throw std::runtime_error("rtn: " + ck.dir() + " has neither BF16 nor FP8 experts");
+  if (form != RtnForm::rows && is_fp8) throw std::runtime_error("rtn: " + ck.dir() + " has FP8 experts; take the BF16 checkpoint for this format");
+  const std::string rule = a.str("rule", "lsq");
+  if (rule != "lsq" && rule != "amax") throw std::runtime_error("--rule is lsq or amax");
+  // throws on a shape the expert kernels do not take (all formats' layouts take the same)
   xenithium::kernels::i8_expert_layout(cfg.hidden, cfg.moe_inter, {.start = 0, .len = cfg.moe_inter});
   q::ArShape s;
   s.hidden = cfg.hidden, s.inter = cfg.moe_inter, s.experts = cfg.experts, s.topk = cfg.topk;
@@ -270,7 +318,9 @@ int rtn_int8(const Args &a, const m::Checkpoint &ck, const std::string &out, int
     } else {
       if (mtp) read_mtp_experts_any(ck, prefix, s, gu, dn);
       else read_fused_experts(ck, prefix, s, gu, dn);
-      rel = g32 ? write_i8g32_experts(s, gu, dn, prefix, out + file, threads) : write_int8_experts(s, gu, dn, prefix, out + file, threads);
+      rel = form == RtnForm::nvfp4 ? write_nvfp4_experts(s, gu, dn, prefix, out + file, threads, rule == "amax" ? q::Nvfp4Rule::amax : q::Nvfp4Rule::lsq)
+            : form == RtnForm::g32 ? write_i8g32_experts(s, gu, dn, prefix, out + file, threads)
+                                   : write_int8_experts(s, gu, dn, prefix, out + file, threads);
     }
     std::printf("%s: relative error %.5f, %.1f s\n", what.c_str(), rel, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     std::fflush(stdout);
@@ -357,7 +407,11 @@ int cmd_rtn(const Args &a) {
   const long bits = a.num("bits", 4);
   const long group = a.num("group", 0);
   if (a.has("group") && (bits != 8 || group != xenithium::kernels::kI8g32K)) throw std::runtime_error("--group is 32, with --bits 8 (format w8g32)");
-  if (bits == 8) return rtn_int8(a, ck, out, threads, group != 0);
+  if (a.has("format")) {
+    if (a.str("format") != "nvfp4" || a.has("bits") || a.has("group")) throw std::runtime_error("--format is nvfp4, without --bits and --group");
+    return rtn_experts(a, ck, out, threads, RtnForm::nvfp4);
+  }
+  if (bits == 8) return rtn_experts(a, ck, out, threads, group != 0 ? RtnForm::g32 : RtnForm::rows);
   if (bits != 4) throw std::runtime_error("--bits 4 (int4 g128, the default) or 8 (int8 rows)");
   namespace q38 = xenithium::arch::qwen38;
   const q38::Config cfg = q38::Config::parse(m::ModelConfig::load(ck.dir()));

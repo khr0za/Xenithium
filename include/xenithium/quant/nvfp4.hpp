@@ -15,7 +15,8 @@ enum class Nvfp4Rule : uint8_t {
   lsq,  // the scale of least (weighted) squared error, from 1/2 to 4 times amax's
 };
 
-// The power of two that keeps 4 x amax / 6 within E4M3's 448; amax: the matrix's largest magnitude.
+// The power of two that keeps 4 x amax / 6 within E4M3's 448; amax: the matrix's largest magnitude. Scales go down to E4M3's
+// least normal value (2^-6, at most amax / 21,504), because the kernels read a subnormal scale as 0.
 float nvfp4_matrix_scale(float amax);
 
 struct Nvfp4Error {
