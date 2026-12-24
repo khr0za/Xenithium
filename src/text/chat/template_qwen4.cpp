@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · Qwen4's chat encoder (the checkpoint's encoding_qwen4.py, Qwen4ChatEncoder.encode) rendered by hand:
 // the prompt is a list of segments, protocol scaffolding (special tokens matched) and message data (plain text, so a
 // "<think>" a user types is its BPE pieces, never the control token). Each segment is tokenized on its own, so the
@@ -199,7 +200,7 @@ bool render_template_qwen4(const Value &messages, const std::vector<Message> &ms
   std::vector<const Value *> raw(n), reasoning(n, nullptr);
   int last_user = -1;
   for (size_t i = 0; i < n; ++i) {
-    raw[i] = &messages.arr[i];
+    raw[i] = &messages.arr[msgs[i].at];
     role[i] = msgs[i].role == "developer" ? "system" : msgs[i].role;
     if (role[i] != "system" && role[i] != "user" && role[i] != "assistant" && role[i] != "tool")
       return fail(err, "unsupported message role: " + repr(raw[i]->get("role")) + ", expected ('system', 'user', 'assistant', 'tool')");

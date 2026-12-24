@@ -126,7 +126,9 @@ std::optional<std::string> experts_option_conflict(const Config &cfg, const Mode
   if (!cfg.w8_experts()) return prompt_form_conflict(cfg, opt);
   const int cards = opt.expert_spans.cards;
   const bool i8 = cfg.int8_experts();  // its prompt reads also run W8A8 (prefill_moe_a8; the server's XEN_W8_EXPERT_ACT=int8)
-  const std::string fp8 = i8 ? "int8 experts run the W8A16 kernels (prompt reads also W8A8)" : "FP8 experts run the W8A16 kernels only";
+  const std::string fp8 = i8                      ? "int8 experts run the W8A16 kernels (prompt reads also W8A8)"
+                          : cfg.int8g32_experts() ? "int8 experts with group scales (w8g32) run the W8A16 kernels only"
+                                                  : "FP8 experts run the W8A16 kernels only";
   if (!opt.moe_tp) return fp8 + ": they need the expert TP layout (moe_tp), not EP";
   if (cfg.hidden % kernels::kFp8Block)
     return fp8 + ": hidden_size must be whole " + std::to_string(kernels::kFp8Block) + "-column blocks (" + std::to_string(cfg.hidden) + ")";
@@ -180,11 +182,11 @@ bool gdn_w4_takes(const std::string &name, int gdn_w4) {
          ((gdn_w4 & kGdnW4Out) && name.find(".linear_attn.out_proj.weight") != std::string::npos);
 }
 
-// The int8 matrices whose name holds one of `patterns` switched to bf16; returns how many.
+// The int8 matrices (a scale per row or per 32 k) whose name holds one of `patterns` switched to bf16; returns how many.
 int to_bf16(std::vector<model::DenseSpec> &plan, const std::vector<std::string> &patterns) {
   int n = 0;
   for (auto &sp : plan)
-    if (sp.store == model::DenseSpec::Store::i8 && name_matches(sp.name, patterns)) {
+    if ((sp.store == model::DenseSpec::Store::i8 || sp.store == model::DenseSpec::Store::i8g32) && name_matches(sp.name, patterns)) {
       sp.store = model::DenseSpec::Store::bf16;
       ++n;
     }
@@ -193,10 +195,10 @@ int to_bf16(std::vector<model::DenseSpec> &plan, const std::vector<std::string> 
 
 }  // namespace
 
-// The arch's plan stores in_proj_qkv as int8 (DeployParams' default dense bytes); dense_plan_of's overrides, in its
-// order, are the only way it leaves int8.
+// The arch's plan stores in_proj_qkv as int8 rows (DeployParams' default dense bytes and scales); dense_plan_of's
+// overrides, in its order, are the only way it leaves them.
 bool gdn_qkvz_int8(const Config &cfg, const ModelOptions &opt) {
-  if (opt.dense_bytes != 1) return false;
+  if (opt.dense_bytes != 1 || opt.dense_group32) return false;
   for (int l = 0; l < cfg.layers; ++l) {
     if (cfg.full_attention[static_cast<size_t>(l)]) continue;
     const std::string name = std::string(kPrefix) + "layers." + std::to_string(l) + ".linear_attn.in_proj_qkv.weight";
@@ -214,9 +216,12 @@ DensePlan dense_plan_of(const model::Checkpoint &ck, const model::Arch &arch, co
   p.kv_bytes = opt.kv == k::QsaKv::bf16 ? 2 : 1;
   p.kv_v4 = k::qsa_kv_v4(opt.kv);
   p.dense_bytes = opt.dense_bytes;
+  p.dense_group32 = opt.dense_group32;
   DensePlan out{.specs = arch.dense_plan(ck, p)};
   auto &plan = out.specs;
   out.bf16_overrides = to_bf16(plan, opt.bf16_tensors);
+  if (opt.dense_group32 && (opt.dense_bytes != 1 || opt.gdn_w4 || !opt.w4_tensors.empty()))
+    throw std::invalid_argument("qwen38 model: dense_group32 goes with dense_bytes 1 and no int4 GDN projections");
   if (opt.gdn_w4 & (kGdnW4Qkvz | kGdnW4Out))  // GDN projections from the directory's int4 GPTQ tensors (blueshift-bake gdn4-calib)
     for (auto &sp : plan) {
       if ((sp.store != model::DenseSpec::Store::i8 && sp.store != model::DenseSpec::Store::bf16) || !gdn_w4_takes(sp.name, opt.gdn_w4)) continue;
@@ -562,7 +567,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         K.pf.a8.q = static_cast<int8_t *>(dev(pz.a8_q));
         K.pf.a8.s = static_cast<float *>(dev(pz.a8_s));
         K.pf.a8.row = opt.prefill_dense_a8_row;
-        if (!opt.prefill_dense_a8_row) K.pf.hc.a8 = K.pf.a8;  // per row leaves the HC mixer on W8A16
+        if (!opt.prefill_dense_a8_row && !opt.dense_group32) K.pf.hc.a8 = K.pf.a8;  // per row leaves the HC mixer on W8A16 (bf16 weights too)
         K.pf.gdn.a8 = K.pf.a8;
         K.pf.qsa.a8 = K.pf.a8;
         K.pf.ple.a8 = K.pf.a8;
@@ -933,7 +938,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   so.hash = opt.verify_experts;
   // A baked model's prepacked TP blobs (native_blob_dir), when they match this load (two cards' equal halves:
   // prepacked_experts_fit); otherwise the GPTQ tensors are read and packed.
-  if (prepacked_experts_fit(cfg_, opt.moe_tp, ms_.shape.spans)) so.native_dir = native_blob_dir(dir, cfg_.int8_experts()).value_or("");
+  if (prepacked_experts_fit(cfg_, opt.moe_tp, ms_.shape.spans)) so.native_dir = native_blob_dir(dir, cfg_.experts_format).value_or("");
   if (!opt.hot_rank.empty()) so.rank = &opt.hot_rank;
   if (!opt.rank_file.empty()) {  // the ranking recorded by earlier runs places the hot set
     rec_ = std::make_unique<model::RouteRecord>(L, cfg_.experts, opt.rank_file, opt.rank_every_s);

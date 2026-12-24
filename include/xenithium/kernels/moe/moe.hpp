@@ -63,7 +63,7 @@ inline constexpr int kMoeMaskBits = 32;                      // rows per word of
 inline constexpr int kMoeMaskWords = kMoeRows / kMoeMaskBits;  // words of a slot's row mask at the capacity
 
 // The routed experts' weight format (MoeShape::format).
-enum class MoeWeightFormat : uint8_t { w4, fp8, i8 };
+enum class MoeWeightFormat : uint8_t { w4, fp8, i8, i8g32 };
 
 enum class MoeRouteMode : uint8_t { softmax_topk = 0, sigmoid_norm = 1, sqrt_softplus_norm = 2 };  // 0 = the Qwen3-Next route above
 
@@ -113,12 +113,14 @@ struct MoeShape {
   int rows_cap = kStepRows32;
   // How the routed experts' blobs hold their weights: w4 = the int4 blobs above (moe_tp_layout / the EP blob); fp8 = E4M3
   // with 128 x 128 block scales (moe_fp8.hpp: fp8_experts.hpp's TP blobs, W8A16); i8 = signed int8 with one scale per
-  // output row (moe_i8.hpp: i8_experts.hpp's TP blobs, W8A16, and W8A8 in moe_rows when its a8 is set). Both 8-bit
+  // output row (moe_i8.hpp: i8_experts.hpp's TP blobs, W8A16, and W8A8 in moe_rows when its a8 is set); i8g32 = signed
+  // int8 with one bf16 scale per (output row, 32 k) (moe_fp8.hpp: i8g32_experts.hpp's TP blobs, W8A16). The 8-bit
   // formats need tp and none of rot, w4_bias, the CPU path, decode a8 or steps past 64 rows (moe_decode and moe_rows
   // refuse them).
   MoeWeightFormat format = MoeWeightFormat::w4;
   bool fp8() const { return format == MoeWeightFormat::fp8; }
   bool i8() const { return format == MoeWeightFormat::i8; }
+  bool i8g32() const { return format == MoeWeightFormat::i8g32; }  // int8 codes, a bf16 scale per 32 k: the FP8 kernels' other weight form
   bool w8() const { return format != MoeWeightFormat::w4; }  // an 8-bit format: its own routed kernels
   // 8-bit formats, decode: the shared slot's work-groups lead the routed experts' gate_up and down launches (two graph
   // nodes fewer per layer and card). Off = the shared slot by its own two launches (moe.cpp's, as before).

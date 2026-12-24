@@ -230,7 +230,7 @@ The guides are [console.md](docs/console.md) and [launcher.md](docs/launcher.md)
 
 | Endpoint | Method | What it does |
 | :--- | :---: | :--- |
-| `/v1/chat/completions` | `POST` | Chat, streamed or not, with reasoning output and tool calls. Image input for the Qwen models (`XEN_VISION=1`) |
+| `/v1/chat/completions` | `POST` | Chat, streamed or not, with reasoning output and tool calls. Image input for Qwen4, Qwen3.8, Muse and NemoChonk (`XEN_VISION=1`, [guide](docs/images.md)) |
 | `/v1/completions` | `POST` | Text completions |
 | `/v1/responses` | `POST` | Responses, without stored state |
 | `/v1/models` | `GET` | The loaded model |

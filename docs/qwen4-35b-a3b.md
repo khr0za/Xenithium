@@ -61,6 +61,10 @@ What the engine adds for it:
   blueshift-bake assemble --src SRC --out OUT --ple OUT/ple --expert-bits 8
   blueshift-bake pack-native --model OUT --out OUT/native        # experts-LNN.w8r1.tp2: the load reads them as they are
   ```
+
+  `rtn --group 32` with `assemble --expert-group 32` bakes format `w8g32` instead: one bf16 scale per 32 consecutive
+  inputs of a row, 1,671,168 bytes per card and expert at TP2 (15.94 GiB of experts per card), W8A16 only.
+  `assemble --ple src` keeps the source's n-gram table as it is: hard links on the same file system.
 - **A ready-to-run int4 checkpoint** in that layout (AutoRound-tuned W4A16 experts, BF16 trunk, int8 n-gram rows,
   the MTP layer's experts) is published as
   [`Wrapzii/Qwen4-35B-A3B-Abliterated-W4A16-AutoRound`](https://huggingface.co/Wrapzii/Qwen4-35B-A3B-Abliterated-W4A16-AutoRound):

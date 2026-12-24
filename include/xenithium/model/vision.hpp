@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the Qwen3-VL-family vision input on the host: the tower's configuration (config.json `vision_config,
 // preprocessor_config.json) and the image processor that runs before the tower:
 // 1. smart_resize: both sides to multiples of patch x merge (32), the pixel count clamped to [min_pixels, max_pixels]
@@ -16,11 +17,13 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
 #include "xenithium/model/config.hpp"
 #include "xenithium/util/image.hpp"
+#include "xenithium/util/sha256.hpp"
 #include "xenithium/util/uninit_vector.hpp"
 #include "xenithium/util/workers.hpp"
 
@@ -34,6 +37,9 @@ struct VisionConfig {
   std::vector<int> deepstack;  // deepstack_visual_indexes (must be empty: not served)
   int image_token = -1, vision_start = -1, vision_end = -1;
   int video_token = -1;
+  // Special tokens that the processor puts around an image's ids and the chat template does not print (Muse). Empty: the
+  // template prints its own.
+  std::string image_open, image_close;
   // the video processor (video_preprocessor_config.json): pixels over all sampled frames, frames per second
   // sampled, the frame count's bounds
   int64_t video_min_pixels = 4096, video_max_pixels = 25165824;
@@ -71,6 +77,9 @@ bool smart_resize(int height, int width, int factor, int64_t min_pixels, int64_t
 // the thread count).
 // Antialiased bicubic resize of 8-bit RGB.
 void resize_bicubic_u8(const util::Image &in, int out_w, int out_h, util::Image &out, util::Workers &workers = util::media_workers());
+// The same passes with the filter given (Pillow's BICUBIC and LANCZOS).
+enum class ResizeFilter : uint8_t { bicubic, lanczos };
+void resize_u8(const util::Image &in, int out_w, int out_h, ResizeFilter filter, util::Image &out, util::Workers &workers = util::media_workers());
 // Steps 1-4 plus the tables: resize_image then patchify_image. max_pixels > 0 overrides the config's (the server's
 // cap). false + err when the image cannot be processed (aspect ratio).
 bool preprocess(const VisionConfig &vc, const util::Image &img, int64_t max_pixels, VisionInput &out, std::string &err,
@@ -84,11 +93,9 @@ void patchify_image(const VisionConfig &vc, const util::Image &resized, VisionIn
 // patchified with the frames as the two temporal slices; the tables as an image of that size. video = true.
 void preprocess_frames(const VisionConfig &vc, const util::Image &f0, const util::Image &f1, VisionInput &out,
                        util::Workers &workers = util::media_workers());
-// A 64-bit key of the input's grid, kind and patch values (the image store finds a repeated image by it): FNV-1a over
-// each kContentHashChunkBytes of the patches, those digests folded the same way. The chunks are fixed, so the key does
-// not depend on the thread count. Not a defence against crafted collisions.
-inline constexpr size_t kContentHashChunkBytes = size_t{1} << 20;
-[[nodiscard]] uint64_t content_hash(const VisionInput &in, util::Workers &workers = util::media_workers());
+// The image store's key: SHA-256 over the size and the pixels of an image at the tower's size (a video's temporal patch:
+// its two frames), so everything the host does to an image (the pixel cap, the size rule, the filter) counts.
+[[nodiscard]] util::Sha256::Digest content_hash(std::span<const util::Image> frames, util::Workers &workers = util::media_workers());
 
 // Video sampling and sizing (the Qwen3-VL video loader and video processor):
 // frames: n = int(total / fps x min(target_fps, 30)), clamped to [min_frames, min(max_frames, total)], at

@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the catalog's "Queue & connections" settings: the queue and the connections.
 // One entry per setting: the field it fills, its bounds and its description (the help panel and the docs row of
 // docs/server-env.md); the default is the field's initialiser.
@@ -43,7 +44,7 @@ constexpr Setting kEntries[] = {
          "`0`  never\n"
          "\n"
          "Note: a request itself must arrive within 30 s plus a second per 16 KiB of it (HTTP 408 otherwise); its body may be "
-         "64 MiB, 16 MiB on a server without image or video input (HTTP 413). The server keeps "
+         "256 MiB, 16 MiB on a server without image or video input (HTTP 413). The server keeps "
          "as many connections as its descriptor limit allows less 64, one address other than this machine at most half of them."},
     {.key = "XEN_SSE_KEEPALIVE_MS", .flag = "--sse-keepalive-ms", .label = "SSE keep-alive", .group = Group::queue, .kind = Kind::integer, .bounds = {.lo = 0},
      .names = kSseKeepaliveNames, .bind = bind<&serve::Options::sse_keepalive_ms>(), .unit = "ms", .value_hint = "MS", .stub_reads = true,

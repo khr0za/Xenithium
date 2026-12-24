@@ -3139,7 +3139,7 @@ void Model::pf_start(const int32_t *ids, int m, bool head_all, const std::functi
   pf_.rope_rows = false;
   pf_.snap_rope = seqs_[static_cast<size_t>(slot_)].rope_delta;
   pf_delta_before_ = pf_.snap_rope;
-  if (vis_ || tier_limit_.size() > 1) pf_rope_rows(ids, m);  // the rows' M-RoPE, or a tier's delta
+  if ((vis_ && mrope_cfg_) || tier_limit_.size() > 1) pf_rope_rows(ids, m);  // the rows' M-RoPE, or a tier's delta
   if (vis_) {  // the ids for the device (image ids -> pool rows, encoded first)
     vis_ids_.resize(static_cast<size_t>(m));
     vis_->prepare(ids, m, vis_ids_.data());
@@ -3215,13 +3215,19 @@ void Model::qsa_track_from(int slot, int64_t pos) {
 
 void Model::set_vision(VisionStore *store) {
   if (!store) return;
-  if (!mrope_cfg_) throw std::invalid_argument("qwen35 model: image input needs the interleaved M-RoPE config (mrope_section)");
+  if (!mrope_cfg_ && !cfg_.muse) throw std::invalid_argument("qwen35 model: image input needs the interleaved M-RoPE config (mrope_section)");
   if (opt_.prefill_slices || opt_.prefill_attn_slices) throw std::invalid_argument("qwen35 model: image input runs the many-row prefill only");
   if (store->vocab() != cfg_.vocab) throw std::invalid_argument("qwen35 model: the image store's vocabulary differs");
   if (store->cards() < static_cast<int>(cards_.size()))
     throw std::invalid_argument("qwen35 model: the image store holds rows on " + std::to_string(store->cards()) + " cards, the model gathers on " +
                                 std::to_string(cards_.size()));
   vis_ = store;
+  if (cfg_.muse) {  // an image row has its place in the sequence, as a text row: only the embedding gather changes
+    std::vector<const bf16 *> pools;
+    for (size_t c = 0; c < cards_.size(); ++c) pools.push_back(static_cast<const bf16 *>(store->pool(static_cast<int>(c))));
+    head_->set_ext(pools, static_cast<int32_t>(cfg_.vocab));
+    return;
+  }
   for (int i = 0; i < 3; ++i) mrope_.sec[i] = cfg_.mrope_section[static_cast<size_t>(i)];
   if (trained_qsa3_) trained_qsa3_->set_mrope(mrope_.axis_mask(1), mrope_.axis_mask(2));  // the selector's rope follows the rows' (t, h, w)
   std::vector<const bf16 *> pools;

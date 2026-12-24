@@ -1927,6 +1927,11 @@ bool pf_dense_pairable(int m, const DenseWeights &w0, const DenseWeights &w1, bo
 
 sycl::event pf_dense_pair(sycl::queue &q, int m, const DenseWeights &w0, const bf16 *a0, int lda0, const PfOut &out0, const DenseWeights &w1,
                           const bf16 *a1, int lda1, const PfOut &out1, bool pair, const PfRowQuant *rq, const PfA8 *a8_0, const PfA8 *a8_1) {
+  if (w0.kind == DenseKind::i8g32 || w1.kind == DenseKind::i8g32) {  // no pair body: each its own call
+    if (rq) throw std::invalid_argument("pf_dense_pair: i8g32 weights take no row quantiser");
+    pf_dense(q, m, w0, a0, lda0, out0, a8_0);
+    return pf_dense(q, m, w1, a1, lda1, out1, a8_1);
+  }
   Args A[2] = {base(m, w0, a0, lda0, a8_0), base(m, w1, a1, lda1, a8_1)};
   const PfOut *o[2] = {&out0, &out1};
   const DenseWeights *w[2] = {&w0, &w1};

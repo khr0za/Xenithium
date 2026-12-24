@@ -184,14 +184,14 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_TOOL_PARSE_LOG", .label = "Tool call parse log", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
      .delivery = Delivery::environment, .hidden = true,
      .brief = "Diagnostic for tool calls: one `TOOL_PARSE_MISS` log line per finished reply of a request with tools that returned no call although its "
-         "text looks like one, and one `TOOL_PARSE_RECOVERED` line when a call was read from a malformed form. Each line names the reason and "
-         "carries the last 600 bytes of the generated text.\n"
+         "text looks like one, and one `TOOL_PARSE_RECOVERED` line when a call was read from a malformed form. Each line has the reason "
+         "and the length of the reply, and no text of it.\n"
          "\n"
-         "Takes: nothing measurable. The log holds part of the replies.",
+         "Takes: nothing measurable.",
      .docs = "Diagnostic for tool calls: one `TOOL_PARSE_MISS` log line per finished reply of a request with tools that returned no call although its "
         "text looks like one (`<tool_call>`, `<function=` or `<parameter=` in it, call markup the parser saw, or an answer that ends on `:` at a "
-        "stop), and one `TOOL_PARSE_RECOVERED` line when a call was read from a malformed form. Each line names the reason and carries the last "
-        "600 bytes of the generated text.<br><br>Takes: nothing measurable. The log holds part of the replies."},
+        "stop), and one `TOOL_PARSE_RECOVERED` line when a call was read from a malformed form. Each line has the reason and the length "
+        "of the reply, and no text of it.<br><br>Takes: nothing measurable."},
     {.key = "XEN_PC_LCP_LOG", .label = "Prefix cache placement log", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
      .delivery = Delivery::environment, .hidden = true,
      .brief = "Diagnostic for the prefix cache: one log line per request placement with every slot's common prefix with the prompt and its snapshots. "

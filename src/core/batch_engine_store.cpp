@@ -38,6 +38,7 @@ void BatchEngine::store_open() {
   c.disk_gib = cfg_.kv_store_disk_gib;
   c.ram_gib = cfg_.kv_store_ram_gib;
   c.days = cfg_.kv_store_days;
+  c.agent_days = cfg_.kv_store_agent_days;
   c.model = cfg_.model.name;
   c.layout = cfg_.kv_store_layout + "\n" + store_shape_.layout + "\nstrict " + std::to_string(int(m_.prefix_strict())) + "\nalign " +
              std::to_string(m_.snap_align()) + "\nlive " + std::to_string(int(cfg_.prefix_live)) + "\n";
@@ -55,15 +56,25 @@ void BatchEngine::store_open() {
                static_cast<double>(sum(store_shape_.page_bytes)) / kKvPageTokens / 1024, static_cast<double>(sum(store_shape_.state_bytes)) / 1048576);
 }
 
-void BatchEngine::store_prepare(Submit &s) {
-  store_->refresh();
-  const auto media = std::find_if(s.prompt.begin(), s.prompt.end(), [V = m_.vocab()](int32_t t) { return t >= V; });
-  s.store_end = media == s.prompt.end() ? std::numeric_limits<int64_t>::max() : media - s.prompt.begin();
-  s.chain = std::make_unique<KvChain>();
-  s.chain->extend(s.prompt, media - s.prompt.begin());
+const std::vector<int32_t> &BatchEngine::store_names(const std::vector<int32_t> &tokens, std::vector<int32_t> &buf) const {
+  if (std::none_of(tokens.begin(), tokens.end(), [V = m_.vocab()](int32_t t) { return t >= V; })) return tokens;
+  buf.resize(tokens.size());
+  return m_.content_ids(tokens.data(), static_cast<int64_t>(tokens.size()), buf.data()) ? buf : tokens;
 }
 
-int64_t BatchEngine::store_blocks(Req &r, const std::vector<int32_t> &T, int64_t end) {
+void BatchEngine::store_prepare(Submit &s) {
+  store_->refresh();
+  std::vector<int32_t> buf;
+  const std::vector<int32_t> &T = store_names(s.prompt, buf);
+  const auto media = std::find_if(T.begin(), T.end(), [V = m_.vocab()](int32_t t) { return t >= V; });
+  s.store_end = media == T.end() ? std::numeric_limits<int64_t>::max() : media - T.begin();
+  s.chain = std::make_unique<KvChain>();
+  s.chain->extend(T, media - T.begin());
+}
+
+int64_t BatchEngine::store_blocks(Req &r, const std::vector<int32_t> &tokens, int64_t end) {
+  std::vector<int32_t> buf;
+  const std::vector<int32_t> &T = store_names(tokens, buf);
   const bool strict = m_.prefix_strict();
   const int cards = static_cast<int>(store_shape_.page_bytes.size());
   const size_t bytes = sum(store_shape_.page_bytes) * kBlockPages;
@@ -84,7 +95,7 @@ int64_t BatchEngine::store_blocks(Req &r, const std::vector<int32_t> &T, int64_t
           to += store_shape_.page_bytes[c] * kBlockPages;
         }
       };
-      if (!store_->save(r.slot, key, bytes, std::move(fill))) break;  // the disk is behind: again after the next call
+      if (!store_->save(r.slot, key, bytes, std::move(fill), r.params.agent)) break;  // the disk is behind or full: again after the next call
     }
     r.stored_to = e;
   }
@@ -94,8 +105,10 @@ int64_t BatchEngine::store_blocks(Req &r, const std::vector<int32_t> &T, int64_t
 void BatchEngine::store_commit(Req &r) {
   if (!store_ || !r.chain || r.slot < 0) return;
   // the sequence: the submitted prompt and every emitted token, or the prompt it was still reading
-  std::vector<int32_t> T(r.prompt.begin(), r.prompt.begin() + static_cast<std::ptrdiff_t>(r.prefilled == r.prompt.size() ? r.prompt_len : r.prompt.size()));
-  if (r.prefilled == r.prompt.size()) T.insert(T.end(), r.out.begin(), r.out.end());
+  std::vector<int32_t> seq(r.prompt.begin(), r.prompt.begin() + static_cast<std::ptrdiff_t>(r.prefilled == r.prompt.size() ? r.prompt_len : r.prompt.size()));
+  if (r.prefilled == r.prompt.size()) seq.insert(seq.end(), r.out.begin(), r.out.end());
+  std::vector<int32_t> buf;
+  const std::vector<int32_t> &T = store_names(seq, buf);
   const bool strict = m_.prefix_strict();
   if (r.forget) {  // its blocks went out while it read its prompt
     std::vector<KvKey> mine;
@@ -117,6 +130,7 @@ void BatchEngine::store_commit(Req &r) {
   std::erase_if(from, [&](const Snap *s) { return s->pos / kKvBlockTokens * kKvBlockTokens > have; });
   KvStore::Commit m;
   m.session = r.params.session_id;
+  m.agent = r.params.agent;
   m.tokens = static_cast<int64_t>(T.size());
   m.tier = r.tier;
   m.next_matters = strict;
@@ -152,7 +166,7 @@ void BatchEngine::store_commit(Req &r) {
         if (tail > 0) m_.store_read(static_cast<int>(c), runs[c], to);
         to += static_cast<size_t>(tail) * store_shape_.page_bytes[c];
       }
-    });
+    }, r.params.agent);
   }
 }
 
@@ -160,7 +174,9 @@ void BatchEngine::store_settle(int slot) {
   if (store_) store_->settle(m_.kv_fork_shares() ? -1 : slot);  // shared pages: another slot's copies may read them
 }
 
-std::optional<KvHit> BatchEngine::store_find(const std::vector<int32_t> &T, const KvChain &chain, int tier, int64_t more_than) const {
+std::optional<KvHit> BatchEngine::store_find(const std::vector<int32_t> &tokens, const KvChain &chain, int tier, int64_t more_than) const {
+  std::vector<int32_t> buf;
+  const std::vector<int32_t> &T = store_names(tokens, buf);
   const int64_t TN = static_cast<int64_t>(T.size()), al = std::max(1, m_.snap_align()), chunk = std::max(1, m_.prefill_chunk());
   // the rules of pc_find for a snapshot
   return store_->find(chain, T, tier, m_.prefix_strict(), [&](const KvState &s) {
@@ -302,6 +318,7 @@ std::vector<SessionInfo> BatchEngine::sessions() const {
     }
     it->level = CacheSource::cards;
     it->tokens = std::max(it->tokens, c.tokens);
+    it->agent = it->agent && c.agent;
     if (c.last_used_at_ms > it->last_used_at_ms) it->expires_at_ms += c.last_used_at_ms - it->last_used_at_ms, it->last_used_at_ms = c.last_used_at_ms;
   }
   std::stable_sort(v.begin(), v.end(), [](const SessionInfo &a, const SessionInfo &b) { return a.last_used_at_ms > b.last_used_at_ms; });

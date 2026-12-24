@@ -194,6 +194,10 @@ class StepModel {
   virtual void note_prompt(int,int64_t,int64_t) {}  // slot, input length, logical restored length
   // The slot continues a cached prefix: its n prompt tokens, which no prefill call gets. For a drafter's token history.
   virtual void note_restored(int slot, const int32_t *tokens, int64_t n) { (void)slot, (void)tokens, (void)n; }
+  // The KV store's names for tokens that hold image ids: out[i] = tokens[i] below vocab(), else a negative id made from
+  // the image's content and the place in it, the same in every server process. false = the model has no such names: the
+  // store then keeps a prompt up to its first image. Any thread.
+  virtual bool content_ids(const int32_t *tokens, int64_t n, int32_t *out) const { return (void)tokens, (void)n, (void)out, false; }
   // n prompt tokens (1..prefill_chunk) on the slot after what it holds; then prefill_pick /
   // prefill_logits read the row of the last of them. next: the prompt token after these n (-1 =
   // they end the prompt); a drafter needs it for the call's last row.
@@ -616,7 +620,7 @@ struct BatchConfig {
   int32_t kv_admit_reply = 8192;
   // The KV store (core/kv_store.hpp): its folder (empty = off), limits and the settings' part of the layout.
   std::string kv_store_dir;
-  double kv_store_disk_gib = 800, kv_store_ram_gib = 64, kv_store_days = 14;
+  double kv_store_disk_gib = 800, kv_store_ram_gib = 64, kv_store_days = 14, kv_store_agent_days = 2;
   std::string kv_store_layout;
   // The draft depth of a speculative step chosen from the running requests' acceptance
   // (per request: an average of each draft position's acceptance given the ones before it, over its recent steps) and the
@@ -803,7 +807,7 @@ class BatchEngine final : public Engine {
     uint64_t hold_id = 0;
     int64_t hold_len = -1;
     std::unique_ptr<KvChain> chain;  // the KV store's page hashes of the prompt (null: no store)
-    int64_t store_end = 0;  // the prompt's first image position: nothing past it is stored
+    int64_t store_end = 0;  // nothing past it is stored: the prompt's first image of a model without content_ids
     bool forget = false;    // its session was deleted
   };
   struct Req {
@@ -1020,6 +1024,7 @@ class BatchEngine final : public Engine {
     int tier = -1;  // the YaRN tier of its sequence (a prefix is reused in that tier only)
     int64_t pend = -1;  // parked: its last prompt's length (prefix_slot_reserve; -1: none)
     std::string session;  // parked: its last request's session_id
+    bool agent = false;   // and session_class
     int64_t last_used_ms = 0;  // parked: Unix ms
   };
   const Req *busy(int slot) const;  // the active request on the slot (null: free)
@@ -1050,6 +1055,8 @@ class BatchEngine final : public Engine {
   double lend_park_wait_s() const;  // seconds until the next park timeout (< 0: none pending)
   // ---- the KV store (batch_engine_store.cpp) ----
   void store_open();
+  // The tokens as the store names them, in buf when they hold image ids of a model with content_ids.
+  const std::vector<int32_t> &store_names(const std::vector<int32_t> &tokens, std::vector<int32_t> &buf) const;
   void store_prepare(Submit &s);  // submitting thread: the prompt's keys, the chats other servers wrote
   int64_t store_blocks(Req &r, const std::vector<int32_t> &tokens, int64_t end);  // queues the whole blocks below end; the position reached
   void store_commit(Req &r);      // its chat's record and states: an answer ended or the slot is given up

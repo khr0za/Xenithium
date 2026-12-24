@@ -1,3 +1,4 @@
+// Changed by khr0za: Muse's sizes, and content keys over whole pictures.
 // Gate for the vision input's host side (xenithium/model/vision.hpp): smart_resize, the uint8 antialiased bicubic
 // resize against the reference image processor's output pixels (tests/data/vision/pp.json + <image>.<cap>.u8: its
 // pixel_values mapped back to 8-bit, exact), the normalisation + patch layout, the position / rotary tables, the same
@@ -9,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "xenithium/arch/muse_glimmer/vision.hpp"
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/model/vision.hpp"
 #include "xenithium/util/json.hpp"
@@ -221,7 +223,11 @@ void threads_cases() {
     const bool same = a.gh == b.gh && a.gw == b.gw && a.patches == b.patches && a.pos_idx == b.pos_idx && a.pos_w == b.pos_w &&
                       a.rope_cos == b.rope_cos && a.rope_sin == b.rope_sin;
     CHECK(same, "%s (%dx%d patches): 8 threads differ from 1", c.what, a.gh, a.gw);
-    CHECK(m::content_hash(a, one) == m::content_hash(b, several), "%s: the content key depends on the thread count", c.what);
+    u::Image scaled[2];
+    CHECK(m::resize_image(vc, im, c.cap, scaled[0], err, one), "%s: %s", c.what, err.c_str());
+    const std::span<const u::Image> first(scaled, 1);
+    const auto key = m::content_hash(first, one);
+    CHECK(key == m::content_hash(first, several), "%s: the content key depends on the thread count", c.what);
     // the angles by the per-patch formula, merge order
     const int hd = vc.head_dim(), nf = hd / 4, M = vc.merge;
     std::vector<float> inv(static_cast<size_t>(nf));
@@ -239,20 +245,37 @@ void threads_cases() {
                             a.rope_sin[o + nf + f] != std::sin(ac);
             }
     CHECK(bad_angles == 0, "%s: %zu angles differ from the per-patch formula", c.what, bad_angles);
-    m::VisionInput changed = a;
-    changed.patches.back() ^= 1;
-    CHECK(m::content_hash(changed) != m::content_hash(a), "%s: a changed last value keeps the content key", c.what);
-    changed = a;
-    changed.video = true;
-    CHECK(m::content_hash(changed) != m::content_hash(a), "%s: a video patch shares an image's content key", c.what);
+    u::Image other;  // the same picture below another size limit: other rows, so another key (a stored chat must not take them)
+    CHECK(m::resize_image(vc, im, 131072, other, err, one) && m::content_hash({&other, 1}) != key, "%s: two size limits share a content key", c.what);
+    scaled[1] = scaled[0];
+    CHECK(m::content_hash(scaled) != key, "%s: a video's two frames share an image's content key", c.what);
+    scaled[0].rgb[scaled[0].rgb.size() - 1] ^= 1;
+    CHECK(m::content_hash(first) != key, "%s: a changed last value keeps the content key", c.what);
     std::printf("  %-20s %dx%d -> %dx%d patches: 1 thread == 8 threads\n", c.what, c.w, c.h, a.gh, a.gw);
   }
+}
+
+// Muse Glimmer 1.5: the sizes of Transformers' image processor (28-pixel cells, 1,337 tokens), and its patch order.
+void muse_cases() {
+  namespace mg = xenithium::arch::muse_glimmer;
+  struct Size {
+    int w, h, want_w, want_h;
+  };
+  for (const Size z : {Size{1280, 800, 1260, 784}, {1600, 1064, 1232, 812}, {1000, 700, 1008, 700}, {2560, 1080, 1568, 644}, {780, 1688, 700, 1484}}) {
+    int h = 0, w = 0;
+    mg::smart_resize(z.h, z.w, 28, 1337, h, w);
+    CHECK(w == z.want_w && h == z.want_h, "muse %dx%d -> %dx%d, the reference has %dx%d", z.w, z.h, w, h, z.want_w, z.want_h);
+  }
+  const mg::PatchOrder o = mg::patch_order(40, 70, 32);  // windows of 32x32, 32x32, 32x6, 8x32, 8x32, 8x6
+  CHECK((o.windows == std::vector<int32_t>{0, 1024, 2048, 2240, 2496, 2752, 2800}), "muse: %zu window marks", o.windows.size());
+  CHECK(o.source[32] == 70 && o.source[1024] == 32 && o.slot[70] == 32, "muse: a window's rows follow each other");
 }
 
 }  // namespace
 
 int main(int argc, char **argv) {
   resize_cases();
+  muse_cases();
   threads_cases();
   const std::string data = XENITHIUM_SOURCE_DIR "/tests/data/vision";
   golden_cases(data, data, "pp.json");

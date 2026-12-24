@@ -1010,7 +1010,7 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
                    int parity, bf16 *out, bool a8, bool fuse) {
   if (!s.tp) throw std::invalid_argument("moe_rows: expert TP layout only");
   if (s.w8() && (s.rot || s.w4_bias || (a8 && !s.i8())))
-    throw std::invalid_argument("moe_rows: FP8 / int8 experts: no rotation, no w4_bias; a8 (int8 activations) with int8 experts only (moe_i8.hpp)");
+    throw std::invalid_argument("moe_rows: FP8 / int8 experts: no rotation, no w4_bias; a8 (int8 activations) with one-scale-per-row int8 experts only (moe_i8.hpp)");
   if (s.shared_split) throw std::invalid_argument("moe_rows: MoeShape::shared_split is not implemented (moe_rows_picks has it)");
   if (s.experts > kGroupItems || s.experts > 32 * kLanes || s.topk > kMoeMaxTopk || s.topk > kLanes) throw std::invalid_argument("moe_rows: experts / topk");
   if (s.hidden % kCombineCols || s.shared_inter % kW) throw std::invalid_argument("moe_rows: shape");
@@ -1114,7 +1114,7 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
       else quant_rows<kHalf>(q, m * s.topk, s.inter_local(), sc.h, sc.hq, sc.hs);
       ev.down = down8(q, s, max_segs, ws, sc);
     }
-  } else if (s.fp8()) {
+  } else if (s.fp8() || s.i8g32()) {
     if (sc.blk && sc.blk_n && moe_rows_fp8_blk_shape(s)) {  // a work-group per block of the list (moe_rows_fp8_blk.cpp)
       const int max_blks = moe_rows_max_blks(s, m);
       ev.gate_up = moe_rows_fp8_gate_up_blk(q, s, max_blks, x, ws, sc);

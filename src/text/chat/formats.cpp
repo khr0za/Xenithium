@@ -8,6 +8,7 @@
 #include "xenithium/text/chat_formats.hpp"
 
 #include <algorithm>
+#include <optional>
 #include <utility>
 
 #include "chat_internal.hpp"
@@ -166,8 +167,17 @@ class MistralV15OutputParser final : public text::OutputParser {
 
   void feed(std::string_view text, std::vector<text::Delta> &out) override {
     out_ = &out;
+    if (by_tokens_) return on_text(text);
     buf_.append(text);
     drain(false);
+  }
+  bool by_tokens(std::span<const std::string> tokens) override {
+    return by_tokens_ = has_all(tokens, {"[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]"});
+  }
+  void mark(std::string_view literal, std::vector<text::Delta> &out) override {
+    out_ = &out;
+    for (const auto &sp : kTags)
+      if (literal == sp.lit) return on_tag(sp.tag);
   }
   void finish(std::vector<text::Delta> &out) override {
     out_ = &out;
@@ -375,6 +385,7 @@ class MistralV15OutputParser final : public text::OutputParser {
   }
 
   const bool tools_, suppress_;
+  bool by_tokens_ = false;
   const Value *schemas_;
   std::vector<text::Delta> *out_ = nullptr;
   std::string buf_, name_, args_, held_;
@@ -403,6 +414,20 @@ class MistralV15Chat final : public text::ChatFormat {
     return true;
   }
 
+  // The user's or the tool's content as mistral-common joins it: runs of text and, without a value, images. An empty line stands
+  // between the texts of two messages, nothing between the texts of one.
+  using Pieces = std::vector<std::optional<std::string>>;
+  static void add_pieces(const Message &m, Pieces &out) {
+    bool gap = !out.empty() && out.back();
+    for (size_t k = 0; k < m.parts.size(); ++k) {
+      if (k < m.image.size() && m.image[k]) out.emplace_back(std::nullopt);
+      else if (m.parts[k].empty()) continue;
+      else if (out.empty() || !out.back()) out.emplace_back(m.parts[k]);
+      else (*out.back() += gap ? "\n\n" : "") += m.parts[k];
+      gap = false;
+    }
+  }
+
  public:
   bool segmented() const override { return true; }
   bool render_segments(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::vector<text::PromptSegment> &out,
@@ -427,6 +452,9 @@ class MistralV15Chat final : public text::ChatFormat {
     }
     bool first_user = true;
     std::vector<std::string> call_ids;  // of the last assistant message
+    auto push_pieces = [&](Pieces &ps) {
+      for (auto &p : ps) p ? push_data(std::move(*p)) : push_sp("[IMG]");
+    };
     for (size_t i = 0, end; i < msgs.size(); i = end) {
       const Message &m = msgs[i];
       end = i + 1;
@@ -454,9 +482,11 @@ class MistralV15Chat final : public text::ChatFormat {
           push_sp("[/MODEL_SETTINGS]");
           first_user = false;
         }
-        for (size_t k = i; k < end; ++k) add_text(msgs[k]);
+        Pieces ps;
+        for (size_t k = i; k < end; ++k) add_pieces(msgs[k], ps);
+        if (ps.size() == 2 && !ps[1]) std::swap(ps[0], ps[1]);  // one text and then one image: the image goes first
         push_sp("[INST]");
-        push_data(std::move(text));
+        push_pieces(ps);
         push_sp("[/INST]");
       } else if (m.role == "assistant") {
         for (size_t k = i; k < end; ++k) {
@@ -484,10 +514,14 @@ class MistralV15Chat final : public text::ChatFormat {
         auto at = [&](const Message &x) {
           return std::ranges::find_if(call_ids, [&](const std::string &id) { return x.tool_call_id && x.tool_call_id->is_string() && x.tool_call_id->str == id; });
         };
-        std::ranges::stable_sort(msgs.begin() + static_cast<std::ptrdiff_t>(i), msgs.begin() + static_cast<std::ptrdiff_t>(end), {}, at);
+        const auto first = msgs.begin() + static_cast<std::ptrdiff_t>(i), last = msgs.begin() + static_cast<std::ptrdiff_t>(end);
+        // Results with images stay in the request's order: the server gives its images to the placeholders in that order.
+        if (std::none_of(first, last, [](const Message &x) { return !x.image.empty(); })) std::ranges::stable_sort(first, last, {}, at);
         for (size_t k = i; k < end; ++k) {
+          Pieces ps;
+          add_pieces(msgs[k], ps);
           push_sp("[TOOL_RESULTS]");
-          push_data(msgs[k].content());
+          push_pieces(ps);
           push_sp("[/TOOL_RESULTS]");
         }
       }

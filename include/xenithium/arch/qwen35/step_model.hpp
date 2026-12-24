@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "xenithium/arch/common/vision.hpp"
 #include "xenithium/arch/qwen35/model.hpp"
 #include "xenithium/core/batch_engine.hpp"
 
@@ -28,6 +29,11 @@ class StepModelAdapter final : public core::StepModel {
   int slots() const override { return m_.slots(); }
   int64_t capacity() const override { return m_.capacity(); }
   int64_t vocab() const override { return m_.config().vocab; }
+  bool content_ids(const int32_t *tokens, int64_t n, int32_t *out) const override {
+    if (!m_.vision()) return false;
+    m_.vision()->content_ids(tokens, static_cast<int>(n), out);
+    return true;
+  }
   // rows one decode step carries in all (the engine sizes speculative segments by it)
   int max_rows() const override { return m_.step_rows(); }  // llama / flint: 8
   int seg_rows_max() const override { return m_.seg_rows_max(); }

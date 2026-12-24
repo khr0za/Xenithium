@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the vision encoder's ops (the Qwen3-VL family's ViT: 27 pre-norm blocks of bidirectional attention +
 // gelu-tanh MLP over an image's patches, then a 2 x 2 patch merger into the language model's hidden size).
 //
@@ -16,6 +17,14 @@
 //                 IEEE; each row's 16 lanes sum the columns c = lane + 16 j in order, then lane 0 the 16 partials in order
 //                 (width 1,152, the tower's, with 16-byte aligned x, y, gamma, beta moves by sub-group block
 //                 messages; any other the same sums by per-lane loads)
+//   What the towers keep out of bf16 (Qwen4's image rows were 3% off an fp32 tower's, which alone moved its answers by
+//   0.007 to 0.041 nats per token; the share of each rounding alone, in an fp32 tower, in brackets):
+//     - the state the blocks add to: vit_layer_norm takes fp32 x, vit_linear with fp32_out adds to it;
+//     - the pixels (1.3% on a photo): vit_pixels turns the normalised bf16 values back to 0 .. 255, which bf16 holds
+//       exactly; vit_embed_add then applies x = x scale + shift + position with shift = bias - the weights' row sums;
+//     - q, k, v before the rope (1.5%): vit_rope from an fp32 projection rounds once, after the rotation;
+//     - the keys' common part (2.0% -> 1.1%): a vector taken off every key adds the same to all of a query's scores, so
+//       the softmax does not change, and the smaller keys and scores round finer (vit_key_centre).
 // oneDNN (vit_onednn.cpp, the XL library beside the dnnl link; not bit-exact against a host loop: the gate is the
 // whole tower against golden outputs, tests/test_vision.cpp):
 //   vit_linear:     out = bf16(act(a . w^T + bias) [+ res]): bf16 inputs, fp32 accumulation and post-ops, one rounding
@@ -74,7 +83,20 @@ struct VitRows {
 sycl::event vit_pos_add(sycl::queue &q, int n, int hidden, const vit_bf16 *table, const int32_t *idx, const vit_bf16 *w, vit_bf16 *x);
 sycl::event vit_rope(sycl::queue &q, int n, int heads, int hd, const float *cs, const float *sn, VitRows<const vit_bf16> qkv, VitRows<vit_bf16> q_out,
                      VitRows<vit_bf16> kv_out);
+// patches[i] = the pixel 0 .. 255 of the normalised value (p - 127.5) / 127.5 it holds (mean and std 0.5).
+sycl::event vit_pixels(sycl::queue &q, size_t count, vit_bf16 *patches);
+// x[p][h] = x[p][h] scale + shift[h] + sum over 4 taps of table[idx[p][k]][h] w[p][k], in fp32
+sycl::event vit_embed_add(sycl::queue &q, int n, int hidden, float scale, const float *shift, const vit_bf16 *table, const int32_t *idx, const vit_bf16 *w, float *x);
+sycl::event vit_embed_add(sycl::queue &q, int n, int hidden, float scale, const float *shift, const vit_bf16 *table, const int32_t *idx, const float *w, float *x);
+// centre [heads][hd]: the mean rotated key of kCentreRows rows spread over the n (any vector would do, vit_rope's note).
+sycl::event vit_key_centre(sycl::queue &q, int n, int heads, int hd, const float *cs, const float *sn, const float *qkv, int row_words, float *centre);
+// vit_rope from fp32 rows [n][3][heads][hd] (row stride row_words), each output rounded once; centre (null: none) is
+// taken off every key. Every key of an attention needs the same centre.
+sycl::event vit_rope(sycl::queue &q, int n, int heads, int hd, const float *cs, const float *sn, const float *qkv, int row_words, const float *centre,
+                     VitRows<vit_bf16> q_out, VitRows<vit_bf16> kv_out);
 sycl::event vit_layer_norm(sycl::queue &q, int m, int n, const vit_bf16 *x, const float *gamma, const float *beta, float eps, vit_bf16 *y);
+sycl::event vit_layer_norm(sycl::queue &q, int m, int n, const float *x, const float *gamma, const float *beta, float eps, vit_bf16 *y);
+sycl::event vit_layer_norm(sycl::queue &q, int m, int n, const float *x, const float *gamma, const float *beta, float eps, float *y);
 
 enum class VitAct : int { none = 0, gelu_tanh = 1, gelu_erf = 2 };
 
@@ -85,11 +107,13 @@ struct VitLinearShape {
   int lda = 0, ldo = 0;
   VitAct act = VitAct::none;
   bool bias = false, residual = false;  // whether the call passes a bias / a residual
+  bool fp32_out = false;                // out and res are fp32: the call takes float pointers
 };
 
 // m rows of `s`; bias and res non-null exactly where s says (refused by name otherwise).
 sycl::event vit_linear(sycl::queue &q, int m, const VitLinearShape &s, const vit_bf16 *a, const vit_bf16 *w, const vit_bf16 *bias, const vit_bf16 *res,
                        vit_bf16 *out);
+sycl::event vit_linear(sycl::queue &q, int m, const VitLinearShape &s, const vit_bf16 *a, const vit_bf16 *w, const vit_bf16 *bias, const float *res, float *out);
 
 // Makes vit_linear's later calls of `shapes` on q's card, at any rows 1 .. max_rows, build no GPU kernel: oneDNN keeps
 // the kernels it generates, and one kernel serves a range of row counts, so building (and dropping) each shape's
@@ -98,7 +122,8 @@ sycl::event vit_linear(sycl::queue &q, int m, const VitLinearShape &s, const vit
 // the calls' bits do not change. Returns the host ms; not counted in vit_build_totals. Any thread: the cards'
 // queues can prepare at once (the generation runs on the host, one card's alone took ~0.9 s for 12,288 rows).
 double vit_linear_prepare(sycl::queue &q, std::span<const VitLinearShape> shapes, int max_rows);
-sycl::event vit_attention(sycl::queue &q, int seq, int heads, int hd, VitRows<const vit_bf16> qr, VitRows<const vit_bf16> kvr, const float *scale, vit_bf16 *o);
+// `rows` query rows (qr) over the `seq` tokens of kvr.
+sycl::event vit_attention(sycl::queue &q, int rows, int seq, int heads, int hd, VitRows<const vit_bf16> qr, VitRows<const vit_bf16> kvr, const float *scale, vit_bf16 *o);
 
 // Whether vit_attention_xmx is built for a tower's heads; it refuses the others by name (vit_attention takes any).
 [[nodiscard]] bool vit_attention_xmx_takes(int heads, int hd);

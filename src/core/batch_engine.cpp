@@ -614,10 +614,10 @@ void BatchEngine::publish_slots() {
   const auto unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
   for (const auto &r : active_)
     if (!r->params.session_id.empty() && !r->forget)
-      sessions_pub_.push_back({.id = r->params.session_id, .tokens = r->pos, .level = CacheSource::cards, .branches = 1, .last_used_at_ms = unix_ms});
+      sessions_pub_.push_back({.id = r->params.session_id, .tokens = r->pos, .level = CacheSource::cards, .branches = 1, .agent = r->params.agent, .last_used_at_ms = unix_ms});
   for (int slot : free_slots_)
     if (const SlotCache &c = pc_[static_cast<size_t>(slot)]; !c.session.empty() && !c.hist.empty())
-      sessions_pub_.push_back({.id = c.session, .tokens = static_cast<int64_t>(c.hist.size()), .level = CacheSource::cards, .branches = 1, .last_used_at_ms = c.last_used_ms});
+      sessions_pub_.push_back({.id = c.session, .tokens = static_cast<int64_t>(c.hist.size()), .level = CacheSource::cards, .branches = 1, .agent = c.agent, .last_used_at_ms = c.last_used_ms});
 }
 
 double BatchEngine::warm_up(const std::vector<std::vector<WarmRequest>> &waves) {
@@ -2761,7 +2761,7 @@ int64_t BatchEngine::pc_cut(const Req &r) const {
   const int64_t al = std::max(1, m_.snap_align()), TN = static_cast<int64_t>(r.prompt.size());
   const bool unmarked = r.params.prefix_mark < 0 && r.cached == 0 && TN <= m_.prefill_chunk() && m_.snap_unmarked();
   const int64_t mark = unmarked ? TN : r.params.prefix_mark;
-  if (mark < 0 || mark < cfg_.prefix_mark_min) return -1;
+  if (mark < 0 || mark < cfg_.prefix_mark_min || (al == 1 && mark >= TN)) return -1;  // (al 1: the last call's end is a snapshot)
   const int64_t mk = std::min<int64_t>(mark, TN - 1);
   const int64_t a = std::min<int64_t>(mark / al * al, (TN - al) / al * al);
   // prefix_mark_last: the mark's aligned position when it is the cold run's last call start (a call ends there anyway)
@@ -2869,6 +2869,7 @@ void BatchEngine::pc_park(Req &r, Finish f) {
     return;
   }
   c.session = r.params.session_id;
+  c.agent = r.params.agent;
   c.last_used_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
   c.hist.clear();
   c.pend = static_cast<int64_t>(r.prefilled == r.prompt.size() ? r.prompt_len : r.prefilled);
@@ -4414,6 +4415,7 @@ void BatchEngine::loop() {
         const auto t_tail = clock::now();
         Req &r = *active_[i];
         r.prefilled += static_cast<size_t>(n);
+        r.inputs_ready = false;  // the images that the last look ahead had no room for: the next look takes them
         r.pos += n;
         computed_add += static_cast<uint64_t>(n);
         // the cut's snapshot captured inside this call (before the call end's: positions ascend)

@@ -83,10 +83,11 @@ void StubEngine::remember_chat(const Req& r) {
   constexpr int64_t kDayMs = 24LL * 60 * 60 * 1000, kDays = 14;
   const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
   std::lock_guard<std::mutex> lk(stats_mu_);
-  SessionInfo s{.id = r.params.session_id, .level = CacheSource::cards, .branches = 1};
+  SessionInfo s{.id = r.params.session_id, .level = CacheSource::cards, .branches = 1, .agent = r.params.agent};
   if (const auto it = std::ranges::find(sessions_, s.id, &SessionInfo::id); it != sessions_.end()) {
     s = *it;
     s.branches += s.id.empty() ? 1 : 0;  // the unnamed ones are a chat each
+    s.agent = s.agent && r.params.agent;
     sessions_.erase(it);
   }
   s.tokens = std::max(s.tokens, static_cast<int64_t>(r.prompt_len) + r.generated);

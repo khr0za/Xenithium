@@ -55,6 +55,8 @@ class Tokenizer {
   // encode with no special / added-token matching at all: the whole text is ordinary text (a literal "<think>" is its
   // BPE pieces). Message data in a segment-wise prompt (text:PromptSegment, Qwen4's encoder). Thread-safe.
   std::vector<int32_t> encode_data(std::string_view text) const;
+  // The ids of the special and added tokens: those encode parses in a text.
+  std::vector<int32_t> added_ids() const;
 
   // Ids the tokenizer knows: max id + 1 (added tokens included). The model's vocabulary
   // (lm_head rows) may be larger; ids in between decode to nothing.

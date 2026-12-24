@@ -52,6 +52,7 @@ KvKey kv_state_key(const KvChain &c, int64_t pos, int tier, int32_t next);
 struct KvStoreConfig {
   std::string dir;
   double disk_gib = 800, ram_gib = 64, days = 14;
+  double agent_days = 2;  // for the chats of agents (Commit::agent), at most `days`
   std::string layout;  // canonical text of everything the bytes depend on; its hash names the folder
   std::string model;   // the served name (layout.json, for people)
   // For tests: the clock (Unix ms) and the free bytes of the disk; empty = the real ones.
@@ -117,8 +118,9 @@ class KvStore {
                                std::function<void()> done);
   bool has(const KvKey &key) const;  // in RAM, on disk or on its way there
   // Queues a file. `owner` = the slot whose device memory fill reads. false: too many bytes wait for the disk, try again
-  // later. A key that is here already: true, nothing queued.
-  bool save(int owner, const KvKey &key, size_t bytes, Fill fill);
+  // later. A key that is here already: true, nothing queued. `agent`: for an agent's request. False too when the disk limit
+  // has no room for it: the next sweep() makes room among the agents' chats.
+  bool save(int owner, const KvKey &key, size_t bytes, Fill fill, bool agent = false);
   // Waits until no fill() of this owner (-1: of any owner) is queued or running: its device memory may change after that.
   void settle(int owner);
 
@@ -130,6 +132,7 @@ class KvStore {
   // record names any more are deleted.
   struct Commit {
     std::string session;  // empty: unnamed
+    bool agent = false;   // an agent's chat: it goes before the others, from RAM and from the disk, and after agent_days. A chat that was not one stays so.
     int64_t tokens = 0;   // of the sequence, for the list
     int tier = 0;
     bool next_matters = false;

@@ -234,7 +234,7 @@ The chats that the server can continue without a new read of their history (`doc
   "store": {"ram_bytes": 981467136, "ram_limit_bytes": 68719476736, "disk_bytes": 1393557504,
             "disk_limit_bytes": 858993459200, "pending_bytes": 0, "chats": 4, "loads_ram": 12, "loads_disk": 2,
             "loads_failed": 0, "files_written": 96, "bytes_written": 1393557504, "bytes_read": 402653184,
-            "chats_expired": 0, "chats_dropped": 0, "bad_files": 0, "write_errors": 0}
+            "chats_expired": 0, "chats_dropped": 0, "agent_chats_dropped": 0, "bad_files": 0, "write_errors": 0}
 }
 ```
 
@@ -242,7 +242,8 @@ The chats that the server can continue without a new read of their history (`doc
 - `tokens` is the length of the chat's longest branch. `level` is the fastest level that holds its newest state:
   `cards`, `ram` or `disk`. `bytes` is its size on disk, files that it shares with other chats included.
   `expires_at_ms` is `null` for a chat that is only on the cards.
-- `store` is `null` when the KV store is off. `disk_bytes` counts the whole folder, all models. The counters start at 0
+- `class` is `chat` or `agent` (the requests' `session_class`).
+- `store` is `null` when the KV store is off. `agent_chats_dropped` is a part of `chats_dropped`. `disk_bytes` counts the whole folder, all models. The counters start at 0
   with the server.
 
 ## DELETE /xenithium/v1/sessions/<id> (admin)
@@ -279,6 +280,8 @@ end running requests: whoever drains it stops it (the console's launcher when id
   string of 1 to 128 characters without control characters, else 400 with `param` `session_id`. `null` or absent: none.
   The KV store lists, keeps and deletes by it. The cache itself is found by the prompt, with or without an id. The
   server's logs never hold it.
+- `"session_class"` beside it: `"chat"` (the default) or `"agent"`, else 400 with `param` `session_class`. At its limits the
+  KV store deletes the chats of agents before the others, and it keeps them for fewer days (`docs/kv-store.md`).
 - Request timings: a top-level `timings` object beside `usage` (the shape llama-swap's activity table reads) on
   `/v1/chat/completions` and `/v1/completions` (the body; streamed, the last chunk before `[DONE]`: the usage chunk
   with `stream_options.include_usage`, else the last choice's finishing chunk) and on `/v1/responses` (in the response

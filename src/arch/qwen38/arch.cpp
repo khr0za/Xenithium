@@ -5,6 +5,7 @@
 #include "xenithium/kernels/attention/qsa_ref.hpp"  // kQsaV4Scales (host-only constants)
 #include "xenithium/kernels/moe/fp8_experts.hpp"   // kFp8Block (host-only)
 #include "xenithium/kernels/moe/i8_experts.hpp"    // kI8Block (host-only)
+#include "xenithium/kernels/moe/i8g32_experts.hpp"  // kI8g32K (host-only)
 
 #include <algorithm>
 #include <cmath>
@@ -132,6 +133,14 @@ Config Config::parse(const ModelConfig &mc) {
       invariant("quantization_config of xenithium-int8-row (want bits 8, sym true, packing_format xenithium:w8r1)");
     c.experts_format = Config::ExpertFormat::int8;
     c.w_bits = 8, c.w_group = kernels::kI8Block, c.w_sym = true;
+  } else if (q && ModelConfig::str_or(*q, "quant_method", "") == "xenithium-int8-group") {
+    // Signed int8 experts with one bf16 scale per 32 inputs of a row (rtn --bits 8 --group 32, assemble --expert-group 32).
+    c.w_packing = ModelConfig::str_or(*q, "packing_format", "");
+    if (ModelConfig::need_int(*q, "bits") != 8 || ModelConfig::need_int(*q, "group_size") != kernels::kI8g32K || !ModelConfig::need_bool(*q, "sym") ||
+        c.w_packing != "xenithium:w8g32")
+      invariant("quantization_config of xenithium-int8-group (want bits 8, group_size 32, sym true, packing_format xenithium:w8g32)");
+    c.experts_format = Config::ExpertFormat::int8g32;
+    c.w_bits = 8, c.w_group = kernels::kFp8Block, c.w_sym = true;
   } else if (q) {
     c.w_bits = as_int(ModelConfig::need_int(*q, "bits"), "quantization_config.bits");
     c.w_group = as_int(ModelConfig::need_int(*q, "group_size"), "quantization_config.group_size");
@@ -162,7 +171,7 @@ Config Config::parse(const ModelConfig &mc) {
   if (c.lin_v_heads % c.lin_k_heads) invariant("linear value heads not a multiple of key heads");
   if (c.output_gate != "sigmoid") invariant("output_gate_type '" + c.output_gate + "' (only sigmoid is implemented)");
   if (!c.w8_experts() && (c.w_bits != 4 || c.w_group != 128 || !c.w_sym))
-    invariant("experts must be symmetric int4, group 128 (or FP8 128 x 128 blocks, or int8 rows)");
+    invariant("experts must be symmetric int4, group 128 (or FP8 128 x 128 blocks, or int8 with a scale per row or per 32 inputs)");
   if (!c.w8_experts() && c.w_packing != "auto_round:auto_gptq") invariant("packing_format '" + c.w_packing + "' (want auto_round:auto_gptq)");
   if (const json::Value *n = t.get("norm_topk_prob"); n && n->is_bool() && !n->b) invariant("norm_topk_prob false (the router renormalises its top-k)");
   if (c.hidden % c.w_group || c.moe_inter % c.w_group) invariant("hidden / moe_intermediate_size not multiples of the group");
@@ -230,7 +239,7 @@ class Qwen38 final : public model::Arch {
       << ", conv " << c_.conv_kernel << "\n"
       << "  MoE: " << c_.experts << " experts top-" << c_.topk << ", inter " << c_.moe_inter << ", shared " << c_.shared_inter
       << (c_.fp8_experts()    ? "; FP8 e4m3, " + std::to_string(c_.w_group) + " x " + std::to_string(c_.w_group) + " block scales\n"
-          : c_.int8_experts() ? std::string("; int8 sym, one scale per output row (") + c_.w_packing + ")\n"
+          : c_.w8_experts()   ? std::string("; int8 sym, one scale per ") + (c_.int8_experts() ? "output row (" : "32 inputs of a row (") + c_.w_packing + ")\n"
                               : "; int" + std::to_string(c_.w_bits) + " group " + std::to_string(c_.w_group) + (c_.w_sym ? " sym" : " asym") + " (" +
                                  c_.w_packing + ")" + (c_.experts_format == Config::ExpertFormat::bf16 ? " [BF16 source]" : "") + "\n")
       << "  hyper-connections: " << c_.hc << " streams, low rank " << c_.hc_lowrank << "\n"
@@ -442,6 +451,17 @@ class Qwen38 final : public model::Arch {
           want(p + "down_proj.weight_scale", DType::f32, {H});
         }
         return;
+      case Config::ExpertFormat::int8g32:  // weight [out][in] + weight_scale [out][in / 32]
+        for (int e = 0; e < c_.experts; ++e) {
+          const std::string p = prefix + std::to_string(e) + ".";
+          for (const char *proj : {"gate_proj.", "up_proj."}) {
+            want(p + proj + "weight", DType::i8, {I, H});
+            want(p + proj + "weight_scale", DType::bf16, {I, H / kernels::kI8g32K});
+          }
+          want(p + "down_proj.weight", DType::i8, {H, I});
+          want(p + "down_proj.weight_scale", DType::bf16, {H, I / kernels::kI8g32K});
+        }
+        return;
       case Config::ExpertFormat::int4:  // GPTQ: qweight / qzeros / scales, k-major
         for (int e = 0; e < c_.experts; ++e) {
           const std::string p = prefix + std::to_string(e) + ".";
@@ -517,7 +537,10 @@ class Qwen38 final : public model::Arch {
   std::vector<model::DenseSpec> dense_plan(const model::Checkpoint &ck, const model::DeployParams &p) const override {
     using S = model::DenseSpec;
     std::vector<S> out;
-    const S::Store mat = p.dense_bytes == 1 ? S::Store::i8 : S::Store::bf16;
+    const bool g32 = p.dense_bytes == 1 && p.dense_group32;
+    const S::Store mat = p.dense_bytes != 1 ? S::Store::bf16 : g32 ? S::Store::i8g32 : S::Store::i8;
+    const S::Store hc = g32 ? S::Store::bf16 : mat;  // the mixers' own loops read int8 rows or bf16
+    const S::Store shared = g32 && c_.w8_experts() ? S::Store::bf16 : S::Store::i8;
     auto add = [&](std::string name, S::Split split, S::Store store, Component comp, int layer, std::vector<int64_t> sections = {}) {
       if (!ck.find(name)) throw std::runtime_error("qwen38 dense plan: missing " + name);
       S sp;
@@ -533,16 +556,16 @@ class Qwen38 final : public model::Arch {
     add("lm_head.weight", S::Split::rows, mat, Component::lm_head, -1);
     for (const char *t : {"hc_norm.weight", "input_mix_weight_down.weight", "input_mix_weight_up.weight"})
       add(T(std::string("hyper_connection_mixer.") + t), S::Split::replicate,
-          std::string(t) == "hc_norm.weight" ? S::Store::raw : mat, Component::hyper_connection, -1);
+          std::string(t) == "hc_norm.weight" ? S::Store::raw : hc, Component::hyper_connection, -1);
     const int64_t kq = static_cast<int64_t>(c_.lin_k_heads) * c_.lin_k_dim, vq = static_cast<int64_t>(c_.lin_v_heads) * c_.lin_v_dim;
     for (int l = 0; l < c_.layers; ++l) {
       for (const char *mix : {"attn_hyper_connection.", "mlp_hyper_connection."}) {
         const std::string m = mix;
         add(L(l, m + "hc_norm.weight"), S::Split::replicate, S::Store::raw, Component::hyper_connection, l);
-        add(L(l, m + "input_mix_weight_down.weight"), S::Split::replicate, mat, Component::hyper_connection, l);
+        add(L(l, m + "input_mix_weight_down.weight"), S::Split::replicate, hc, Component::hyper_connection, l);
         if (!ck.find(L(l, m + "block_inject_weight.weight"))) throw std::runtime_error("qwen38 dense plan: missing block_inject_weight");
         out.back().append = {L(l, m + "block_inject_weight.weight")};
-        add(L(l, m + "input_mix_weight_up.weight"), S::Split::replicate, mat, Component::hyper_connection, l);
+        add(L(l, m + "input_mix_weight_up.weight"), S::Split::replicate, hc, Component::hyper_connection, l);
       }
       if (c_.full_attention[l]) {
         const auto A = Component::attention;
@@ -580,10 +603,11 @@ class Qwen38 final : public model::Arch {
       // match on every card); shared gate | up as one matrix.
       add(L(l, "mlp.gate.weight"), S::Split::replicate, S::Store::bf16, Component::router, l);
       out.back().append = {L(l, "mlp.shared_expert_gate.weight")};
-      // The shared expert stays int8 at dense_bytes 2 too: moe_decode's fused launches read its codes.
-      add(L(l, "mlp.shared_expert.gate_proj.weight"), S::Split::replicate, S::Store::i8, Component::shared_expert, l);
+      // The shared expert stays int8 at dense_bytes 2 too: the int4 experts' launches read its codes. The 8-bit experts'
+      // launches also read bf16 (ModelOptions::bf16_tensors, or dense_group32).
+      add(L(l, "mlp.shared_expert.gate_proj.weight"), S::Split::replicate, shared, Component::shared_expert, l);
       out.back().append = {L(l, "mlp.shared_expert.up_proj.weight")};
-      add(L(l, "mlp.shared_expert.down_proj.weight"), S::Split::replicate, S::Store::i8, Component::shared_expert, l);
+      add(L(l, "mlp.shared_expert.down_proj.weight"), S::Split::replicate, shared, Component::shared_expert, l);
     }
     const int pl = c_.ple_layer;
     // key_proj with value_proj appended (one GEMM, [S*H + H][E];).
@@ -716,11 +740,11 @@ model::Budget Qwen38::budget(const model::Checkpoint &ck, const model::DeployPar
 
   // Routed experts as the card stores them: int4 codes + fp16 group scales (the checkpoint's qzeros are not stored:
   // symmetric, zero fixed by the format - the loader checks them), FP8 codes + fp32 block scales, or int8 codes + fp32
-  // row scales.
+  // row scales or bf16 group scales.
   {
     const std::string e0 = L(0, "mlp.experts.0.");
     const char *codes = c_.w8_experts() ? "weight" : "qweight";
-    const char *scales = c_.fp8_experts() ? "weight_scale_inv" : c_.int8_experts() ? "weight_scale" : "scales";
+    const char *scales = c_.fp8_experts() ? "weight_scale_inv" : c_.w8_experts() ? "weight_scale" : "scales";
     double eb = 0;
     for (const char *proj : {"gate_proj.", "up_proj.", "down_proj."})
       eb += static_cast<double>(ck.at(e0 + proj + codes).bytes + ck.at(e0 + proj + scales).bytes);

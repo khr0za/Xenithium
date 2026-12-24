@@ -37,7 +37,7 @@ int failures = 0;
     }                                                             \
   } while (0)
 
-constexpr int kVocab = 50000, kCards = 2, kRowBytes = 8;
+constexpr int kVocab = 50000, kCards = 2, kRowBytes = 8, kImageTokens = 200;
 uint64_t mix(uint64_t h, uint64_t v) {
   h = (h ^ v) * 0x9E3779B97F4A7C15ull;
   return h ^ (h >> 29);
@@ -74,13 +74,24 @@ struct FakeModel final : core::StepModel {
         pages(slots, static_cast<int>(capacity / 64), static_cast<int>(pool / 64), true), seq(static_cast<size_t>(slots)) {
     for (auto &k : kv) k.assign(static_cast<size_t>(pool), 0);
   }
+  // images: first id -> picture, kImageTokens ids each; the rows of an id follow from the picture
+  std::map<int32_t, int32_t> pictures;
+  int32_t name(int32_t t) const {
+    if (t < kVocab) return t;
+    const auto it = std::prev(pictures.upper_bound(t));
+    return -2 - it->second * kImageTokens - (t - it->first);
+  }
+  bool content_ids(const int32_t *t, int64_t n, int32_t *out) const override {
+    for (int64_t i = 0; i < n; ++i) out[i] = name(t[i]);
+    return true;
+  }
   uint64_t &row(int c, int slot, int64_t p) { return kv[c][static_cast<size_t>(pages.page(slot, static_cast<int>(p / 64))) * 64 + static_cast<size_t>(p % 64)]; }
   void feed(int slot, const int32_t *t, int n) {
     Seq &s = seq[static_cast<size_t>(slot)];
     if (pages.held_pages(slot) * 64 < s.pos + n) throw std::logic_error("fake model: rows without pages");
     for (int i = 0; i < n; ++i) {
-      for (int c = 0; c < kCards; ++c) row(c, slot, s.pos) = mix(mix(s.h, static_cast<uint64_t>(t[i])), static_cast<uint64_t>(c));
-      s.h = mix(s.h, static_cast<uint64_t>(t[i]) + 7);
+      for (int c = 0; c < kCards; ++c) row(c, slot, s.pos) = mix(mix(s.h, static_cast<uint64_t>(name(t[i]))), static_cast<uint64_t>(c));
+      s.h = mix(s.h, static_cast<uint64_t>(name(t[i])) + 7);
       ++s.pos;
     }
   }
@@ -253,11 +264,12 @@ struct Server {  // one server process: a model and its engine
   Server(const std::string &dir, const Setup &s)
       : model(s.slots, s.cap, s.pool, s.full ? s.full : s.pool, s.share), engine(model, config(dir, s)) { engine.start(&sink); }
   ~Server() { engine.stop(); }
-  uint64_t send(const std::string &session, const std::vector<int32_t> &prompt, int max_tokens) {
+  uint64_t send(const std::string &session, const std::vector<int32_t> &prompt, int max_tokens, bool agent = false) {
     core::SamplingParams p;
     p.temperature = 0;
     p.max_tokens = max_tokens;
     p.session_id = session;
+    p.agent = agent;
     p.prefix_mark = static_cast<int32_t>(prompt.size()) - 3;  // a chat's generation prompt
     engine.submit(++next_id, prompt, p);
     return next_id;
@@ -303,6 +315,32 @@ struct Dir {
   }
 };
 
+// Another process gives a picture other ids, and the ids that it had to another picture.
+void images_after_restart() {
+  Dir d;
+  const Setup s;
+  const auto prompt = [](int32_t first_id) {
+    std::vector<int32_t> p = text(21, 1500);
+    for (int32_t i = 0; i < kImageTokens; ++i) p.push_back(first_id + i);
+    const auto more = text(22, 3000);
+    p.insert(p.end(), more.begin(), more.end());
+    return p;
+  };
+  const int32_t x = kVocab + 5000, y = kVocab + 9000;
+  std::vector<int32_t> answer;
+  {
+    Server a(d.path, s);
+    a.model.pictures = {{x, 1}};
+    answer = a.ask("chat", prompt(x), 20).tokens;
+  }
+  Server b(d.path, s);
+  b.model.pictures = {{x, 2}, {y, 1}};
+  const auto same = b.ask("chat", prompt(y), 20);
+  CHECK(same.tokens == answer && same.source == core::CacheSource::disk && same.cached > 1500 + kImageTokens);
+  const auto other = b.ask("other", prompt(x), 20);
+  CHECK(other.tokens != answer && other.cached <= 1500);
+}
+
 void restart_continues(bool share) {
   Dir d;
   Setup s;
@@ -342,6 +380,25 @@ void restart_continues(bool share) {
   const auto rc = c.ask("", changed, 8);
   CHECK(rc.tokens == expected(changed, 8));
   CHECK(rc.source == core::CacheSource::disk && rc.cached >= 1024 && rc.cached <= 4600);
+}
+
+// The class of a request is the class of its chat: on the cards, and in the store after a restart.
+void agent_class() {
+  Dir d;
+  Setup s;
+  const auto classes = [](const Server &x) {
+    std::string v;
+    for (const auto &i : x.engine.sessions()) v += i.id + (i.agent ? ":agent " : ":chat ");
+    return v;
+  };
+  {
+    Server a(d.path, s);
+    a.ask("me", text(11, 3000), 6);
+    a.sink.wait(a.send("bot", text(12, 3000), 6, true));
+    CHECK(classes(a) == "bot:agent me:chat ");
+  }
+  Server b(d.path, s);
+  CHECK(classes(b) == "bot:agent me:chat ");
 }
 
 // The state file is there and the chat's record is not (a crash between the two). The prompt is read again in other
@@ -541,6 +598,7 @@ void stress(bool share, uint32_t seed) {
 int main() {
   restart_continues(false);
   restart_continues(true);
+  agent_class();
   another_cut_of_the_prompt();
   shared_blocks_deleted_meanwhile();
   idle_chat_leaves_to_ram();

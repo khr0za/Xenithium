@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "xenithium/arch/nemochonk/model.hpp"
+#include "xenithium/arch/nemochonk/vision.hpp"
 #include "xenithium/core/batch_engine.hpp"
 
 namespace xenithium::arch::nemochonk {
@@ -27,6 +28,16 @@ class StepModelAdapter final : public core::StepModel {
   void kv_release(int slot) override { m_.kv_trim(slot, 0); }
   void kv_trim(int slot, int64_t tokens) override { m_.kv_trim(slot, tokens); }
   void prefill(int slot, const int32_t *tokens, int n, int32_t next) override { m_.prefill(slot, tokens, n, next); }
+  bool prefill_inputs_begin(int, const int32_t *tokens, int n) override { return m_.images() && m_.images()->begin(tokens, n); }
+  bool prefill_inputs_advance(double budget_ms) override { return m_.images()->advance(budget_ms); }
+  void prefill_inputs_abort() override {
+    if (m_.images()) m_.images()->abort();
+  }
+  bool content_ids(const int32_t *tokens, int64_t n, int32_t *out) const override {
+    if (!m_.images()) return false;
+    m_.images()->content_ids(tokens, n, out);
+    return true;
+  }
   int32_t prefill_pick() override { return m_.prefill_pick(); }
   void prefill_logits(std::vector<float> &row) override { m_.prefill_logits(row); }
   void step(const std::vector<int> &slots, const int32_t *tokens) override { m_.step(slots, tokens); }
@@ -78,7 +89,22 @@ class StepModelAdapter final : public core::StepModel {
   void snap_free(int id) override { m_.snap_free(id); }
   bool snap_live(int slot) const override { return m_.snap_live(slot); }
   void resume(int slot) override { m_.resume(slot); }
-  int snap_align() const override { return 1; }
+  // The KV store takes snapshots at its page boundaries only.
+  int snap_align() const override { return m_.store_on() ? static_cast<int>(KvExtents::kPage) : 1; }
+  std::optional<StoreShape> store_shape() const override {
+    if (!m_.store_on()) return std::nullopt;
+    const size_t cards = static_cast<size_t>(m_.cards());
+    StoreShape s{.layout = m_.store_layout(), .page_bytes = std::vector<size_t>(cards, 0), .state_bytes = std::vector<size_t>(cards, m_.snap_card_bytes()), .meta_bytes = Model::kSnapMetaBytes};
+    s.page_bytes[0] = m_.kv_page_bytes();  // the other cards hold the same rows
+    return s;
+  }
+  std::vector<StoreRun> store_runs(int card, int slot, int page0, int n) const override { return m_.store_runs(card, slot, page0, n); }
+  std::function<void()> store_fence(int) override { return m_.store_fence(); }
+  void store_read(int, const std::vector<StoreRun> &from, char *to) override { m_.store_read(from, to); }
+  void store_write(int, const std::vector<StoreRun> &to, const char *from) override { m_.store_write(to, from); }
+  StoreState store_state(int id) override { return m_.snap_bytes_of(id); }
+  StoreState store_state_new() override { return m_.snap_new(); }
+  void store_state_meta(int id, const std::string &meta) override { m_.snap_set_meta(id, meta); }
   // Keep the W8A8 prefill path when a simultaneous decode splits a large
   // prompt. A tiny final call would switch GEMMs and change its logits.
   int prefill_budget_align() const override {

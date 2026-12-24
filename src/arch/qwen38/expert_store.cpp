@@ -66,16 +66,13 @@ void ExpertStore::start_reads(const model::Checkpoint &ck, const model::BulkOpti
   reader_ = std::make_unique<Reader>();
   const model::BulkOptions ropt = reader_->pool.options(read);
   const int E = experts_;
-  const bool fp8 = fp8_, i8 = i8_;
   reader_->seq = std::make_unique<model::SeqReader>(
       layers_, ahead,
-      [&ck, ropt, E, fp8, i8](int l) {
+      [this, &ck, ropt, E](int l) {
         std::vector<const model::TensorInfo *> ts;
         ts.reserve(static_cast<size_t>(E) * 9);
         for (int e = 0; e < E; ++e)
-          for (const auto *t : fp8  ? expert_tensors_fp8(ck, layer_experts_prefix(l), e)
-                               : i8 ? expert_tensors_i8(ck, layer_experts_prefix(l), e)
-                                    : expert_tensors(ck, l, e))
+          for (const auto *t : cfg_.w8_experts() ? expert_tensors_w8(ck, cfg_, layer_experts_prefix(l), e) : expert_tensors(ck, l, e))
             ts.push_back(t);
         return model::bulk_read(ck, ts, ropt);
       },
@@ -96,7 +93,7 @@ uint64_t blob_hash(const uint8_t *p, size_t n) {
 }
 
 ExpertStore::ExpertStore(Fabric &fabric, const Config &cfg, const kernels::MoeShape &shape)
-    : fab_(fabric), cfg_(cfg), lay_(ExpertLayout::of(cfg)), tp_(shape.tp), spans_(shape.spans), fp8_(cfg.fp8_experts()), i8_(cfg.int8_experts()) {
+    : fab_(fabric), cfg_(cfg), lay_(ExpertLayout::of(cfg)), tp_(shape.tp), spans_(shape.spans) {
   cards_ = static_cast<int>(fab_.size());
   layers_ = cfg.layers;
   experts_ = cfg.experts;
@@ -104,7 +101,7 @@ ExpertStore::ExpertStore(Fabric &fabric, const Config &cfg, const kernels::MoeSh
     throw std::runtime_error("expert store: the MoE shape is for " + std::to_string(shape.cards) + " cards, the fabric has " + std::to_string(cards_));
   if (experts_ % cards_) throw std::runtime_error("expert store: experts do not split over the cards");
   per_card_ = tp_ ? experts_ : experts_ / cards_;
-  if ((fp8_ || i8_) && !tp_) throw std::runtime_error(std::string("expert store: ") + (fp8_ ? "FP8" : "int8") + " experts need the expert TP layout (moe_tp)");
+  if (cfg.w8_experts() && !tp_) throw std::runtime_error("expert store: FP8 and int8 experts need the expert TP layout (moe_tp)");
   stride_ = expert_card_strides(cfg, shape);
   if (tp_) set_tp_layouts();
   hot_.assign(static_cast<size_t>(cards_) * layers_, 0);
@@ -115,8 +112,7 @@ ExpertStore::ExpertStore(Fabric &fabric, const Config &cfg, const kernels::MoeSh
 // Every card's blob layout from its span of the expert columns (its stride: stride_).
 void ExpertStore::set_tp_layouts() {
   for (int c = 0; c < cards_; ++c) {
-    if (fp8_) fp8_lay_.push_back(kernels::fp8_expert_layout(cfg_.hidden, cfg_.moe_inter, spans_[c]));
-    else if (i8_) fp8_lay_.push_back(kernels::i8_expert_layout(cfg_.hidden, cfg_.moe_inter, spans_[c]));
+    if (cfg_.w8_experts()) w8_lay_.push_back(w8_expert_layout(cfg_, spans_[c]));
     else tp_lay_.push_back(kernels::moe_tp_layout(cfg_.hidden, cfg_.moe_inter, spans_[c], nullptr));
   }
 }
@@ -233,7 +229,7 @@ void ExpertStore::load(const model::Checkpoint &ck, const ExpertStoreOptions &op
 
   std::vector<int> inflight(static_cast<size_t>(cards_), -1);  // staging slot of the copy in flight
   if (!opt.native_dir.empty()) {
-    if (fp8_) throw std::runtime_error("expert store: prepacked native blobs are int4 or int8; FP8 experts pack from the checkpoint");
+    if (cfg_.fp8_experts()) throw std::runtime_error("expert store: prepacked native blobs are int4 or int8; FP8 experts pack from the checkpoint");
     if (!prepacked_experts_fit(cfg_, tp_, spans_))
       throw std::runtime_error("expert store: prepacked native blobs are two cards' equal halves of every expert under expert TP; this load has " +
                                std::to_string(cards_) + " card" + (cards_ == 1 ? "" : "s") + (tp_ ? " with other spans of the expert columns" : " under EP") +
@@ -274,12 +270,10 @@ void ExpertStore::load(const model::Checkpoint &ck, const ExpertStoreOptions &op
           if (opt.hash) hash_[k] = blob_hash(dst, stride(c));
           return;
         }
-        if (fp8_ || i8_) {  // FP8 / int8: each card's blob straight from the checkpoint tensors
+        if (cfg_.w8_experts()) {  // each card's blob straight from the checkpoint tensors
           for (int c = 0; c < cards_; ++c) {
             uint8_t *dst = dst_of(c);
-            const auto &lay8 = fp8_lay_[static_cast<size_t>(c)];
-            if (fp8_) pack_expert_fp8(lay8, ck, buf, layer_experts_prefix(l), e, dst);
-            else pack_expert_i8(lay8, ck, buf, layer_experts_prefix(l), e, dst);
+            pack_expert_w8(cfg_, w8_lay_[static_cast<size_t>(c)], ck, buf, layer_experts_prefix(l), e, dst);
             if (opt.hash) hash_[k * cards_ + c] = blob_hash(dst, stride(c));
           }
           return;
@@ -346,7 +340,7 @@ void ExpertStore::load_native(const ExpertStoreOptions &opt, std::vector<uint8_t
   const size_t S = stride(0), region = S * static_cast<size_t>(experts_), file_bytes = region * kPrepackedCards;
   const int rthreads = std::max(1, opt.read.threads * 2);
   const uint64_t piece = 16ull << 20;  // larger pieces would leave the readers idle at each layer's tail
-  auto path_of = [&](int l) { return opt.native_dir + native_expert_file(l, i8_); };
+  auto path_of = [&](int l) { return opt.native_dir + native_expert_file(l, cfg_.experts_format); };
   std::vector<int> fd_d(static_cast<size_t>(layers_), -1), fd_b(static_cast<size_t>(layers_), -1);
   auto close_all = [&] {
     for (int &f : fd_d)

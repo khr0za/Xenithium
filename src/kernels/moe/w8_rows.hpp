@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · row helpers shared by the 8-bit routed-expert kernels (moe_fp8.cpp, moe_i8.cpp): which rows a DPAS call
 // of repeat count M carries, their A operand, the row tiers, and the shared expert's work-groups of the decode
 // launches. Device code, private to src/kernels/moe (the plain integer part: moe/w8_step.hpp).
@@ -45,6 +46,12 @@ template <int RC, typename Body>
 inline void by_tier_to(int c, Body &&body) SYCL_ESIMD_FUNCTION {
   if constexpr (RC == 1) body.template operator()<1>();
   else by_row_tier(c, body);
+}
+
+// launch.template operator()<F>() for the weight form of the FP8 kernels' shape: MoeWeightFormat::i8g32 or fp8.
+template <typename Launch>
+inline sycl::event by_form(const MoeShape &s, Launch &&launch) {
+  return s.i8g32() ? launch.template operator()<MoeWeightFormat::i8g32>() : launch.template operator()<MoeWeightFormat::fp8>();
 }
 
 // Block nb of a codes section (w8_step.hpp's numbers).

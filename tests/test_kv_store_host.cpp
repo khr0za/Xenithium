@@ -60,17 +60,18 @@ Tokens text(int seed, int64_t n) {
 char byte_of(const KvKey &k, size_t i) { return static_cast<char>(k[i % 16] + i / 16 * 7); }
 
 // What the engine does after an answer: the blocks, the record, the states that the store asks for.
-void answer(KvStore &s, const std::string &session, const Tokens &t, const std::vector<int64_t> &at, bool strict = false, int tier = 0) {
+void answer(KvStore &s, const std::string &session, const Tokens &t, const std::vector<int64_t> &at, bool strict = false, int tier = 0, bool agent = false) {
   KvChain c;
   c.extend(t, static_cast<int64_t>(t.size()));
   auto next = [&](int64_t p) { return strict ? t[static_cast<size_t>(p)] : -1; };
   auto put = [&](const KvKey &k, size_t bytes) {
-    s.save(0, k, bytes, [k, bytes](char *to) { for (size_t i = 0; i < bytes; ++i) to[i] = byte_of(k, i); });
+    s.save(0, k, bytes, [k, bytes](char *to) { for (size_t i = 0; i < bytes; ++i) to[i] = byte_of(k, i); }, agent);
   };
   for (int64_t e = kKvBlockTokens; e <= at.back(); e += kKvBlockTokens)
     if (const KvKey k = kv_block_key(c, e, tier, next(e)); !s.has(k)) put(k, kBlock);
   KvStore::Commit m;
   m.session = session;
+  m.agent = agent;
   m.tokens = static_cast<int64_t>(t.size());
   m.tier = tier;
   m.next_matters = strict;
@@ -227,6 +228,114 @@ void chat_grows() {
   for (int i = 0; i < 6; ++i) now += 1000, answer(s, "g", text(50 + i, 3000), {2944});
   s.flush(10);
   expect(s.sessions()[0].branches == kKvSessionChats && found(s, t) == 0 && found(s, text(55, 3000)) == 2944, "one session keeps its last four branches");
+  fs::remove_all(d);
+}
+
+void agent(KvStore &s, const std::string &session, const Tokens &t) { answer(s, session, t, {2944}, false, 0, true); }
+
+void agents_go_first() {
+  const std::string d = folder();
+  std::atomic<int64_t> now = real_ms();
+  const auto chat = [](int i) { return text(60 + i, 3000); };
+  const auto bot = [](int i) { return text(80 + i, 3000); };
+  {
+    KvStoreConfig c = config(d, &now);
+    c.disk_gib = 10e6 / 1073741824.0;  // room for 4 chats of 2.1 MB
+    KvStore s(c);
+    Tokens like0 = chat(0);  // an agent's chat with the first two blocks of an older chat
+    for (size_t i = 2500; i < like0.size(); ++i) like0[i] += 1;
+    for (int i = 0; i < 2; ++i) now += 1000, answer(s, "c" + std::to_string(i), chat(i), {2944}), s.flush(10);
+    now += 1000, agent(s, "like0", like0), s.flush(10);
+    now += 1000, agent(s, "a", bot(0)), s.flush(10);
+    for (int i = 2; i < 4; ++i) now += 1000, answer(s, "c" + std::to_string(i), chat(i), {2944}), s.flush(10);
+    s.sweep();
+    s.flush(10);
+    std::string left;
+    for (const SessionInfo &x : s.sessions()) left += x.id + (x.agent ? "(agent) " : " ");
+    std::printf("both classes past the disk limit, these stay: %s\n", left.c_str());
+    bool all = true;
+    for (int i = 0; i < 4; ++i) now += 1000, all &= comes_back(s, chat(i), 2944, CacheSource::ram);
+    expect(all && left == "c3 c2 c1 c0 " && s.stats().chats_dropped == 2 && s.stats().agent_chats_dropped == 2, "at the disk limit the agents' chats go, the older chats stay whole");
+    now += 1000, agent(s, "b", bot(1)), s.flush(10), s.sweep(), s.flush(10);
+    for (int i = 0; i < 4; ++i) all &= found(s, chat(i)) == 2944;
+    expect(all && s.stats().chats == 4 && found(s, bot(1)) == 0 && s.stats().disk_bytes < 10000000, "an agent's newest chat gets no room that chats have");
+    now += 1000, answer(s, "c4", chat(4), {2944}), s.flush(10), s.sweep(), s.flush(10);
+    expect(found(s, chat(0)) == 0 && found(s, chat(1)) == 2944 && found(s, chat(4)) == 2944 && s.stats().chats_dropped == 4 && s.stats().agent_chats_dropped == 3, "without agents' chats the oldest chat goes");
+  }
+  fs::remove_all(d);
+  {
+    KvStoreConfig c = config(d, &now);
+    c.disk_gib = 44e6 / 1073741824.0;  // 20 chats
+    KvStore s(c);
+    for (int i = 0; i < 21; ++i) now += 1000, agent(s, "a" + std::to_string(i), bot(i)), s.flush(10);
+    s.sweep(), s.flush(10);
+    now += 1000, agent(s, "a20", bot(20)), s.flush(10);
+    expect(found(s, bot(0)) == 0 && found(s, bot(5)) == 2944 && comes_back(s, bot(20), 2944, CacheSource::ram), "among agents the oldest chat makes room for the new one");
+  }
+  fs::remove_all(d);
+  {  // the limit is reached while an agent's request that continues a chat runs
+    KvStoreConfig c = config(d, &now);
+    c.disk_gib = 10e6 / 1073741824.0;
+    KvStore s(c);
+    const Tokens grown = text(100, 9000);
+    answer(s, "long", cut(grown, 3000), {2944}), s.flush(10);
+    KvChain k;
+    k.extend(grown, 9000);
+    for (int64_t e = 3072; e <= 7168; e += 1024) {
+      const KvKey key = kv_block_key(k, e, 0, -1);
+      s.save(1, key, kBlock, [key](char *to) { for (size_t i = 0; i < kBlock; ++i) to[i] = byte_of(key, i); }, true);
+    }
+    for (int i = 0; i < 3; ++i) now += 1000, answer(s, "c" + std::to_string(i), chat(i), {2944}), s.flush(10);
+    now += 1000, answer(s, "long", grown, {4992, 6016, 7040, 7168}, false, 0, true), s.flush(10);
+    expect(comes_back(s, grown, 7168, CacheSource::ram), "its new states are saved: the chat is not lost");
+  }
+  fs::remove_all(d);
+  {
+    std::atomic<int64_t> free = (int64_t{50} << 30) + 2000000;
+    KvStoreConfig c = config(d, &now);
+    c.disk_free = [&] { return free.load(); };
+    KvStore s(c);
+    answer(s, "c", chat(0), {2944}), s.flush(10);
+    KvChain k;
+    k.extend(bot(0), 3000);
+    for (int64_t e : {1024, 2048}) s.save(1, kv_block_key(k, e, 0, -1), 2000000, [](char *to) { std::fill_n(to, 2000000, 'x'); }, true);
+    s.flush(10);
+    free -= 4000000;
+    s.sweep();
+    expect(found(s, chat(0)) == 2944, "no chat goes for the files of an agent's request that runs");
+  }
+  fs::remove_all(d);
+  {
+    KvStoreConfig c = config(d, &now);
+    c.ram_gib = 6.5e6 / 1073741824.0;  // 3 chats
+    KvStore s(c);
+    answer(s, "c", chat(0), {2944}), s.flush(10);
+    for (int i = 0; i < 4; ++i) agent(s, "a" + std::to_string(i), bot(i)), s.flush(10);
+    KvStoreConfig one = config(d + "-one", &now);
+    one.ram_gib = 3e6 / 1073741824.0;  // one chat
+    {
+      KvStore t(one);
+      answer(t, "c", chat(0), {2944}), t.flush(10);
+      agent(t, "a", bot(0)), t.flush(10);
+      expect(comes_back(t, chat(0), 2944, CacheSource::ram), "a chat does not leave RAM for an agent's files on their way to the disk");
+    }
+    fs::remove_all(one.dir);
+    expect(comes_back(s, chat(0), 2944, CacheSource::ram) && comes_back(s, bot(3), 2944, CacheSource::ram) && comes_back(s, bot(0), 2944, CacheSource::disk), "agents' chats leave RAM first");
+    agent(s, "c", chat(1));
+    answer(s, "a1", chat(2), {2944});
+    s.flush(10);
+    const auto is_agent = [](const KvStore &k, const std::string &id) {
+      for (const SessionInfo &x : k.sessions())
+        if (x.id == id) return x.agent;
+      return false;
+    };
+    const auto right = [&](const KvStore &k) { return !is_agent(k, "c") && !is_agent(k, "a1") && is_agent(k, "a2"); };
+    expect(right(s) && right(KvStore(c)), "a session that was a chat stays one, an agent's becomes one, also after a restart");
+    now += 2 * kDay - 1, s.sweep();
+    const uint64_t before = s.stats().chats;
+    now += 1, s.sweep(), s.flush(10);
+    expect(before == 7 && s.stats().chats == 4 && found(s, bot(1)) == 2944 && found(s, bot(2)) == 0 && found(s, chat(0)) == 2944, "agents' chats go after 2 days");
+  }
   fs::remove_all(d);
 }
 
@@ -468,6 +577,7 @@ int main() {
   shared_start_and_delete();
   chat_grows();
   limits();
+  agents_go_first();
   bad_files();
   killed_writer();
   settle_and_cancel();

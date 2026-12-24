@@ -222,6 +222,9 @@ struct ModelOptions {
   } moe_cpu;
   // Numerics switches, for KL against the shipped path:
   int dense_bytes = 1;  // dense trunk and lm_head precision: 1 = per-row int8 (default), 2 = bf16
+  // dense_bytes 1 with one bf16 scale per (row, 32 k) (kernels::DenseKind::i8g32) in place of one per row. The
+  // hyper-connection mixers have no such kernel and load as bf16; with 8-bit experts the shared expert too.
+  bool dense_group32 = false;
   std::vector<std::string> bf16_tensors;  // int8 plan matrices whose name contains one of these load as bf16
   // Int8 plan matrices whose name contains one of these load as int4 g128 by RTN from the BF16 checkpoint
   // (DenseSpec::Store::w4r); consumers with a W4 path only (the GDN in_proj_qkv | z and out_proj: gdn_decode / gdn_rows
@@ -444,7 +447,8 @@ struct ModelOptions {
 // Why `opt` (its cards' expert spans among it) cannot run `cfg`'s routed experts; nullopt when it can. FP8 experts (Config::ExpertFormat::fp8)
 // run the W8A16 kernels (kernels/moe/moe_fp8.hpp) only: tensor-parallel blobs with whole 128-column scale blocks per
 // card, no W4A8 or w4_bias form, no rotated basis, no step past 32 rows. int8 experts (ExpertFormat::int8,
-// kernels/moe/moe_i8.hpp) have the same limits, but prefill_moe_a8 selects their W8A8 prompt reads. The serving backend refuses such options
+// kernels/moe/moe_i8.hpp) have the same limits, but prefill_moe_a8 selects their W8A8 prompt reads. ExpertFormat::int8g32
+// has FP8's limits. The serving backend refuses such options
 // before the load (serve.cpp), the model's constructor refuses them for every other caller (probes, the bake).
 std::optional<std::string> experts_option_conflict(const Config &cfg, const ModelOptions &opt);
 

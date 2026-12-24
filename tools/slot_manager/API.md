@@ -37,22 +37,42 @@ One entry for each variant. The site can group them by `root`.
   "root": "qwen4-35b", "name": "Qwen4-35B-A3B", "variant": "fp8-bf16", "default": true, "aliases": ["qwen4"],
   "weight_quant": "FP8", "kv_format": "bf16",
   "context": 479232, "context_max": 479232, "context_note": null, "max_model_len": 479232, "drafter": true,
-  "cards_needed": 2, "slots_needed": 1, "images": false,
+  "cards_needed": 2, "slots_needed": 1, "images": false, "coordinates": "rel1000", "tools": true, "abliterated": false, "saved_chats": true, "kv_store": true,
   "kld": {"value": 0.0185, "unit": "nats per token", "note": "code 0.004, prose 0.039"},
-  "speed": {"unit": "tokens/s", "streams": {"1": 261, "4": 529, "8": 608, "16": 690}, "prompt": 8850, "note": null},
+  "speed": {"unit": "tokens/s", "streams": {"1": 261, "4": 529, "8": 608, "16": 690}, "normal_chat": 235, "prompt": 8850, "note": null},
   "long_chats": {"tokens_each": 400000, "count": 2, "note": null}, "kv_limit_tokens": 819200,
   "available": true, "unavailable_reason": null, "loads_on_request": true,
-  "state": "loading",
+  "state": "loading", "load_state": "loading",
   "progress": {"stage": "loading", "percent": 42, "elapsed_s": 11, "left_s": 16, "detail": null},
   "slots": [0], "running": 0, "waiting": 1, "last_error": null
 }]}
 ```
 
+**Facts for a program that chooses a model**, all in this list:
+
+| fact | field |
+|---|---|
+| takes images | `images` |
+| takes tools (`tools` in a chat request) | `tools`. `false` also means "not tested" |
+| abliterated: its refusals are removed | `abliterated`. True for Muse: its folder is `Muse-Glimmer-1.5-30B-Uncensored`, and its model card has the tag `abliterated` |
+| keeps chats after an unload | `saved_chats` (`kv_store` is the same value with its old name). `keep_days` of `GET /manager/sessions` says how long |
+| context in tokens | `context_max`, and `context` of the loaded copy |
+| formats | `weight_quant`, `kv_format` |
+| tokens per second with one stream | `speed.streams["1"]`, and `speed.normal_chat` for an everyday question |
+| can answer now | `load_state` |
+
+- `load_state` says what a new agent request gets: `loaded`, `loading`, `free_to_load` (it can load at once: a slot is free, or a model that no person uses makes room), `waits` (no cards at the moment), `unavailable`.
+  A chat of a person can get cards more often than this field says (see "Chats and agents").
+- **Images are off for all models now.** The engine loads the image encoder only with `XEN_VISION=1`, and the default is 0. The encoder takes about 1.1 GiB of each card: from the KV memory of Qwen3.8, and from the experts of Qwen4 on the cards.
+  To turn them on: set `"XEN_VISION": "1"` in `env` and `"images": true` for a variant in `models.json`, then measure its speed, its KLD and its KV limit again, because each of them can change. Qwen3.8 has an encoder in this engine. For Muse, the engine does not load the encoder of the model, so it needs an engine change. For Qwen4, nobody tested it here.
+- `coordinates`: how the model names a point in a picture. `rel1000`: x and y go from 0 to 1000, relative to the picture. `pixels`: pixels. `null` or missing: not measured, so take it as pixels. The service does not start if a model has `images: true` and no `coordinates`.
 - `state`: `unloaded`, `loading`, `ready` (loaded), `stopping`. With two copies, the best state wins.
 - `progress` is `null` except in `loading`. `stage`: `waiting_for_cards` (a load with `wait_for_cards` waits for another program; `detail` has the cause), `waiting` (running requests must end first), `unloading` (another model leaves the cards), `loading`.
   `percent` and `left_s` come from the time that the last load of this variant took, so they are estimates. `percent` stays at 99 or less until the model is ready. In `waiting` and `unloading`, `left_s` is `null` and `detail` says what the load waits for.
 - `context` and `drafter` are the values of the loaded copy, else the defaults. `context_note` is `null`, or a warning to show beside the context option.
 - `long_chats`: how many chats of `tokens_each` tokens one copy runs at the same time at full speed. The owner chooses the KV format by this number. `tokens_each` differs between models, so show it too. More chats wait in the queue.
+- `speed.streams`: tokens per second of all streams together in the speed test (1, 4, 8 and 16 streams, temperature 0, mostly code and technical tasks). `speed.prompt`: how fast it reads a prompt.
+  `speed.normal_chat`: about the speed that one user sees with everyday questions and the default settings. It is lower, because the drafter guesses less of such a text. `null` or missing: not measured.
 - `kv_limit_tokens`: the cache memory of one copy at full speed.
 - `kld`, `speed`, `long_chats` and `kv_limit_tokens` are `null` if nobody measured this variant.
 - `loads_on_request`: a chat request loads this model by itself. The 8-card model is `false`: it loads only with `POST /manager/load`.
@@ -64,11 +84,11 @@ One entry for each variant. The site can group them by `root`.
 {"slots": [{
    "slot": 0, "cards": [0, 1], "socket": 0, "state": "ready",
    "model": "qwen4-35b:fp8-bf16", "claimed_by": null, "note": null,
-   "running": 2, "idle_s": 0, "unload_in_s": null,
+   "running": 2, "agents": 1, "idle_s": 0, "unload_in_s": null,
    "tokens_per_s": {"answer": 310.5, "prompt": 0.0},
    "kv": {"used_tokens": 61000, "pool_tokens": 819200, "limit_tokens": 819200, "planned_tokens": 77000}}],
- "cards": [{"card": 0, "slot": 0, "model": "qwen4-35b:fp8-bf16", "vram_used_gib": 27.9, "vram_total_gib": 32, "watts": 118.0, "watts_note": null}],
- "queue": [{"kind": "chat", "model": "qwen4-35b:fp8-bf16", "session_id": "chat-81", "place": 1, "of": 2, "waited_s": 4}],
+ "cards": [{"card": 0, "slot": 0, "model": "qwen4-35b:fp8-bf16", "vram_used_gib": 27.9, "vram_total_gib": 32, "watts": 118.0, "watts_at_ms": 1798054800000, "watts_note": null, "asleep": false, "warning": null}],
+ "queue": [{"kind": "chat", "model": "qwen4-35b:fp8-bf16", "session_id": "chat-81", "priority": "chat", "place": 1, "of": 2, "waited_s": 4}],
  "models": ["(the entries of GET /v1/models)"],
  "idle_minutes": 15,
  "kv_store": {"used_gib": 41.3, "limit_gib": 200, "keep_days": 14, "chats": 37, "oldest_used_at": 1798026000000}}
@@ -77,9 +97,12 @@ One entry for each variant. The site can group them by `root`.
 - Slot `state`: `free`, `loading`, `ready`, `draining` (it finishes its requests, then it unloads), `stopping`, `reserved` (kept free, `note` says why), `external` (another program holds the cards, `note` says which).
 - `kv`: `used_tokens` and `pool_tokens` come from the engine. `planned_tokens` is what the running requests can need, prompt and answer. A new request waits if it brings `planned_tokens` above `limit_tokens`.
 - `claimed_by`: a load waits for this slot.
+- `running` counts all requests on the slot, and `agents` is the part of agents.
 - `kv_store`: the store on disk, or `null`. `oldest_used_at` is the last use of the oldest chat, in ms. If the store is nearly full and this time is less than `keep_days` ago, chats go before their time ends.
 - `unload_in_s`: seconds until the automatic unload. It is `null` while a request runs. Each request sets it back to `idle_minutes`.
-- `watts` is `null` for a card with no model, because a read can wake the card. `watts_note` then says `not read: the card sleeps`.
+- `warning` of a card is `null`, or a text to show to the user. Before each load, the manager sets the power limit of the cards to `card_watt_limit` of `models.json`. The text says if that failed. The model works in that case too.
+- `watts` is measured only while a request runs on the slot, and one time after its end, because a read can keep a quiet card awake. After that it stays at the last value, and `watts_at_ms` is the time of that value. So do not show an old value as the present one. It is `null` for a card with no model, or before the first longer request.
+- `asleep`: `true` if the card is in its low power state, `false` while it works or loads, `null` if nobody can say it. Then show "quiet". It comes from `runtime_status` of the kernel, and from the file of the idle power service (`low_power_state` in `models.json`). That service keeps the cards "active" for the kernel, because these cards use less power so.
 - Poll this call every 2 seconds or slower. It does not wake a card.
 
 ## POST /manager/load
@@ -129,7 +152,14 @@ Answers:
 
 **POST /manager/cancel** `{"model": "<id or name>"}` cancels it: 200 `{"result": "cancelled", "ids": ["<id>"]}`. `result` is `not_waiting` if no load of this model waits, for example because it started a moment before. Then use `/manager/unload`. An unload of the model without `slot` cancels the wait too.
 
-Two loads cannot claim the same slot. A chat request for a model that is not loaded can also load it: that takes a free slot, or the slot of a model with no request, the longest idle first.
+Two loads cannot claim the same slot. A chat request for a model that is not loaded can also load it:
+
+1. It takes a free slot.
+2. No slot is free, for example because other programs hold the other slots: the model that is idle for the longest time makes room. "Idle" means that no request runs or waits for it. Its chats stay in the KV store.
+   The slot stays with this server between the two models. The new model shows `loading`, `claimed_by` of the slot has its id, and `api_waits.sh` gives 1, so no test must stop.
+3. No slot is free and no model is idle: the chat waits, and `api_waits.sh` gives 0. A test then stops and gives its cards.
+
+A second copy of a loaded model takes only a free slot. `POST /manager/load` never unloads a model without `confirm: true`, and it obeys `slot`.
 
 ## POST /manager/unload
 
@@ -154,7 +184,34 @@ All options that a request or a load can set. `?model=<id>` gives only the optio
 - `default: null` means that the server sets nothing, for example no seed.
 - Without `?model=`, an option can have `defaults`, one value for each model name, and `models`, the only model names that take it.
 
+## Chats and agents
+
+A chat request has a class: `"priority": "chat"` (the default, a person) or `"priority": "agent"` (a program), in the body or in the header `X-Priority`. If one of the two says `agent`, it is an agent. A program must send `agent`, also with `POST /manager/load` and `/manager/unload`. Chats go first:
+
+1. An agent request loads its model on a free slot, or in place of a model that no person used in the last 15 minutes. A chat and a `POST /manager/load` count as a person.
+2. An agent request that waits never makes `api_waits.sh` give 0, so no test stops for it. Agents also start no second copy of a model.
+3. In each queue, chats are before agents. Agents get at most 12 streams of one copy, and at most 75% of its KV memory. One agent request alone can use more.
+4. If a chat needs cards, and a slot has only requests of agents: no new agent request starts there, and the running ones get 60 seconds. Then they end with the error below, and the model of the chat loads.
+   The same 60 seconds count for agents when a person unloads or replaces a model.
+5. An agent request that waits longer than 10 minutes ends with the same error.
+6. A load or unload call of an agent cannot unload a model that a person uses or used in the last 15 minutes: it gets the same error, also with `confirm: true`. Its `wait_for_cards` stops no test.
+
+The error is **503 `try_again`**, with the header `Retry-After`: `{"error": {"message": "...", "type": "try_again", "code": 503, "retry_after": 60}}`. In a stream that already started, it is the last event: `data: {"error": {...}}`, and no `[DONE]` follows.
+Send the same request again after that many seconds.
+
+For the client of an agent:
+- An agent request can wait up to 10 minutes for cards, and then a load of the model can follow. Without `"stream": true`, nothing comes before the answer or the 503, so the client needs a timeout of 15 minutes or more. With a stream, a comment comes each second of the wait, so a timeout between two parts can be short.
+- A stream gets its status 200 after about one second of waiting. Every later error comes as the last event of the stream, also `try_again`: when the 10 minutes are over, or when a chat takes the cards during the answer. So read the last event, not only the HTTP status.
+- A stream that ends without `[DONE]` is never a complete answer.
+
+The numbers are in `agents` in `models.json`: `chat_minutes`, `streams`, `kv_share`, `end_s`, `wait_minutes`.
+
+When the KV store is full, the chats of agents go first. The engine does this, and it needs the release after `fb30b631`. Until then, the oldest chat goes first.
+
 ## POST /v1/chat/completions
+
+**Images:** OpenAI's form, `{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}` as a part of `content`. A model with `images: false` answers 400 `images_not_supported`.
+The engine takes a body of at most 64 MiB for a model with images, and 16 MiB for a model without them. So about 40 images of 1 MB fit into one request.
 
 OpenAI's call, streamed or not. `/v1/completions` works too. Send `"stream": true` and `"stream_options": {"include_usage": true}`.
 The keys from `/manager/options` are extra fields. One is not OpenAI's: `"thinking": true | false` turns the model's thinking on or off.
@@ -173,7 +230,7 @@ If the request waited (see below), the headers were sent before a slot was known
   With the KV store, `prompt_tokens_details.cache_source` says where they came from: `cards`, `ram`, `disk` or `none`
 - `timings`: `ttft_ms`, `cache_n` (cached tokens), `prompt_n` (computed tokens), `prompt_per_second`, `predicted_n`, `predicted_per_second`. It is in the last chunk before `[DONE]`: the usage chunk if you asked for usage.
 
-**An answer without text:** the thinking counts as answer tokens. If `max_tokens` ends the thinking, `finish_reason` is `length`, only `reasoning_content` has text, and `content` is empty or missing. Show this case to the user.
+**An answer without text:** the thinking counts as answer tokens. If `max_tokens` ends the thinking, `finish_reason` is `length`, only `reasoning` has text, and `content` is empty or missing. Show this case to the user.
 Without `max_tokens`, a chat can use the rest of the context, so send the field only if the user sets it.
 
 **While the request waits** for longer than about one second, the stream starts with SSE comments, one each second and each time that something changes. OpenAI's clients ignore them.
@@ -220,6 +277,7 @@ The queue is fair between sessions: a session with many requests cannot hold bac
 |---|---|---|
 | 400 | `invalid_request_error` | a bad field or body |
 | 400 | `unknown_model` | no such model |
+| 400 | `images_not_supported` | this model takes only text |
 | 401 | `authentication_error` | no key, or a wrong key |
 | 404 | `not_found` | no such call or session |
 | 409 | `confirm_needed` | see `must_unload` |
@@ -231,6 +289,7 @@ The queue is fair between sessions: a session with many requests cannot hold bac
 | 503 | `gpus_locked` | a benchmark holds the cards |
 | 503 | `model_not_available` | the model is not installed yet |
 | 503 | `stopping` | the server stops |
+| 503 | `try_again` | only for agents: no room, or a chat needed the cards. See `retry_after` |
 | 504 | `timeout` | a load or an answer took too long |
 
 ## Other calls
@@ -245,12 +304,41 @@ The queue is fair between sessions: a session with many requests cannot hold bac
 - `POST /manager/reserve {"slots": [2, 3], "note": "training"}` keeps slots free of models. `POST /manager/release {"slots": [2, 3]}` ends that.
 - `GET /manager/status` is the same as `/manager/state`.
 
+## Logs
+
+The manager writes one line for each event to the journal of its service: `journalctl -u asrock-llm`. No line has the text of a chat, the API key or the name of a session.
+
+- **Loads and unloads:** `loading <model> on slots ...`, `ready <model> ... after N s`, `stopping <model> on slots ...: <reason>`, `stopped`, `load of <model> waits for cards`, `load of <model>: <why it failed>`.
+- **Reasons of `stopping`:** `exchange for <new model>, slots: <state of each slot>`, `unload call`, `no request for 15 minutes`, `reservation`, `it exited`, `failed load`, `the service stops`.
+- **Power limit:** `card N: the power limit was 175 W, set to 150 W`.
+- **Requests:** `request` and then `key=value` fields. A field without a value is not in the line.
+
+| field | meaning |
+|---|---|
+| `id` | the `X-Request-Id` of the client, else a new one |
+| `model` | the variant. In a refused request, the name that the client sent, with only the characters `A-Z a-z 0-9 . _ : @ / -` and at most 80 of them |
+| `priority` | `chat` or `agent` |
+| `session` | the first 12 hex characters of the SHA-256 of `session_id` |
+| `slot`, `streams` | the slot, and the requests that run on this copy at the start, with this one |
+| `status` | the HTTP status. A stream that failed after its start has the status of the error, or 200 if the engine stopped it |
+| `wait_ms` | from the arrival to the slot: the queue, the load and the wait for cards together |
+| `prompt`, `cached`, `cache_source`, `answer` | tokens of the prompt, those from the cache and from where, and tokens of the answer |
+| `store_miss=1` | the session had 2,048 tokens or more in the store, and nothing came from the cache |
+| `ttft_ms`, `prompt_tok_s`, `answer_tok_s` | the engine's own times. The first does not include `wait_ms` |
+| `end` | `ok`, `client_left`, `cut` (the engine ended without a last chunk), `engine_error` (the engine stopped the stream), or the `type` of the manager's error |
+| `err` | the `type` of an error of the engine. Its message can quote the chat, so it is not in the log |
+| `total_ms` | from the arrival to the end |
+
+**Engine logs:** `logs/replica_N.log` in the folder of the service is the log of the present or last copy on slot N. At the next load it gets the name `replica_N.<UTC time of its end>.log`, or `.failed.log` if the load failed.
+The last 10 files of each slot stay. The engine can write the last 600 characters of an answer to its log if it does not understand a tool call (`TOOL_PARSE_MISS`, `TOOL_PARSE_RECOVERED`). The manager removes that part when it renames the file.
+
 ## What the manager asks from the engine
 
 The manager passes `session_id` in the request body to the engine, unchanged, and uses two calls. An engine that answers 404 to them still works: `cache` is then `unknown`.
 
 - `GET /xenithium/v1/sessions`: `{"sessions": [{"id", "tokens", "bytes", "level", "last_used_at_ms", "expires_at_ms", ...}]}`, all sessions of this model that the engine can continue, from any slot.
 - `DELETE /xenithium/v1/sessions/<id>`: 200, or 404 if it has no such session. The manager sends it to each loaded copy.
+- `session_class` in the request body, `chat` or `agent`, for the KV store. An engine that does not know it ignores it.
 - `GET /xenithium/v1/status`: `kv.full_speed_tokens`, the limit for the queue. Without it, the manager uses `kv_limit_tokens` of `models.json`.
 
 The store itself is described in `docs/kv-store.md`. The manager turns it on with `kv_store_dir` in `models.json` (the folder) and `kv_store_disk_gib` (its limit; then the chat that was used least recently goes first), for each variant with `"kv_store": true`. The model list shows `kv_store`. It is on for all variants of Qwen4, Muse and Qwen3.8.
