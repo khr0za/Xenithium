@@ -64,7 +64,8 @@ What the engine adds for it:
 
   `rtn --group 32` with `assemble --expert-group 32` bakes format `w8g32` instead: one bf16 scale per 32 consecutive
   inputs of a row, 1,671,168 bytes per card and expert at TP2 (15.94 GiB of experts per card), W8A16 only.
-  `assemble --ple src` keeps the source's n-gram table as it is: hard links on the same file system.
+  `assemble --ple src` keeps the source's n-gram table as it is: hard links on the same file system. This is the
+  most exact 8-bit form; serve it with `XEN_DENSE_SCALES=group32` (below).
 - **A ready-to-run int4 checkpoint** in that layout (AutoRound-tuned W4A16 experts, BF16 trunk, int8 n-gram rows,
   the MTP layer's experts) is published as
   [`Wrapzii/Qwen4-35B-A3B-Abliterated-W4A16-AutoRound`](https://huggingface.co/Wrapzii/Qwen4-35B-A3B-Abliterated-W4A16-AutoRound):
@@ -148,6 +149,41 @@ are refused. For the checkpoint's numbers at their highest precision set `XEN_KV
 ./build/blueshift-server --model ~/models/qwen4-35b-a3b-fp8 --tp 2 --mtp self ...      # FP8 as published
 ./build/blueshift-server --model ~/models/qwen4-35b-a3b-int8 --tp 2 --w8-expert-act int8 ...   # int8 experts, prompts on W8A8
 ```
+
+### The most exact 8-bit form
+
+`XEN_DENSE_SCALES=group32` gives the int8 trunk one scale per 32 weights instead of one per row (the hyper-connections
+and the shared expert then load in bf16), and a `w8g32` folder does the same for the experts. With one scale per row a
+picture's few very large columns cost the most: a recorded click answered y 488 instead of 375. Two Arc Pro B70 at
+150 W, DFlash 2 drafter, one run each; KLD in nats per token against the BF16 model in fp32 arithmetic (text: against
+its bf16 arithmetic):
+
+| experts, trunk, KV | text KLD: written / prompt / 16 streams | 5 pictures, 240 fixed tokens | 1 / 4 / 8 / 16 streams, tok/s | 16K prompt, tok/s |
+|---|---|---|---|---:|
+| FP8, int8 rows, bf16 (the defaults) | 0.0174 / 0.0185 / 0.0149 | 0.054 +- 0.014 | 283 / 644 / 736 / 856 | 8,539 |
+| FP8, `XEN_DENSE_BYTES=2`, bf16 | 0.0136 / 0.0147 / 0.0130 | 0.038 +- 0.008 | 229 and 251 / 543 / 653 / 762 | 7,769 |
+| FP8, `group32`, bf16 | 0.0158 / 0.0148 / 0.0135 | 0.033 +- 0.006 | 281 / 609 / 715 / 824 | 7,940 |
+| `w8g32`, `group32`, bf16 | 0.0129 / 0.0143 / 0.0112 | 0.029 +- 0.005 | 275 / 598 / 693 / 791 | 7,732 |
+| `w8g32`, `group32`, int8 | 0.0123 / 0.0123 / 0.0108 | 0.020 +- 0.004 | 268 / 578 / 690 / - | 8,647 |
+
+With the last two forms every expert stays on two 32 GB cards with a KV pool of 660,000 (bf16) and 1,250,000 (int8)
+tokens, images on.
+
+What each part alone does to the 5 pictures, all else exact (Transformers on the CPU, fp32; standard error):
+
+| part | KLD |
+|---|---|
+| FP8 experts | 0.027 |
+| `w8g32` experts | 0.011 +- 0.002 |
+| GDN, attention and `lm_head` with a scale per 32 weights and int8 prompt activations per 128 columns | 0.020 +- 0.004 |
+| the shared expert as int8 rows | 0.019 +- 0.004 |
+| every bf16 rounding of the text model | 0.020 +- 0.004 |
+| the same without the rounding of the streams between the layers | 0.021 +- 0.005 |
+| the GDN's bf16 roundings alone | 0.018 +- 0.005 |
+| the attention's bf16 roundings alone | 0.009 +- 0.002 |
+
+So fp32 streams would gain nothing, and more exact weights alone cannot bring the pictures much below 0.02. 120 clicks
+do not separate two of these forms (the noise is about 8 of 120).
 
 KV per token per card at TP2 (11 QSA layers with the MTP layer, bf16 indexer cache):
 
