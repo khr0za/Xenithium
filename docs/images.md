@@ -72,3 +72,15 @@ image.
 The weights are BF16. What an encoder adds up stays in fp32: in BF16, Qwen4's image rows were 3% off, and that alone moved
 its answers by 0.007 to 0.041 nats per token. `tools/vision_check/vision_ref.py` compares the engine with the model's own
 Transformers code on the CPU: the image rows, and the KLD of the tokens that the engine writes.
+
+**Qwen4-35B-A3B needs `XEN_DENSE_SCALES=group32` for pictures.** With the default (one int8 scale for each row of the trunk) it
+gave a wrong click with 99% certainty where Transformers and the finer form are right. Measured on two B70 cards at 150 W, BF16
+KV, one run:
+
+| Form of Qwen4 | KLD on 5 pictures | Text KLD | tok/s at 1 / 4 / 8 streams | 16K prompt, tok/s |
+|---|---|---|---|---|
+| int8 trunk with a scale for each row, FP8 experts | 0.054 | 0.0174 | 283 / 644 / 736 | 8,539 |
+| int8 trunk and int8 experts with a scale for each 32 weights | 0.029 | 0.0129 | 275 / 598 / 693 | 7,732 |
+
+The picture KLD is over 240 fixed tokens, against the original weights in fp32. Its standard error is 0.014 in the first row and
+0.005 in the second. The original weights in BF16 arithmetic have 0.037 on the tokens of an earlier test.
