@@ -185,7 +185,7 @@ int cmd_seqs_run(const std::string &model, const std::string &ppl, int nseq, int
                  const std::string &hot_rank, double reserve_gib, int threads, int kv_bytes, int64_t hot = -1, int pf_chunk = 0);  // seqs.cpp
 int cmd_prefix35(const std::string &model, const std::string &ppl, int64_t prompt_len, int generate, int64_t context, int threads, int turns);
 int cmd_prefix_run(const std::string &model, const std::string &ppl, const std::string &mtp, int64_t prompt_len, int generate, int turns,
-                   const std::string &hot_rank, int threads);  // prefix.cpp
+                   const std::string &hot_rank, int threads, int64_t pf_chunk = 0);  // prefix.cpp
 int cmd_select35(const std::string &model, const std::string &ppl, const std::string &lens, const std::string &docs, const std::string &budgets,
                  int generate, int reps, int threads, int pf_chunk);  // qwen35_select.cpp
 int cmd_serve_run(const std::string &model, const std::string &ppl, int nseq, int prompt_len, int generate, int64_t context, int pf_chunk,

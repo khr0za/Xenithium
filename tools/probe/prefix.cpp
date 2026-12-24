@@ -1,6 +1,6 @@
 // Changed by khr0za.
 // blueshift-probe prefix: the qwen38 prefix cache, one load for every part.
-// prefix --model DIR --ppl F [--mtp DIR] [--prompt-len P] [--generate G] [--seqs TURNS] [--hot-rank F]
+// prefix --model DIR --ppl F [--mtp DIR] [--pf-chunk N] [--prompt-len P] [--generate G] [--seqs TURNS] [--hot-rank F]
 // 0. call boundaries: a prompt's last k rows in a call of their own vs inside the previous calls (which cuts keep the
 // bits: the engine only resumes at cuts that do, StepModel:snap_align);
 // 1. model level: snap_save / restore after other text over the slot / fork into another slot / the engine's order
@@ -90,7 +90,7 @@ struct Sink final : core::EventSink {
 }  // namespace
 
 int cmd_prefix_run(const std::string &model, const std::string &ppl, const std::string &mtp, int64_t prompt_len, int generate, int turns,
-                   const std::string &hot_rank, int threads) {
+                   const std::string &hot_rank, int threads, int64_t pf_chunk) {
   int failures = 0;
   auto check = [&](bool ok, const std::string &what) {
     std::printf("[%s] %s\n", ok ? "PASS" : "FAIL", what.c_str());
@@ -121,6 +121,7 @@ int cmd_prefix_run(const std::string &model, const std::string &ppl, const std::
   mo.prefill_fetch = g_pf_fetch;
   mo.gdn_scan = g_gdn_scan;
   mo.threads = threads;
+  if (pf_chunk > 0) mo.prefill_chunk = static_cast<int>(pf_chunk);
   mo.slots = 3;
   const int64_t need = P + 6000 + static_cast<int64_t>(turns) * 2200;
   mo.context = (need + 63) / 64 * 64;
@@ -412,7 +413,7 @@ int cmd_prefix_run(const std::string &model, const std::string &ppl, const std::
   // there: == the same prompt cold. The drafter's oldest context rows are gone, so its drafts may differ.
   if (m.snap_inside()) {
     const int64_t C0 = P / 2 / 64 * 64;
-    const std::pair<int64_t, int64_t> kCalls[] = {{190, 128}, {256, 64}, {700, 640}, {1500, 768}, {2000, 1920}, {chunk, chunk - 64}};  // rows, the position in them
+    const std::pair<int64_t, int64_t> kCalls[] = {{190, 128}, {256, 64}, {700, 640}, {1500, 768}, {2000, 1920}, {chunk, chunk / 2}, {chunk, chunk - 64}};  // rows, the position in them
     for (const auto &[n, at] : kCalls) {
       const int64_t S = C0 + at;
       if (at >= n || n > chunk) continue;

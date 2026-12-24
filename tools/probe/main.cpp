@@ -2070,7 +2070,7 @@ int main(int argc, char **argv) {
       return v;
     }(), o.spec, o.depth, o.mtp_kv_bytes_set ? o.mtp_kv_bytes : 1, o.mtp_dense_bytes, o.mtp_vocab, o.mtp_dump, o.seqs > 1 ? o.seqs : 0, o.seq_tokens, o.seq_depths, o.step_ab, o.step_shapes, o.step_reps, o.profile_card, o.step_opts, o.kv_pool, o.kv_scramble);
     if (cmd == "prefix")
-      return cmd_prefix_run(o.model, o.ppl, o.mtp, o.prompt_len, o.generate, o.seqs > 1 ? o.seqs : 6, o.hot_rank, o.threads);
+      return cmd_prefix_run(o.model, o.ppl, o.mtp, o.prompt_len, o.generate, o.seqs > 1 ? o.seqs : 6, o.hot_rank, o.threads, o.pf_chunk);
     if (cmd == "prefix35")
       return cmd_prefix35(o.model, o.ppl, o.prompt_len, o.generate, o.context_set ? o.context : 0, o.threads, o.seqs > 1 ? o.seqs : 6);
     if (cmd == "select35") return cmd_select35(o.model, o.ppl, o.pf_lens, o.docs, o.sel_budgets, o.generate, o.step_reps, o.threads, static_cast<int>(o.pf_chunk));
