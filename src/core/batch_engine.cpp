@@ -746,9 +746,11 @@ double BatchEngine::recent_step_ms() const {
   return v[n / 2];
 }
 
-double BatchEngine::prefill_part_budget_ms() const {
+double BatchEngine::prefill_part_budget_ms(double share) const {
   if (cfg_.prefill_part_ms <= 0) return 0;
-  return std::max(cfg_.prefill_part_ms, recent_step_ms());
+  const double part = std::max(cfg_.prefill_part_ms, recent_step_ms());
+  // One decode step runs between two parts, so a share above a half needs parts longer than a step.
+  return cfg_.prefill_share_max > 0 && share > 0.5 && share < 1 ? part * share / (1 - share) : part;
 }
 
 std::pair<double, double> BatchEngine::pf_fit() const {
@@ -4658,8 +4660,9 @@ void BatchEngine::loop() {
       const bool pf_shared = pf_decoding && pf_share > 0 && pf_share < 1;
       const bool pf_waiting_now = pf_pend_.active || best < active_.size();
       const auto pf_now = clock::now();
+      const double part_ms = prefill_part_budget_ms(pf_share);
       const double credit_cap = cfg_.prefill_part_ms > 0
-                                    ? std::clamp(cfg_.prefill_part_ms, 10.0, 60.0)
+                                    ? std::max(std::clamp(cfg_.prefill_part_ms, 10.0, 60.0), cfg_.prefill_share_max > 0 ? part_ms : 0.0)
                                     : (cfg_.itl_guard ? std::clamp(cfg_.prefill_stall_ms > 0 ? cfg_.prefill_stall_ms : 60.0, 25.0, 60.0) : 60.0);
       if (!pf_shared) {
         pf_credit_ms_ = 0;
@@ -4679,7 +4682,6 @@ void BatchEngine::loop() {
         drain_pp2_inflight(done, gen_add, step_add, /*retire_now=*/false);
       }
       // a prompt's input work runs in parts of about part_ms while others decode, else whole
-      const double part_ms = prefill_part_budget_ms();
       const double inputs_budget_ms = pf_decoding ? part_ms : 0;
       if (pf_hold) {
         std::lock_guard<std::mutex> lk(stats_mu_);

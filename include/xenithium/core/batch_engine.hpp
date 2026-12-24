@@ -1205,8 +1205,9 @@ class BatchEngine final : public Engine {
   // The length of a prompt part while others decode: BatchConfig::prefill_part_ms, or the recent decode step when that
   // is longer. Why: the decoders lose the call's whole time whatever the part count, while every part adds a step to
   // the new request's first token; a part no longer than the step keeps the decoders' gap within two steps.
+  // With prefill_share_max and a share above a half: longer by share / (1 - share), else the prompts never reach it.
   // 0 = parts off.
-  [[nodiscard]] double prefill_part_budget_ms() const;
+  [[nodiscard]] double prefill_part_budget_ms(double share) const;
   uint64_t log_prefill_tokens_ = 0;
   uint64_t log_gen_tokens_ = 0;  // generated in the log interval (StepModel::status_note)
   double log_prefill_s_ = 0;

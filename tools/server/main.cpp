@@ -255,6 +255,7 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
   bc.prefill_cohort = xenithium::util::env_unless_zero("XEN_PREFILL_COHORT");
   if (o.prefill_fair) {
     bc.prefill_cohort_rows = serve::kFairCohortRows;
+    bc.prefill_share = serve::kFairShare;
     bc.prefill_share_max = serve::kFairShareMax;
     bc.prefill_age_rows_s = serve::kFairAgeRowsPerS;
   }

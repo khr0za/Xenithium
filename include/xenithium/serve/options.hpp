@@ -21,6 +21,7 @@ inline constexpr int kQsaPrefillRowsAuto = -1;
 // --prefill-fair (Options::prefill_fair)
 inline constexpr int kFairPromptRows = 2048;    // the rows of a prompt call while others decode
 inline constexpr int kFairCohortRows = 8192;    // BatchConfig::prefill_cohort_rows
+inline constexpr double kFairShare = 0.7;       // BatchConfig::prefill_share
 inline constexpr double kFairShareMax = 0.8;    // BatchConfig::prefill_share_max
 inline constexpr int kFairAgeRowsPerS = 1000;   // BatchConfig::prefill_age_rows_s
 
