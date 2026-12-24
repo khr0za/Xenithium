@@ -466,7 +466,7 @@ void test_store_layout() {
                                              {"XEN_PREFIX_LIVE", "1"}, {"XEN_W8_PF_A8", "off"}, {"XEN_PF_ONEDNN", "1"}})
     if (text({{key, value}}) == base) same += key + " ";
   for (const auto &[key, value] : st::Values{{"XEN_PORT", "9000"}, {"XEN_SLOTS", "16"}, {"XEN_KV_POOL_TOKENS", "524288"}, {"XEN_HOT", "10000"},
-                                             {"XEN_Q38_CARD", "1"}, {"XEN_KV_LEND", "off"}, {"XEN_KV_ADMIT", "pool"}, {"XEN_KV_STORE_DIR", "/kv"},
+                                             {"XEN_Q38_CARD", "1"}, {"XEN_VISION", "1"}, {"XEN_KV_LEND", "off"}, {"XEN_KV_ADMIT", "pool"}, {"XEN_KV_STORE_DIR", "/kv"},
                                              {"XEN_PREFIX_CACHE_GIB", "16"}, {"XEN_LOOKUP", "0"}, {"XEN_TEMPERATURE", "0.7"}, {"XEN_SERVED_NAME", "x"},
                                              {"XEN_PF_LOG", "1"}, {"XEN_MODEL", "/copy/m"}})
     if (text({{key, value}}) != base) other += key + " ";

@@ -83,8 +83,8 @@ constexpr std::string_view kNoStoredBytes[] = {
     // names, addresses, access (the chat template: the text is in the keys)
     "XEN_SERVED_NAME", "XEN_CHAT_TEMPLATE", "XEN_HOST", "XEN_PORT", "XEN_CORS_ORIGIN", "XEN_ADMIN_TOKEN", "XEN_API_KEYS_FILE", "XEN_PRESET_NAME",
     "XEN_LOOPBACK_ADMIN",
-    // images: only the part before the first one is stored
-    "XEN_VISION_MAX_PIXELS", "XEN_VISION_IMAGES", "XEN_MEDIA_URLS", "XEN_MEDIA_DOMAINS", "XEN_MEDIA_TIMEOUT", "XEN_VISION_FFMPEG",
+    // images: the rows of a text are the same with image input on and off, and the keys name an image by its scaled pixels
+    "XEN_VISION", "XEN_VISION_MAX_PIXELS", "XEN_VISION_IMAGES", "XEN_MEDIA_URLS", "XEN_MEDIA_DOMAINS", "XEN_MEDIA_TIMEOUT", "XEN_VISION_FFMPEG",
     "XEN_VIDEO_MAX_PIXELS", "XEN_VIDEO_FPS", "XEN_VISION_PROFILE",
     // how much is held at once, and which card or memory holds it
     "XEN_SLOTS", "XEN_CARD", "XEN_Q38_CARD", "XEN_KV_POOL_TOKENS", "XEN_RESERVE", "XEN_HOT", "XEN_HOT_GIB", "XEN_HOT_RANK", "XEN_HOT_RANK_FILE",
