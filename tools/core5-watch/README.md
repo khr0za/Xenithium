@@ -7,6 +7,7 @@ write. It does not change the server. Python standard library only.
 core5-watch report --hours 24              # a summary, the problems (the worst first), and the last 10 requests with the state of the cards
 core5-watch report --hours 24 --json       # the same for a program
 core5-watch power --days 7                 # for each day: average and highest watts, kWh, hours with all cards unused
+sudo core5-watch watts                     # the CPUs and the cards now: the average of 60 s, after 60 to 120 s. It keeps no card awake
 python3 -m unittest test_core5_watch.py    # the tests, no GPU necessary
 ./install.sh                               # on the computer: installs or updates the unit core5-watch and the command
 ```

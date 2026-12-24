@@ -4,6 +4,7 @@
 core5_watch.py [--config FILE] collect
 core5_watch.py [--config FILE] report [--hours 24] [--requests 10] [--json]
 core5_watch.py [--config FILE] power [--days 7] [--json]
+core5_watch.py [--config FILE] watts [--json]        (as root: the average watts of the next full minute)
 """
 import argparse, bisect, csv, fcntl, glob, gzip, hashlib, json, os, re, selectors, shutil, subprocess, sys, time, urllib.request
 from datetime import datetime, timedelta, timezone
@@ -760,6 +761,22 @@ def add_cards(cfg, start, system, items):
             x["cards"] = None
 
 
+def watts_now(cfg):
+    """The average watts of 60 s. It starts at second 15 of a minute and takes 60 to 120 s: Power.counters has the reason."""
+    cards = Cards(cfg["cards"])
+    power = Power(cfg, cards, CpuEnergy())
+
+    def take():
+        cards.holders = {c: cards.clients(c) for c in range(len(cfg["cards"]))}
+        return power.cpu.watts(), power.counters(time.time())
+    time.sleep((POWER_AT + 0.5 - time.time()) % 60)
+    take()
+    time.sleep(60)
+    cpu, watts = take()
+    return {"time": round(time.time()), "cpu_w": cpu, "card_w": {c: round(watts[c], 1) if c in watts else None for c in cards.holders}, "used_cards": [c for c, p in cards.holders.items() if p],
+            "cpu_sum_w": round(sum(cpu), 1), "card_sum_w": round(sum(watts.values()), 1), "sum_w": round(sum(cpu) + sum(watts.values()), 1)}
+
+
 def when(t):
     d = datetime.fromtimestamp(t, EASTERN)
     return f"{d:%b} {d.day}, {d.hour % 12 or 12}:{d:%M:%S %p %Z}"
@@ -830,11 +847,23 @@ def main():
     p = sub.add_parser("power", help="print the power of each day")
     p.add_argument("--days", type=int, default=7)
     p.add_argument("--json", action="store_true")
+    n = sub.add_parser("watts", help="print the average watts of the next full minute (as root)")
+    n.add_argument("--json", action="store_true")
     args = ap.parse_args()
     cfg = {**CONFIG, **json.loads(read(args.config))}
     cfg["dir"] = os.path.expanduser(cfg["dir"])
     if args.command == "collect":
         return collect(cfg)
+    if args.command == "watts":
+        x = watts_now(cfg)
+        if args.json:
+            return print(json.dumps(x))
+        print(f"Average of the 60 s before {when(x['time'])}")
+        for i, v in enumerate(x["cpu_w"]):
+            print(f"CPU {i}: {v} W")
+        for c, v in x["card_w"].items():
+            print(f"card {c}: " + (f"{v} W" if v is not None else "not read, because idle-power.timer is off or a program holds the lock of all cards") + ("" if c in x["used_cards"] else ", unused"))
+        return print(f"CPUs {x['cpu_sum_w']} W + cards {x['card_sum_w']} W = {x['sum_w']} W")
     if args.command == "power":
         midnight = datetime.now(EASTERN).replace(hour=0, minute=0, second=0, microsecond=0)
         days = power_days(cfg, (midnight - timedelta(days=args.days - 1)).timestamp(), time.time())
