@@ -84,3 +84,7 @@ KV, one run:
 
 The picture KLD is over 240 fixed tokens, against the original weights in fp32. Its standard error is 0.014 in the first row and
 0.005 in the second. The original weights in BF16 arithmetic have 0.037 on the tokens of an earlier test.
+
+**Qwen3.8-27B and Muse-Glimmer-1.5-30B** have a KLD of 0.0028 and 0.0023 on the same 5 pictures (240 tokens that the engine
+wrote), with int8 weights and a scale for each 32. In the separate call
+Qwen3.8 hit 96 of 98 targets and Muse 82 of 98.
