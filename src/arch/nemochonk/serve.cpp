@@ -32,6 +32,7 @@ class NemoChonkBackend final : public serve::Backend {
         vision_(o.vision ? VisionConfig::parse(cfg) : VisionConfig{}),
         model_(loader_, fab_, cfg.dir(), make_opts(o, vision_, static_cast<int>(fab_.size()))),
         adapter_(model_) {
+    if (o.prefill_fair) adapter_.set_long_rows(serve::kFairPromptRows);
     const auto &st = model_.load_stats();
     std::fprintf(stderr,
                  "server: nemochonk loaded in %.1fs (dense %.1fs, experts %.1fs), ~%.2f GiB VRAM/card, TP=%d, slots=%d, ctx=%lld, kv=%s, drafter=%s, experts=%lld/%lld hot\n",
@@ -61,7 +62,7 @@ class NemoChonkBackend final : public serve::Backend {
 
   core::StepModel &step_model() override { return adapter_; }
   int64_t vocab() const override { return model_.config().vocab; }
-  double prefill_part_ms() const override { return 12; }  // or a decode step, when that is longer
+  double prefill_part_ms() const override { return adapter_.prefill_layers() > 0 ? 12 : 0; }  // or a decode step, when that is longer
   void drain() override { model_.drain(); }
   server::MediaHook *media() override { return images_.get(); }
 

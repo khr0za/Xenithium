@@ -270,6 +270,7 @@ ModelOptions model_options_at(const serve::Options &o, const model::ModelConfig 
   mo.kv_pool_tokens = o.kv_pool_tokens >= 0 ? o.kv_pool_tokens : serve::shared_pool_auto(o.slots, o.context, Config::parse(cfg).max_positions);
   mo.kv_pool_fill = o.kv_pool_tokens < 0;  // auto: also the VRAM every routed expert leaves (ModelOptions::kv_pool_fill)
   mo.snap_gib = o.prefix_cache ? o.prefix_cache_gib : 0;  // the prefix cache's snapshot store
+  mo.snap_inside = o.prefill_fair;
   mo.mtp_vocab = o.draft_vocab;  // the drafter's lm_head on the draft vocabulary (0 = all)
   mo.rank_file = o.hot_rank;  // read when it exists (the placement), recorded while serving
   mo.moe_cpu.mode = o.moe_cpu;  // the decode MoE's CPU path for cold experts
@@ -616,6 +617,7 @@ class Backend final : public serve::Backend {
     }
     adapter_ = std::make_unique<StepModelAdapter>(*model_);
     adapter_->set_depth(o_.mtp_depth);
+    if (o_.prefill_fair) adapter_->set_long_rows(serve::kFairPromptRows);
     adapter_->set_step_rows(step_rows_of(o_));  // --step-rows / XEN_STEP_ROWS, 0 = this setup's default
     std::fprintf(stderr, "server: steps of up to %d rows\n", adapter_->max_rows());
     if (o_.conf_rows != 0 && m.has_dflash()) model_->dflash()->keep_draft_probs(true);  // --conf-rows: what the steps rank by

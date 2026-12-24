@@ -72,6 +72,9 @@ inline constexpr size_t kMoeCpuStateBytes = 4096;
 // This card count runs prompt calls by owner rows (Model::pf_owner_cards): four cards, or two with
 // ModelOptions::prefill_owner_rows_tp2.
 [[nodiscard]] bool prefill_owner_rows(const ModelOptions &opt, int cards);
+// This load takes prefix-cache snapshots from inside a prompt call (ModelOptions::snap_inside): its lanes and the
+// recurrence's scan reach the position.
+[[nodiscard]] bool snap_inside_on(const ModelOptions &opt, int cards);
 // The GDN in_proj_qkv matrices load as int8 under these options (no bf16_tensors, gdn_w4 or w4_tensors override
 // reaches them: dense_plan_of).
 [[nodiscard]] bool gdn_qkvz_int8(const Config &cfg, const ModelOptions &opt);
@@ -151,6 +154,10 @@ struct DecodeBytes {
   // One slot's state outside its KV pages, the target's part of a prefix-cache snapshot (Model::snap_pieces: every GDN
   // layer's S and windows, every QSA ring, the PLE ring).
   [[nodiscard]] size_t snapshot_bytes() const;
+  // A snapshot from inside a prompt call (Model::snap_take): per GDN layer S and one window, then the PLE ring.
+  static constexpr size_t kCaptureAlign = 64;
+  [[nodiscard]] size_t capture_layer_bytes() const;
+  [[nodiscard]] size_t capture_bytes() const;
 };
 [[nodiscard]] DecodeBytes decode_bytes(const Config &cfg, const ModelOptions &opt, const ModelDims &d, int card);
 // The routed experts' blob table on a card ([layer][per card] pointers; allocated as it is once the experts load).

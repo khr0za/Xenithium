@@ -118,6 +118,7 @@ bool Model::prefill_advance(int layers) {
 void Model::prefill_abort() {
   if (pf_run_)
     for (const PfRun::Seg &g : pf_run_->segs) seqs_[static_cast<size_t>(g.slot)].broken = true;  // never resumed live
+  capt_.pos = -1;
   pf_run_.reset();
 }
 
@@ -310,6 +311,19 @@ void Model::pf_start(std::span<const PrefillSeg> segs, int row_base, const std::
   const Seq &sq = seqs_[static_cast<size_t>(R.slot)];
   R.pos0 = R.segs[0].pos0;
   R.gp0 = R.segs[0].gp0;
+  // An armed snapshot inside this call: the lanes take it (pf_lane_attention, pf_owner_ple).
+  const bool inside = capt_.slot == R.slot && R.segs.size() == 1 && pf_lane_count(m) > 0 && capt_.arm % k::kGdnChunk == 0 &&
+                      capt_.arm - R.pos0 >= k::kPleRing && capt_.arm < R.pos0 + m;
+  capt_.pos = inside ? capt_.arm : -1;
+  capt_.arm = -1;
+  capt_.ready = false;
+  if (inside) {
+    capt_.mrope = sq.mrope;  // (with M-RoPE pf_mrope_rows sets it)
+    capt_.ple = sq.ple_ctx;
+    capt_.ple_ev.clear();
+    if (ple_tab_)
+      for (int64_t r = 0; r < capt_.pos - R.pos0; ++r) capt_.ple.push(ple_tab_->layout(), ple_token(R.tokens[static_cast<size_t>(r)]));
+  }
   R.mr_rows = R.segs.size() == 1 && pf_mrope_rows(R, sq);  // M-RoPE: the rows' deltas (records below) and composed rows
   if (const int lanes = R.segs.size() == 1 ? pf_lane_count(m) : 0; lanes > 0) {  // the rows by owner, in lanes
     // A lane ends where a call may end and keep every bit: at a position that is a multiple of kPfLaneAlign, at least
@@ -907,7 +921,19 @@ void Model::pf_lane_attention(int lane, int layer) {
         sc.ab_in = K.pf.gx_ab + (static_cast<size_t>(ln.r0) * nc_ + static_cast<size_t>(c)) * abn;
         sc.ab_ld = nc_ * abn;
       }
+      const int64_t snap_row = capt_.pos - R.pos0 - ln.r0;  // the armed snapshot's position as a row of the lane
+      const bool snap = capt_.pos >= 0 && snap_row > 0 && snap_row <= ln.m;
+      char *cap = snap ? capt_layer(c, layer) : nullptr, *cap_win = snap ? cap + g.slot_S * sizeof(float) : nullptr;
+      if (snap && snap_row < ln.m) {
+        rs.snap_pos = static_cast<int>(capt_.pos);
+        rs.snap_S = reinterpret_cast<float *>(cap);
+        rs.snap_win = reinterpret_cast<bf16 *>(cap_win);
+      }
       k::gdn_rows(fab_.compute(c), gs_.shape_of(c), ln.m, K.pf.xa + at, gs_.w[c][layer], rs, sc, wire_of(pw), pf_pair_parity_, K.pf.ya + at);
+      if (snap && snap_row == ln.m) {  // the lane ends there: its final state
+        k::copy_by_kernel(fab_.compute(c), cap, rs.S, g.slot_S * sizeof(float));
+        k::copy_by_kernel(fab_.compute(c), cap_win, rs.win_out, g.slot_win * 2);
+      }
     } else {
       k::QsaRowsScratch &sc = qscs[c];
       sc = K.pf.qsa;
@@ -1052,6 +1078,12 @@ void Model::pf_owner_ple(int layer) {
       const PfRun::Lane &ln = R.lanes[static_cast<size_t>(j)];
       const RowRange own = lane_own_rows(K.pf.lane[j], c, ln.r0, ln.m);
       k::ple_rows_conv(q, ps_.shape, own.lo, own.hi, R.m, R.pos0, ps_.w[c], ps, K.pf.ple, R.cs[static_cast<size_t>(c)].residual(), j == lanes - 1);
+      if (capt_.pos < 0) continue;
+      // the armed snapshot's ring: the kPleRing rows before its position (a multiple of kPleRing: in the ring's order)
+      const int snap_lo = static_cast<int>(capt_.pos - R.pos0) - k::kPleRing, lo = std::max(own.lo, snap_lo), hi = std::min(own.hi, snap_lo + k::kPleRing);
+      if (lo < hi)
+        capt_.ple_ev.push_back(q.memcpy(capt_.ple_host + static_cast<size_t>(lo - snap_lo) * C * 2, K.pf.ple.x + static_cast<size_t>(lo) * C,
+                                        static_cast<size_t>(hi - lo) * C * 2));
     }
   }
   pf_mark(1);
@@ -1981,6 +2013,7 @@ void Model::pf_finish() {
   if (mrope_on_) sq.mrope = R.mr_after;  // the slot's M-RoPE positions with the call's rows
   sq.last_rows = 0;  // every GDN layer committed its rows: the next step replays nothing
   sq.pf_committed = true;  // a snapshot may be taken now
+  capt_.ready = capt_.pos >= 0;
   pf_heads_ = {{R.slot, (m - 1) % k::kDecodeRows}};  // the head ran on the call's last 4-row slice
   if (steer_ && next_after < 0) steer_->track.prompt_row(R.slot, {steer_->route_pin, static_cast<size_t>(W)});  // (the head's wait is behind)
   pf_run_.reset();
@@ -2388,8 +2421,15 @@ bool Model::pf_mrope_rows(PfRun &R, const Seq &sq) {
   // the positions after the call keep the last kQsaCompress rows: a short call's rows and the ones before it
   for (int j = 1; j <= k::kQsaCompress - std::min(m, k::kQsaCompress) && P0 - j >= 0; ++j) after.keep(P0 - j, sq.mrope.before(P0 - j));
   int64_t d = sq.mrope.delta;
+  auto snap_at = [&](int64_t P) {  // the slot's positions before row P, for the armed snapshot
+    if (P != capt_.pos) return;
+    capt_.mrope = after;
+    capt_.mrope.end = P;
+    capt_.mrope.delta = d;
+  };
   if (!any) {  // text from the slot's delta: the records rope it
     for (int r = 0; r < m; ++r) {
+      snap_at(P0 + r);
       const int64_t p = P0 + r + d;
       after.keep(P0 + r, {p, p, p});
     }
@@ -2403,6 +2443,7 @@ bool Model::pf_mrope_rows(PfRun &R, const Seq &sq) {
   model::MropeImage im;
   for (int r = 0; r < m; ++r) {
     const int64_t P = P0 + r;
+    snap_at(P);
     R.mr_delta[static_cast<size_t>(r)] = d;
     const bool img = ids[r] >= cfg_.vocab && vis_->image(ids[r], im);
     Thw thw{};

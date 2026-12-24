@@ -70,6 +70,7 @@ ModelVram card_vram(const Config &cfg, const ModelOptions &opt, const ModelDims 
   if (opt.snap_gib > 0 && !opt.calib) {
     v.state_bytes += page(fork_pages_bytes(d));
     v.scratch_bytes += page(dec.snapshot_bytes() + (mtp ? dec.qsa_ring_slot : 0));  // the MTP layer's ring is a piece too
+    if (snap_inside_on(opt, d.cards)) v.scratch_bytes += page(dec.capture_bytes());
   }
   return v;
 }
@@ -107,6 +108,10 @@ kernels::MoeShape model_moe_shape(const Config &cfg, const ModelOptions &opt, in
   s.w8_fused = util::fused(util::Fused::w8_shared);
   s.w8a8_fused = util::fused(util::Fused::w8a8_quant);
   return s;
+}
+
+bool snap_inside_on(const ModelOptions &opt, int cards) {
+  return opt.snap_inside && opt.snap_gib > 0 && !opt.calib && cards == 2 && prefill_owner_rows(opt, cards) && opt.gdn_scan && opt.mtp_dir.empty();
 }
 
 bool prefill_owner_rows(const ModelOptions &opt, int cards) { return cards == kMaxCards || (cards == 2 && opt.prefill_owner_rows_tp2); }
@@ -255,6 +260,10 @@ size_t DecodeBytes::snapshot_bytes() const {
   return static_cast<size_t>(gdn_layers) * (gdn_slot_S * sizeof(float) + kParities * gdn_slot_win * 2) + static_cast<size_t>(qsa_layers) * qsa_ring_slot +
          ple_slot_elems * 2;
 }
+
+size_t DecodeBytes::capture_layer_bytes() const { return (gdn_slot_S * sizeof(float) + gdn_slot_win * 2 + kCaptureAlign - 1) / kCaptureAlign * kCaptureAlign; }
+
+size_t DecodeBytes::capture_bytes() const { return static_cast<size_t>(gdn_layers) * capture_layer_bytes() + ple_slot_elems * 2; }
 
 // ---- the prompt chunk --------------------------------------------------------------------------------------------
 

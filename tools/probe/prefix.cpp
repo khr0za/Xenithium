@@ -127,6 +127,7 @@ int cmd_prefix_run(const std::string &model, const std::string &ppl, const std::
   mo.kv_pool_tokens = 3 * mo.context;
   mo.kv_pool_scramble = true;
   mo.snap_gib = 4;
+  mo.snap_inside = true;  // (with --prefill-owner-rows 1 on two cards)
   mo.mtp_dir = mtp;
   mo.mtp_vocab = g_q38_mtp_vocab;
   if (!g_dflash.empty()) {  // --dflash DIR = the DFlash 2 drafter (its rings in the snapshots) instead of --mtp
@@ -406,6 +407,38 @@ int cmd_prefix_run(const std::string &model, const std::string &ppl, const std::
                 static_cast<long long>(Rm), G - 1, kl(c3.logits, a5.logits), agree(c3.toks, a5.toks), G);
     check(same(a5, c3), "restore at " + std::to_string(Rm) + " after the slot decoded past it (the engine's order): == the cold prefill, bit for bit");
     m.snap_free(id4);
+  }
+  // a snapshot from inside a prompt call (snap_arm / snap_take), the slot decodes past it, then another continuation from
+  // there: == the same prompt cold. The drafter's oldest context rows are gone, so its drafts may differ.
+  if (m.snap_inside()) {
+    const int64_t C0 = P / 2 / 64 * 64;
+    const std::pair<int64_t, int64_t> kCalls[] = {{190, 128}, {256, 64}, {700, 640}, {1500, 768}, {2000, 1920}, {chunk, chunk - 64}};  // rows, the position in them
+    for (const auto &[n, at] : kCalls) {
+      const int64_t S = C0 + at;
+      if (at >= n || n > chunk) continue;
+      std::vector<int32_t> p3(text.begin(), text.begin() + S);
+      p3.insert(p3.end(), text.begin() + P + 9000, text.begin() + P + 9900);
+      ad.begin(2);
+      calls(2, p3, 0, static_cast<int64_t>(p3.size()), S);
+      const Out c3 = finish(2);
+      ad.begin(1);
+      calls(1, text, 0, C0);
+      m.kv_reserve(1, C0 + n + 64);
+      m.snap_arm(1, S);
+      ad.prefill(1, text.data() + C0, static_cast<int>(n), -1);
+      const int id = m.snap_take();
+      (void)finish(1);
+      const std::string what = "a snapshot at row " + std::to_string(at) + " of a call of " + std::to_string(n);
+      check(id >= 0 && m.snap_pos(id) == S && m.snap_take() == -2, what + ": taken once");
+      if (id < 0) continue;
+      m.kv_trim(1, S);
+      m.snap_restore(1, id);
+      calls(1, p3, S, static_cast<int64_t>(p3.size()));
+      const Out a6 = finish(1);
+      check(a6.logits == c3.logits && a6.toks == c3.toks, what + ": restored == the cold prefill, bit for bit (KL " + std::to_string(kl(c3.logits, a6.logits)) +
+                                                              ", drafts equal for " + std::to_string(agree(c3.drafts, a6.drafts)) + " of " + std::to_string(c3.drafts.size()) + ")");
+      m.snap_free(id);
+    }
   }
   // live: slot 0 continues after its G tokens with 1,000 new tokens; vs a cold prefill of the whole sequence
   {

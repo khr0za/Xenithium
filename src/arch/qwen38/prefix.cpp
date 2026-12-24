@@ -55,11 +55,28 @@ size_t Model::snap_bytes(int c) const {
   return b;
 }
 
-void Model::snap_copy(int slot, SnapRec &r, bool save) {
+char *Model::capt_layer(int c, int layer) const {
+  return capt_.buf[c] + static_cast<size_t>(std::ranges::find(gs_.layers, layer) - gs_.layers.begin()) * capt_.layer_bytes[c];
+}
+
+std::vector<std::pair<void *, size_t>> Model::capt_pieces(int c, int slot) const {
+  auto v = snap_pieces(c, slot);
+  size_t i = 0;
+  for (int l : gs_.layers) {
+    char *at = capt_layer(c, l);
+    v[i].first = at;
+    v[i + 1].first = v[i + 2].first = at + v[i].second;  // the window at the position, whatever parity reads it
+    i += 3;
+  }
+  v[i + qs_.layers.size()].first = capt_.buf[c] + gs_.layers.size() * capt_.layer_bytes[c];
+  return v;
+}
+
+void Model::snap_copy(int slot, SnapRec &r, bool save, bool captured) {
   for (int c = 0; c < nc_; ++c) {
     auto &q = fab_.compute(c);
     char *stage = static_cast<char *>(snap_stage_[c]);
-    const auto pieces = snap_pieces(c, slot);
+    const auto pieces = captured ? capt_pieces(c, slot) : snap_pieces(c, slot);
     size_t total = 0;
     for (const auto &p : pieces) total += p.second;
     // Kernels, not d2d memcpys the next step's kernels may overtake; the host copy and the kernels on each other's
@@ -110,6 +127,28 @@ int Model::snap_save(int slot) {
   r.used = true;
   if (dflash_) dflash_->settle(slot, std::numeric_limits<int64_t>::max());  // its deferred rows into the rings first
   snap_copy(slot, r, true);
+  return id;
+}
+
+int Model::snap_take() {
+  if (!capt_.ready) return -2;
+  const int id = snap_slot();
+  if (id < 0) return -1;
+  const int slot = capt_.slot;
+  const Seq &sq = seqs_[static_cast<size_t>(slot)];
+  SnapRec &r = snaps_[static_cast<size_t>(id)];
+  r.pos = capt_.pos;
+  r.rope_delta = sq.rope_delta;
+  r.mrope = capt_.mrope;
+  r.gdn_par = sq.gdn_par;
+  r.ple = capt_.ple;
+  r.used = true;
+  if (dflash_) dflash_->settle(slot, std::numeric_limits<int64_t>::max());
+  sycl::event::wait(capt_.ple_ev);
+  for (int c = 0; c < nc_; ++c)
+    fab_.compute(c).memcpy(capt_.buf[c] + gs_.layers.size() * capt_.layer_bytes[c], capt_.ple_host, cards_[static_cast<size_t>(c)]->ple_st.slot_elems * 2).wait();
+  snap_copy(slot, r, true, true);
+  capt_.ready = false;
   return id;
 }
 

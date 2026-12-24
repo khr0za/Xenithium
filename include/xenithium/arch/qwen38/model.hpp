@@ -442,6 +442,9 @@ struct ModelOptions {
   // Pinned host memory for the prefix cache's snapshots (GiB over both cards; 0 = none). One snapshot = a slot's state
   // outside its KV pages: snap_bytes.
   double snap_gib = 0;
+  // Snapshots from inside a prompt call (Model::snap_arm / snap_take) instead of a call that ends there, where the load
+  // can (snap_inside_on): one more buffer of a slot's GDN state per card.
+  bool snap_inside = false;
 };
 
 // Why `opt` (its cards' expert spans among it) cannot run `cfg`'s routed experts; nullopt when it can. FP8 experts (Config::ExpertFormat::fp8)
@@ -711,6 +714,12 @@ class Model {
   size_t snap_bytes(int c) const;
   int snap_capacity() const { return snap_cap_; }
   int snap_save(int slot);  // an id, -1 = every snapshot in use (or no store)
+  // core::StepModel::snap_inside / snap_arm / snap_take. The state at the position is what a call that ends there leaves,
+  // but for two kinds of rings that hold later rows: the raw indexer keys (at a multiple of kQsaCompress no later row
+  // reads them) and the drafter's context (its oldest rows are gone; the next call writes the later ones again).
+  bool snap_inside() const { return capt_.buf[0] != nullptr; }
+  void snap_arm(int slot, int64_t pos) { capt_.slot = slot, capt_.arm = pos; }
+  int snap_take();
   // Pins the host buffers of up to n more snapshot ids ahead of their first use (the engine's idle work after the
   // load); returns the ids pinned (0: all are)
   int snap_prepin(int n);
@@ -1487,7 +1496,23 @@ class Model {
   void *snap_stage_[kMaxCards] = {};
   int32_t *fork_pages_[kMaxCards] = {};
   std::vector<std::pair<void *, size_t>> snap_pieces(int c, int slot) const;  // the slot's state buffers on card c
-  void snap_copy(int slot, SnapRec &r, bool save);
+  void snap_copy(int slot, SnapRec &r, bool save, bool captured = false);
+  // The snapshot that a prompt call takes on its way: per card the GDN layers' S and window (gs_.layers' order,
+  // layer_bytes apart), then the PLE ring; the host state at the position.
+  struct Capture {
+    int slot = -1;
+    int64_t arm = -1;  // asked for the slot's next call
+    int64_t pos = -1;  // the running call's, -1 = none
+    bool ready = false;
+    MropeState mrope;
+    kernels::PleContext ple;
+    char *buf[kMaxCards] = {};
+    size_t layer_bytes[kMaxCards] = {};
+    char *ple_host = nullptr;  // the ring's rows, each from the card that owns it
+    std::vector<sycl::event> ple_ev;
+  } capt_;
+  char *capt_layer(int c, int layer) const;
+  std::vector<std::pair<void *, size_t>> capt_pieces(int c, int slot) const;  // snap_pieces with the captured buffers
   int pf_run_slot() const;  // prefill.cpp: the pending split call's (first) slot, -1 = none
   bool pf_run_has(int slot) const;  // the pending split call carries this slot's rows
   // One sequence slot's host state.

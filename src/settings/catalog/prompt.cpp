@@ -78,6 +78,26 @@ constexpr Setting kEntries[] = {
          "Output: identical. Each prompt's rows are computed as in its own call.\n"
          "Note: only prompts of 33 to 511 tokens share a call, up to 1,023 rows in all. qwen38 (one or two cards per replica, no MTP layer): 1 to 511 "
          "tokens left to read, up to a prefill chunk in all."},
+    {.key = "XEN_PREFILL_FAIR", .flag = "--prefill-fair", .label = "Fair time for prompts", .group = Group::prompt, .kind = Kind::toggle,
+     .bind = bind<&serve::Options::prefill_fair>(), .value_hint = "0|1", .output = Output::numerics,
+     .brief = "For several agents or long chats at the same time: a long prompt does not stop the others, and prompts are read faster beside replies.\n"
+         "\n"
+         "`0`  off (the default)\n"
+         "`1`  on\n"
+         "\n"
+         "What it changes while some requests write and others wait for their prompt:\n"
+         "- qwen38 on two cards and nemochonk read long prompts in calls of 2,048 tokens instead of 256. Each call runs in parts of whole layers, "
+         "with a generation step between the parts.\n"
+         "- The prompts' part of the time follows the number of requests that wait: from a half up to four fifths.\n"
+         "- The shortest prompt goes first, but each second that a prompt waits counts as 1,000 tokens less.\n"
+         "- Prompts that arrive together stop the generation only when they have at most 8,192 tokens in all.\n"
+         "- qwen38 on two cards saves the state for the next turn inside the last prompt call, without a call of its own (with owner rows, without "
+         "the MTP layer).\n"
+         "\n"
+         "Gives: + time to first token, + prompt speed beside replies, + no reply that stops for seconds.\n"
+         "Takes: - speed of the replies while many prompts wait.\n"
+         "Output: a prompt that is read beside replies is computed in larger calls, so late tokens can differ in the last bits, as between two "
+         "loads of the server."},
     {.key = "XEN_PREFILL_COLD_STAGE", .flag = "--prefill-cold-stage", .label = "Cold-expert staging", .group = Group::prompt, .kind = Kind::integer,
      .bounds = {.lo = 0, .choices = kPrefillColdStageChoices}, .bind = bind<&serve::Options::prefill_cold_stage>(), .unit = "blobs", .value_hint = "N",
      .needs = {Capability::expert_tiering}, .moves_memory = true,

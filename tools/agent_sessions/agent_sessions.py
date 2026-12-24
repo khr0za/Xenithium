@@ -16,7 +16,7 @@ Every part and every page has its own code word, and the right answer holds it: 
 of another session, or with a click beside the button. Columns of a turn:
   new      prompt tokens that the server read; again: those of them that it had seen in the session's turn before
   ttft     s from the request to the first token; tok/s: speed after the first token
-  stop     the longest pause inside the answer, ms (0 when the answer is only a tool call: the server sends that in one piece)
+  stop     the longest pause inside the answer's text, ms (a tool call does not count: the server sends it in one piece at its end)
 """
 import argparse
 import base64
@@ -128,7 +128,7 @@ class Session:
         self.turns = a.turns or (40 if self.long else rng.randint(20, 40))
         self.start = 60.0 if self.long else rng.uniform(0, 6)
         self.pauses = [math.exp(rng.uniform(math.log(0.5), math.log(20))) for _ in range(self.turns)]
-        first, last = (60000, 200000) if self.long else (10000, a.context)
+        first, last = (60000, 200000) if self.long else (a.first, a.context)
         per_picture = 1100 if kind == "runner" else 0
         sizes = [math.exp(rng.uniform(math.log(200), math.log(5000))) for _ in range(self.turns - 1)]
         room = last - first - self.turns * (per_picture + 200)  # 200: an answer
@@ -215,23 +215,21 @@ def ask(a, body):
         usage, timings = chunk.get("usage") or usage, chunk.get("timings") or timings
         for choice in chunk.get("choices") or []:
             delta, finish = choice.get("delta") or {}, choice.get("finish_reason") or finish
-            got = False
             for key in ("content", "reasoning_content"):
                 if delta.get(key):
-                    message[key], got = message.get(key, "") + delta[key], True
+                    message[key] = message.get(key, "") + delta[key]
+                    stamps.append(time.time())
             for part in delta.get("tool_calls") or []:
                 call = calls.setdefault(part.get("index", 0), {"id": None, "type": "function", "function": {"name": "", "arguments": ""}})
-                call["id"], got = part.get("id") or call["id"], True
+                call["id"] = part.get("id") or call["id"]
                 for key in ("name", "arguments"):
                     call["function"][key] += (part.get("function") or {}).get(key) or ""
-            if got:
-                stamps.append(time.time())
     connection.close()
     if calls:
         message["tool_calls"] = [calls[i] for i in sorted(calls)]
     seconds, n = time.time() - start, usage.get("completion_tokens", 0)
     # the server sends a tool call in one piece at its end, so the client's clock does not see the first token of such an answer
-    decode, speed = (timings["predicted_ms"] / 1000, timings["predicted_per_second"]) if timings else (stamps[-1] - stamps[0], (n - 1) / max(1e-3, stamps[-1] - stamps[0]))
+    decode, speed = (timings["predicted_ms"] / 1000, timings["predicted_per_second"]) if timings else (seconds - stamps[0] + start, (n - 1) / max(1e-3, seconds - stamps[0] + start))
     return message, {"ttft": seconds - decode, "seconds": seconds, "out": n, "tok_s": speed, "stop_ms": 1000 * max([b - c for b, c in zip(stamps[1:], stamps)], default=0),
                      "prompt": usage.get("prompt_tokens", 0), "cached": (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0),
                      "source": (usage.get("prompt_tokens_details") or {}).get("cache_source"), "finish": finish, "timings": timings, "bytes": len(data)}
@@ -300,6 +298,7 @@ def main():
     p.add_argument("--kinds", default="runner,coder", help="given to the sessions in turn")
     p.add_argument("--turns", type=int, default=0, help="turns of every session (0: 20 to 40)")
     p.add_argument("--context", type=int, default=100000, help="tokens at the end of a session")
+    p.add_argument("--first", type=int, default=10000, help="tokens of a session's first prompt")
     p.add_argument("--no-long", action="store_true", help="no session to 200,000 tokens")
     p.add_argument("--keep", type=int, default=0, help="only the newest N pictures and tool results stay in the chat (0: all)")
     p.add_argument("--max-tokens", type=int, default=800)
@@ -345,7 +344,7 @@ def main():
             rows.append(r)
             out.write(json.dumps(r) + "\n")
             print(f"{r['t']:6.1f} {r['session']:>2} {r['kind']:>11} {r['turn']:>4} {r['prompt']:>7} {r['new']:>6} {r['again']:>6} {r['ttft']:6.2f} {r['out']:>4} {r['tok_s']:6.0f} "
-                  f"{r['stop_ms']:5.0f}{'' if r['right'] else ' WRONG'}{' MIXED' if r['mixed'] else ''}{'' if r['finish'] in ('stop', 'tool_calls') else ' ' + str(r['finish'])}", flush=True)
+                  f"{r['stop_ms']:5.0f}{'' if r['right'] else ' WRONG'}{' MIXED' if r['mixed'] else ''}{'' if r['finish'] in ('stop', 'tool_calls') else ' ' + str(r['finish'])}{'' if r['source'] in ('cards', None) else ' from ' + r['source']}", flush=True)
     wall, after = time.time() - t0, metrics(a)
     out.write(json.dumps({"counters": {k: round(v - before.get(k, 0), 4) for k, v in after.items() if v != before.get(k, 0)}, "wall": wall, "args": vars(a)}) + "\n")
     if rows:

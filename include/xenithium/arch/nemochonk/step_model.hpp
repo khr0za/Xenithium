@@ -8,7 +8,6 @@
 #include "xenithium/arch/nemochonk/model.hpp"
 #include "xenithium/arch/nemochonk/vision.hpp"
 #include "xenithium/core/batch_engine.hpp"
-#include "xenithium/util/env.hpp"
 
 namespace xenithium::arch::nemochonk {
 
@@ -30,7 +29,10 @@ class StepModelAdapter final : public core::StepModel {
   void kv_release(int slot) override { m_.kv_trim(slot, 0); }
   void kv_trim(int slot, int64_t tokens) override { m_.kv_trim(slot, tokens); }
   void prefill(int slot, const int32_t *tokens, int n, int32_t next) override { m_.prefill(slot, tokens, n, next); }
-  int prefill_layers() const override { return static_cast<int>(m_.config().blocks.size()); }
+  // --prefill-fair: prompt calls of this many rows in parts of whole blocks while others decode; 0: whole calls of the
+  // stall budget.
+  void set_long_rows(int rows) { long_rows_ = rows; }
+  int prefill_layers() const override { return long_rows_ > 0 ? static_cast<int>(m_.config().blocks.size()) : 0; }
   bool prefill_long_parts() const override { return long_rows_ > 0; }
   int prefill_long_rows() const override { return std::min(prefill_chunk(), long_rows_); }
   void prefill_begin(int slot, const int32_t *tokens, int n, int32_t next) override { m_.prefill_begin(slot, tokens, n, next); }
@@ -123,7 +125,7 @@ class StepModelAdapter final : public core::StepModel {
 
  private:
   Model &m_;
-  int long_rows_ = util::env_int_or("XEN_PREFILL_LONG_ROWS", 2048);  // prefill_long_rows; 0: the stall budget's calls
+  int long_rows_ = 0;
 };
 
 }  // namespace xenithium::arch::nemochonk

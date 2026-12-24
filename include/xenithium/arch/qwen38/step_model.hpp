@@ -13,7 +13,6 @@
 #include "xenithium/arch/common/vision.hpp"
 #include "xenithium/arch/qwen38/model.hpp"
 #include "xenithium/core/batch_engine.hpp"
-#include "xenithium/util/env.hpp"
 
 namespace xenithium::arch::qwen38 {
 
@@ -70,9 +69,11 @@ class StepModelAdapter final : public core::StepModel {
   void prefill(int slot, const int32_t *tokens, int n, int32_t next) override;
   void prefill_ahead(int slot, const int32_t *cur, int n_cur, const int32_t *ahead, int n_ahead) override { m_.prefill_ahead(slot, cur, n_cur, ahead, n_ahead); }
   int prefill_layers() const override { return m_.config().layers; }
-  // Every prompt call while others decode runs in parts of whole layers (serve.cpp prefill_part_ms: four cards 90, two 12
-  // or a decode step), long prompts too, instead of the stall budget's calls: a call of 256 rows costs per row about
-  // twice what one of 2,048 costs. Four cards take whole prefill_chunk calls.
+  // Four cards: every prompt call while others decode is a whole prefill_chunk call run in parts of whole layers
+  // (serve.cpp prefill_part_ms 90), long prompts too, instead of the stall budget's calls. Two cards: the same with calls
+  // of set_long_rows rows and parts of a decode step (--prefill-fair); a row in a call of 256 costs about twice what it
+  // costs in one of 2,048.
+  void set_long_rows(int rows) { long_rows_ = rows; }
   bool prefill_long_parts() const override { return m_.cards() == 4 || (m_.cards() == 2 && long_rows_ > 0); }
   int prefill_long_rows() const override { return m_.cards() == 4 ? prefill_chunk() : std::min(prefill_chunk(), long_rows_); }
   void prefill_begin(int slot, const int32_t *tokens, int n, int32_t next) override;
@@ -235,6 +236,9 @@ class StepModelAdapter final : public core::StepModel {
     return bytes;
   }
   int snap_save(int slot) override { return m_.snap_save(slot); }
+  bool snap_inside() const override { return m_.snap_inside(); }
+  void snap_arm(int slot, int64_t pos) override { m_.snap_arm(slot, pos); }
+  int snap_take() override { return m_.snap_take(); }
   void snap_restore(int slot, int id) override { m_.snap_restore(slot, id); }
   void snap_fork(int dst, int src, int id) override { m_.snap_fork(dst, src, id); }
   void snap_free(int id) override { m_.snap_free(id); }
@@ -284,7 +288,7 @@ class StepModelAdapter final : public core::StepModel {
   bool kv_only_ = true;
   int step_rows_ = kernels::kStepRows16;  // set_step_rows: XEN_STEP_ROWS, or the setup's default (serve.cpp)
   bool two_deep_ = false;
-  int long_rows_ = util::env_int_or("XEN_PREFILL_LONG_ROWS", 2048);  // prefill_long_rows on two cards; 0: the stall budget's calls
+  int long_rows_ = 0;  // set_long_rows
   // merge the two cards' records of row r (rec = [card][n][kLpRec]) into out
   void merge_row(const std::vector<float> &rec, int n, int r, float xt, int top_n, core::TokenLogprob &out) const;
   std::vector<float> lp_rec_, lp_xt_;

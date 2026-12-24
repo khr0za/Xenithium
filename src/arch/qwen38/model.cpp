@@ -880,6 +880,15 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       fork_pages_[c] = static_cast<int32_t *>(fab.alloc(c, floored(fork_pages_bytes(dims), kPageFloorBytes)));
       cards_[static_cast<size_t>(c)]->mem.push_back(fork_pages_[c]);
     }
+    if (snap_inside_on(opt, nc_)) {
+      for (int c = 0; c < nc_; ++c) {
+        const DecodeBytes z = decode_bytes(cfg_, opt, dims, c);
+        capt_.layer_bytes[c] = z.capture_layer_bytes();
+        capt_.buf[c] = static_cast<char *>(fab.alloc(c, floored(z.capture_bytes(), kPageFloorBytes)));
+        cards_[static_cast<size_t>(c)]->mem.push_back(capt_.buf[c]);
+      }
+      capt_.ple_host = static_cast<char *>(fab.alloc_host(cards_[0]->ple_st.slot_elems * 2));
+    }
   }
 
   // ---- the KV pool's pages: after everything but the routed experts, so an auto pool (kv_pool_fill) takes the VRAM
