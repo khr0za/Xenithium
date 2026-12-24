@@ -65,6 +65,8 @@ echo '{"listen": "127.0.0.1", "port": 8099, "hosts": ["127.0.0.1:8099"], "allowe
 python3 server.py /some/folder/config.json
 ```
 
+A test that uses a real model server sends the header `X-Priority: agent` with each call to the site. Then the server puts it behind people and benchmarks.
+
 ## The picture
 
 Each colour has one meaning. Orange: a card works. Blue-green: a model is ready. Grey: asleep or free. Violet with lines: somebody else has the cards.

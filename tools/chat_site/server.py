@@ -279,9 +279,9 @@ class Handler(BaseHTTPRequestHandler):
                     run.stop()
                 self.answer(200, {})
             case ["models", "load"]:
-                self.answer(200, self.api.load(data))
+                self.answer(200, self.api.load(data, self.priority()))
             case ["models", "unload"]:
-                self.answer(200, self.api.unload(data))
+                self.answer(200, self.api.unload(data, self.priority()))
             case ["models", "cancel"]:
                 self.answer(200, self.api.cancel(data))
             case ["holds", "take-back"]:
@@ -315,11 +315,15 @@ class Handler(BaseHTTPRequestHandler):
             raise Problem(400, "The message is empty.")
         self.reply(chat, self.store.add(chat["id"], parent, "user", text, images))
 
+    def priority(self):
+        """A test of the site sends `X-Priority: agent`, so that it takes no cards from a person or a benchmark. The page never sends it."""
+        return "agent" if self.headers.get("X-Priority") == "agent" else "chat"
+
     def reply(self, chat, parent, less=False, thoughts=""):
         """Start the answer to the user message `parent`: with less thinking, or from the thoughts of an answer without a text."""
-        history = self.store.branch(chat["id"], parent)
+        history, priority = self.store.branch(chat["id"], parent), self.priority()
         message = self.store.add(chat["id"], parent, "assistant", "", model=chat["model"])
-        self.runs.start(chat["id"], message, lambda: self.api.chat_body(chat, history, self.store.image, less, thoughts), thoughts)
+        self.runs.start(chat["id"], message, lambda: self.api.chat_body(chat, history, self.store.image, less, thoughts, priority), thoughts)
         self.answer(200, self.whole_chat(self.store.chat(chat["id"])))
 
 

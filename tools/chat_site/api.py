@@ -287,22 +287,22 @@ class Api:
         self.changed()
         return {"result": answer.get("result")}
 
-    def load(self, data):
+    def load(self, data, priority="chat"):
         """Start a load. With `wait_for_cards` it waits while another program has the cards. Without `confirm` it answers with the models that must unload first, and changes nothing."""
         body = {**data.get("options", {}), "model": data.get("model"), "confirm": data.get("confirm") is True, "wait": False,
                 "dry_run": data.get("dry_run") is True, "wait_for_cards": data.get("wait_for_cards") is True}
         try:
-            answer = self.call("POST", "/manager/load", body, 30)
+            answer = self.call("POST", "/manager/load", body, 30, **{"X-Priority": priority})
         except ApiError as e:
             if e.kind != "confirm_needed":
                 raise
             answer = {**e.body, "result": "confirm_needed"}
         return self.must_unload(answer)
 
-    def unload(self, data):
+    def unload(self, data, priority="chat"):
         body = {"model": data.get("model"), "confirm": data.get("confirm") is True, "wait": False}
         try:
-            answer = self.call("POST", "/manager/unload", body, 30)
+            answer = self.call("POST", "/manager/unload", body, 30, **{"X-Priority": priority})
         except ApiError as e:
             if e.kind != "confirm_needed":
                 raise
@@ -343,7 +343,7 @@ class Api:
         low = [c for c in ("none", "minimal", "low") if c in known.get("reasoning_effort", [])]
         return {"thinking": False} if "thinking" in known else {"reasoning_effort": low[0]} if low else {}
 
-    def chat_body(self, chat, history, image, less=False, thoughts=""):
+    def chat_body(self, chat, history, image, less=False, thoughts="", priority="chat"):
         """The request for the next answer. `history` ends with the user's message, and `image` gives an image by its id.
 
         `less`: with less thinking. `thoughts`: the thoughts of an answer that ended before its text."""
@@ -368,7 +368,7 @@ class Api:
             last = messages[-1]
             last["content"] = last["content"] + NOTES % thoughts if isinstance(last["content"], str) else [*last["content"], {"type": "text", "text": NOTES % thoughts}]
         return {**{k: v for k, v in options.items() if scopes.get(k) == "request"}, "model": chat["model"], "messages": messages,
-                "session_id": chat["session_key"], "priority": "chat", "stream": True, "stream_options": {"include_usage": True}}
+                "session_id": chat["session_key"], "priority": priority, "stream": True, "stream_options": {"include_usage": True}}
 
     def chat(self, body):
         return ChatStream(self, body)

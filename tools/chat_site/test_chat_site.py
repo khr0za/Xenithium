@@ -137,6 +137,19 @@ class SiteTest(unittest.TestCase):
         for path in ("/api/state", "/api/chats", "/api/chats/" + chat, "/app.js"):
             self.assertNotIn(b"secret-key", self.call(path))
 
+    def test_only_a_test_of_the_site_asks_as_an_agent(self):
+        api, got = self.site.RequestHandlerClass.api, []
+        api.call = lambda method, path, body=None, timeout=8, **headers: got.append((path, headers.get("X-Priority"))) or {}
+        for how in ({}, {"X-Priority": "agent"}):
+            for path in ("load", "unload"):
+                self.json("models/" + path, {"model": "m"}, **how)
+        self.assertEqual(got, [("/manager/load", "chat"), ("/manager/unload", "chat"), ("/manager/load", "agent"), ("/manager/unload", "agent")])
+        del api.call
+        chat = self.json("chats", {"model": "m"})["id"]
+        self.json(f"chats/{chat}/send", {"text": "hi", "parent": None}, **{"X-Priority": "agent"})
+        self.events(chat)
+        self.assertEqual(FakeApi.seen[0]["priority"], "agent")
+
     def test_the_owner_key_goes_only_with_take_back(self):
         api = self.site.RequestHandlerClass.api
         self.assertFalse(api.can_take_back({"holds": [{}]}))  # This site has no owner key.
