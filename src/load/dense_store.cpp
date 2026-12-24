@@ -361,9 +361,10 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec> 
               for (int64_t r = r0; r < r1; ++r) {
                 const auto [i, row] = src_at(r);
                 const auto at = static_cast<size_t>(row * src_cols + it2.col0);
+                const float mul = model::nvfp4_scale2(it2.form, buf.data(*it2.src_z[i]));
                 std::memcpy(&fp4[ii][static_cast<size_t>(r) * cb], buf.data(*it2.src_t[i]) + at / 2, cb);
                 std::memcpy(&ctz[ii][static_cast<size_t>(r) * sb], buf.data(*it2.src_s[i]) + at / kernels::kFp4Group, sb);
-                std::memcpy(dst(it2) + it2.zero_off + static_cast<size_t>(r) * 4, buf.data(*it2.src_z[i]), 4);
+                std::memcpy(dst(it2) + it2.zero_off + static_cast<size_t>(r) * 4, &mul, 4);
               }
               return;
             }

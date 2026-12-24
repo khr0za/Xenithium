@@ -152,7 +152,7 @@ if(XENITHIUM_BAKE_GGUF_ONLY)
   target_compile_definitions(blueshift-bake PRIVATE XENITHIUM_BAKE_GGUF_ONLY)
 else()
   xenithium_tool(blueshift-bake
-    SOURCES bake/main.cpp bake/synth.cpp bake/experts.cpp bake/ple.cpp bake/calib_run.cpp bake/assemble.cpp bake/mtp.cpp bake/head.cpp bake/prompts.cpp bake/dense.cpp ${gguf_packers}
+    SOURCES bake/main.cpp bake/synth.cpp bake/experts.cpp bake/ple.cpp bake/calib_run.cpp bake/assemble.cpp bake/mtp.cpp bake/head.cpp bake/prompts.cpp bake/dense.cpp bake/dense_nvfp4.cpp ${gguf_packers}
     LIBS xenithium_quant_gpu xenithium_quant xenithium_arch xenithium_model xenithium_eval)
 endif()
 

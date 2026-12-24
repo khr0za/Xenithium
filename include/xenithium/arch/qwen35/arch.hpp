@@ -59,10 +59,11 @@ struct Config {
   // quantisation of the decoder Linears: compressed-tensors "pack-quantized" (weight_packed [n][k/8],
   // weight_scale [n][k/128]) or AutoRound's "auto_round:auto_gptq" (qweight [k/8][n], scales [k/128][n],
   // qzeros [k/128][n/8] all 0x77777777 = symmetric, stored zero 7 -> effective 8;)
+  // w_dense: no int4 Linear; the unquantised release, or NVFP4 / FP8 by tensor (model/linear_form.hpp)
   int w_bits = 0, w_group = 0;
   bool w_sym = false;
-  std::string w_method;  // "compressed-tensors" | "auto-round" | "gptq" (gptqmodel)
-  std::string w_format;  // "pack-quantized" | "auto_round:auto_gptq" | "gptq"
+  std::string w_method;  // "compressed-tensors" | "auto-round" | "gptq" (gptqmodel) | "modelopt" | "none"
+  std::string w_format;  // "pack-quantized" | "auto_round:auto_gptq" | "gptq" | "nvfp4-pack-quantized"
   bool w_gptq() const { return w_method == "auto-round" || w_method == "gptq"; }
   // Names of the tensors of one int4 Linear `module` (e.g. "...mlp.gate_proj") in this checkpoint's format.
   std::string zero_name(const std::string &module) const { return module + ".weight_zero_point"; }

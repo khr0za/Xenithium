@@ -42,6 +42,7 @@ int cmd_assemble(const Args &a);
 int cmd_pack_native(const Args &a);
 int cmd_mtp(const Args &a);
 int cmd_dense_tune(const Args &a);
+int cmd_dense_nvfp4(const Args &a);  // dense_nvfp4.cpp
 int cmd_dense_assemble(const Args &a);  // dense.cpp: AutoRound W4A8 of a dense model's MLPs from its W4A16 export
 
 // The layer's fused BF16 experts: gate_up [E][2I][H], down [E][H][I] (parallel preads).

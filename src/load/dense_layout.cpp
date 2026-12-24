@@ -64,6 +64,12 @@ void w4_check(const model::Checkpoint &ck, const std::string &name, const model:
   }
 }
 
+// The tensor a spec's name means (a Linear's `.weight` may be stored as its `.weight_packed`).
+const model::TensorInfo &source_of(const model::Checkpoint &ck, const std::string &name) {
+  const model::TensorInfo *t = model::linear_tensor(ck, name);
+  return t ? *t : ck.at(name);  // (at: throws)
+}
+
 // "[0, 10752) [10752, 17408)": a span table as the ranges it gives the cards, for a refusal's text.
 std::string spans_text(const util::CardSpans &spans) {
   std::string text;
@@ -137,7 +143,7 @@ void place_rows(const model::Checkpoint &ck, const DenseSpec &sp, int64_t d0, in
         throw std::runtime_error("dense store: " + sp.name + " columns do not split over the cards" + (w4 || w4r || w4d ? " by whole 128-k groups" : ""));
       if (sp.store == DenseSpec::Store::i8g32 && cols_all / C % kernels::kI8G32)
         throw std::runtime_error("dense store: " + sp.name + " columns do not split over the cards by whole 32-k groups");
-      if (it.form == model::LinearForm::nvfp4 && cols_all / C % model::kNvfp4Group)
+      if (model::is_nvfp4(it.form) && cols_all / C % model::kNvfp4Group)
         throw std::runtime_error("dense store: " + sp.name + " columns do not split over the cards by whole NVFP4 groups");
       it.cols = cols_all / C;
       it.col0 = it.cols * c;
@@ -148,8 +154,8 @@ void place_rows(const model::Checkpoint &ck, const DenseSpec &sp, int64_t d0, in
       it.cols = cols_all;
   }
   it.src_t.assign(it.src_rows.size(), &t);
-  if (it.form != model::LinearForm::dense) it.src_s.assign(it.src_rows.size(), &model::linear_part(ck, sp.name, "weight_scale"));
-  if (it.form == model::LinearForm::nvfp4) it.src_z.assign(it.src_rows.size(), &model::linear_part(ck, sp.name, "weight_scale_2"));
+  if (it.form != model::LinearForm::dense) it.src_s.assign(it.src_rows.size(), &model::linear_scale(ck, sp.name));
+  if (model::is_nvfp4(it.form)) it.src_z.assign(it.src_rows.size(), &model::linear_scale2(ck, sp.name));
   if (w4 || w4d) it.src_s.assign(it.src_rows.size(), &ck.at(w4_scale_name(sp.name, layout)));
   if ((w4 || w4d) && layout == W4L::gptq) it.src_z.assign(it.src_rows.size(), &ck.at(w4_zeros_name(sp.name)));
   if (layout == W4L::ct_zp) {
@@ -167,13 +173,13 @@ void place_rows(const model::Checkpoint &ck, const DenseSpec &sp, int64_t d0, in
     throw std::runtime_error("dense store: " + sp.name + ": appended rows need a replicated or row-split matrix");
   for (size_t i = 0; i < sp.append.size(); ++i) {
     const std::string &an = sp.append[i];
-    const model::TensorInfo &a = ck.at(an);
+    const model::TensorInfo &a = source_of(ck, an);
     const int64_t a_n = w4 || w4d ? w4_n(a, layout) : a.dim(0);
     const model::LinearForm a_form = w4 || w4d ? model::LinearForm::dense : model::linear_form(ck, an);
     if (a.dtype != t.dtype || a_form != it.form || ((w4 || w4d) ? w4_k(a, layout) : model::linear_k(a, a_form)) != cols_all)
       throw std::runtime_error("dense store: " + an + " does not match " + sp.name + "'s columns and stored form (one device matrix holds both)");
-    if (it.form != model::LinearForm::dense) it.src_s.push_back(&model::linear_part(ck, an, "weight_scale"));
-    if (it.form == model::LinearForm::nvfp4) it.src_z.push_back(&model::linear_part(ck, an, "weight_scale_2"));
+    if (it.form != model::LinearForm::dense) it.src_s.push_back(&model::linear_scale(ck, an));
+    if (model::is_nvfp4(it.form)) it.src_z.push_back(&model::linear_scale2(ck, an));
     if (w4 || w4d) {
       w4_check(ck, an, a, a_n, cols_all, layout);
       it.src_s.push_back(&ck.at(w4_scale_name(an, layout)));
@@ -273,7 +279,7 @@ std::vector<DenseSlice> dense_slices(const model::Checkpoint &ck, const std::vec
   std::vector<DenseSlice> out;
   for (size_t si = 0; si < plan.size(); ++si) {
     const DenseSpec &sp = plan[si];
-    const model::TensorInfo &t = ck.at(sp.name);
+    const model::TensorInfo &t = source_of(ck, sp.name);
     const bool w4 = sp.store == DenseSpec::Store::w4;  // packed int4 source
     const bool w4d = sp.store == DenseSpec::Store::w4d;  // GPTQ int4 source, dequantised to dense at load
     const W4L layout = sp.w4_layout;
@@ -284,8 +290,8 @@ std::vector<DenseSlice> dense_slices(const model::Checkpoint &ck, const std::vec
     // A matrix source is bf16, or f16, FP8 or NVFP4 (converted to bf16 at load); raw tensors of other types keep their bytes.
     if (!w4 && !w4d && sp.store != DenseSpec::Store::raw && form == model::LinearForm::dense && t.dtype != model::DType::bf16 && t.dtype != model::DType::f16)
       throw std::runtime_error("dense store: " + sp.name + " must be bf16 (or f16, FP8, NVFP4) to be stored as a matrix");
-    if (sp.store == DenseSpec::Store::nvfp4 && form != model::LinearForm::nvfp4)
-      throw std::runtime_error("dense store: " + sp.name + " is not an NVFP4 Linear (U8 codes, weight_scale, weight_scale_2)");
+    if (sp.store == DenseSpec::Store::nvfp4 && !model::is_nvfp4(form))
+      throw std::runtime_error("dense store: " + sp.name + " is not an NVFP4 Linear (model/linear_form.hpp)");
     if (form != model::LinearForm::dense)
       if (const std::string bad = model::linear_problem(ck, sp.name, d0, cols_all); !bad.empty()) throw std::runtime_error("dense store: " + bad);
     const int ncards = sp.split == DenseSpec::Split::host ? 1 : cards;

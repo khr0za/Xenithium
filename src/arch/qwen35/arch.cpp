@@ -84,13 +84,14 @@ Config Config::parse(const ModelConfig &mc) {
   const json::Value *q = mc.root().get("quantization_config");
   if (!q) q = t.get("quantization_config");
   c.w_method = q ? ModelConfig::str_or(*q, "quant_method", "") : "none";
-  // The unquantised release: every Linear a BF16 `.weight`, stored int8 group-32 or BF16 (dense_plan). ModelOpt's: each one's
-  // tensors say whether it is NVFP4, FP8 or BF16 (model/linear_form.hpp); its activation and KV scales are not read.
-  if (!q || c.w_method == "modelopt") {
+  if (q) c.w_format = ModelConfig::str_or(*q, "format", "");
+  // The unquantised release: every Linear a BF16 `.weight`, stored int8 group-32 or BF16 (dense_plan). ModelOpt's, and
+  // compressed-tensors' NVFP4: each one's tensors say whether it is NVFP4, FP8 or BF16 (model/linear_form.hpp); the
+  // activation and KV scales are not read.
+  if (!q || c.w_method == "modelopt" || (c.w_method == "compressed-tensors" && c.w_format == "nvfp4-pack-quantized")) {
     c.w_dense = true, c.w_sym = true;
     c.w_bits = 16, c.w_group = kernels::kI8G32;
   } else if (c.w_method == "compressed-tensors") {
-    c.w_format = ModelConfig::str_or(*q, "format", "");
     const json::Value &groups = ModelConfig::need(*q, "config_groups");
     if (!groups.is_object() || groups.obj.size() != 1) invariant("quantization_config.config_groups (want exactly one group)");
     const json::Value &w = ModelConfig::need(groups.obj[0].second, "weights");
@@ -99,7 +100,7 @@ Config Config::parse(const ModelConfig &mc) {
     c.w_sym = ModelConfig::need_bool(w, "symmetric");
     if (ModelConfig::need_str(w, "type") != "int" || ModelConfig::need_str(w, "strategy") != "group") invariant("weights.type / strategy (want int, group)");
     if (const json::Value *ia = groups.obj[0].second.get("input_activations"); ia && !ia->is_null()) invariant("input_activations set: not a weight-only scheme");
-    if (c.w_format != "pack-quantized") invariant("quantization_config.format '" + c.w_format + "' (want pack-quantized)");
+    if (c.w_format != "pack-quantized") invariant("quantization_config.format '" + c.w_format + "' (want pack-quantized or nvfp4-pack-quantized)");
   } else if (c.w_method == "auto-round") {
     c.w_format = ModelConfig::str_or(*q, "packing_format", "");
     c.w_bits = as_int(ModelConfig::need_int(*q, "bits"), "bits");
@@ -199,7 +200,7 @@ class Qwen35 final : public model::Arch {
       << "  GDN: " << c_.lin_k_heads << " k / " << c_.lin_v_heads << " v heads x " << c_.lin_k_dim << "/" << c_.lin_v_dim
       << ", conv " << c_.conv_kernel << ", gate " << c_.output_gate << "\n"
       << "  MLP: dense SwiGLU, inter " << c_.inter << "; Linears "
-      << (c_.w_method == "modelopt" ? std::string("NVFP4, FP8 or bf16 by tensor (the last two stored as int8 with a bf16 scale per 32 weights; or all as bf16")
+      << (c_.w_dense && c_.w_method != "none" ? std::string("NVFP4, FP8 or bf16 by tensor (the last two stored as int8 with a bf16 scale per 32 weights; or all as bf16")
           : c_.w_dense ? "bf16 (stored as int8 with a bf16 scale per " + std::to_string(c_.w_group) + " weights, or as bf16"
                      : "int" + std::to_string(c_.w_bits) + " group " + std::to_string(c_.w_group) + (c_.w_sym ? " sym" : " asym") + " (" + c_.w_method + " " + c_.w_format)
       << "; in_proj_a/b and lm_head bf16)\n"
@@ -291,8 +292,9 @@ class Qwen35 final : public model::Arch {
         const int64_t V = static_cast<int64_t>(c_.lin_v_heads) * c_.lin_v_dim;
         want_w4(L(l, "linear_attn.in_proj_qkv"), c_.lin_qkv(), H);
         want_w4(L(l, "linear_attn.in_proj_z"), V, H);
-        want2(L(l, "linear_attn.in_proj_a.weight"), {c_.lin_v_heads, H});
-        want2(L(l, "linear_attn.in_proj_b.weight"), {c_.lin_v_heads, H});
+        for (const char *p : {"linear_attn.in_proj_a", "linear_attn.in_proj_b"})
+          if (c_.w_dense) want_w4(L(l, p), c_.lin_v_heads, H);
+          else want2(L(l, std::string(p) + ".weight"), {c_.lin_v_heads, H});
         want2(L(l, "linear_attn.conv1d.weight"), {c_.lin_qkv(), 1, c_.conv_kernel});
         want2(L(l, "linear_attn.A_log"), {c_.lin_v_heads});
         want2(L(l, "linear_attn.dt_bias"), {c_.lin_v_heads});
@@ -388,7 +390,7 @@ class Qwen35 final : public model::Arch {
     std::vector<S> out;
     const S::Store mat = p.dense_bytes == 1 && !c_.w_dense ? S::Store::i8 : S::Store::bf16;
     auto add = [&](std::string name, S::Split split, S::Store store, Component comp, int layer, std::vector<int64_t> sections = {}) {
-      if (!ck.find(name)) throw std::runtime_error("qwen35 dense plan: missing " + name);
+      if (!model::linear_tensor(ck, name)) throw std::runtime_error("qwen35 dense plan: missing " + name);
       S sp;
       sp.store = store == S::Store::w4 && c_.w_dense ? model::linear_store(ck, name, S::Store::i8g32, p.dense_bytes) : store;
       sp.name = std::move(name);
@@ -401,13 +403,13 @@ class Qwen35 final : public model::Arch {
     };
     auto append = [&](std::vector<std::string> names) {
       for (const auto &n : names)
-        if (!ck.find(n)) throw std::runtime_error("qwen35 dense plan: missing " + n);
+        if (!model::linear_tensor(ck, n)) throw std::runtime_error("qwen35 dense plan: missing " + n);
       out.back().append = std::move(names);
     };
     add(T("embed_tokens.weight"), S::Split::host, S::Store::raw, Component::embedding, -1);
-    if (ck.find("lm_head.weight"))
+    if (c_.w_dense || ck.find("lm_head.weight"))
       add("lm_head.weight", S::Split::rows, c_.w_dense ? model::linear_store(ck, "lm_head.weight", mat, p.dense_bytes) : mat, Component::lm_head, -1);
-    else if (!c_.w_dense && ck.find("lm_head.qweight"))  // an int4-only head: kept int4 under the bf16 head's name
+    else if (ck.find("lm_head.qweight"))  // an int4-only head: kept int4 under the bf16 head's name
       add("lm_head.qweight", S::Split::rows, S::Store::w4, Component::lm_head, -1);
     else
       throw std::runtime_error("qwen35 dense plan: missing lm_head (weight or qweight)");
@@ -464,7 +466,7 @@ model::Budget Qwen35::budget(const model::Checkpoint &ck, const model::DeployPar
   auto bf16 = [&](double rows, double cols, double split) { return rows * cols * 2 / split; };
   // A trunk Linear as stored: 4- or 8-bit codes + their group scales, or bf16.
   using Store = model::DenseSpec::Store;
-  const std::string fmt = !c_.w_dense ? "int4 g128" : p.dense_bytes == 2 ? "bf16" : c_.w_method == "modelopt" ? "NVFP4 or int8 g32" : "int8 g32";
+  const std::string fmt = !c_.w_dense ? "int4 g128" : p.dense_bytes == 2 ? "bf16" : c_.w_method != "none" ? "NVFP4 or int8 g32" : "int8 g32";
   auto lin_bytes = [&](const std::string &module, double rows, double cols) {
     const double wb = c_.w_dense ? model::linear_store_bytes(model::linear_store(ck, module + ".weight", Store::i8g32, p.dense_bytes)) : c_.w_bits / 8.0 + 2.0 / c_.w_group;
     return rows * cols / C * wb;

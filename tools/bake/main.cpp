@@ -8,6 +8,8 @@
 // blueshift-bake rtn --src BF16_DIR --out DIR [--layers A-B] [--bits 4|8] [--group 32] [--format nvfp4] (experts.cpp)
 // The RTN baseline bake of the routed experts, in the export layout (--bits 8: int8 rows, format w8r1; with --group 32
 // one scale per 32 inputs of a row, format w8g32).
+// blueshift-bake dense-nvfp4 --src BF16_DIR --out DIR [--linears ...] [--keep ...] [--from NVFP4_DIR] (dense_nvfp4.cpp)
+// A dense model's folder with chosen Linears in NVFP4.
 // blueshift-bake check-layout --src BF16_DIR --ref W4A16_DIR (experts.cpp)
 // Our export vs a reference int4 checkpoint, both against BF16.
 // blueshift-bake gguf-pack --gguf DIR --out DIR [--layers A-B,C] (gguf_pack.cpp)
@@ -86,7 +88,7 @@ int main(int argc, char **argv) {
 #ifdef XENITHIUM_BAKE_GGUF_ONLY
     std::fprintf(stderr, "usage: blueshift-bake gguf-pack|gguf-pack-ds4|gguf-pack-ds41 [--options]\n");
 #else
-    std::fprintf(stderr, "usage: blueshift-bake calib|synth|rtn|check-layout|ple|selftest-calib|tune|assemble|pack-native|mtp|mtp-tune|mtp-states|head-capture|head-calib|kld|prompts|head4-calib|gdn4-calib|gguf-pack|gguf-pack-ds4|gguf-pack-ds41 [--options]\n");
+    std::fprintf(stderr, "usage: blueshift-bake calib|synth|rtn|check-layout|ple|selftest-calib|tune|assemble|pack-native|mtp|mtp-tune|mtp-states|head-capture|head-calib|kld|prompts|dense-nvfp4|head4-calib|gdn4-calib|gguf-pack|gguf-pack-ds4|gguf-pack-ds41 [--options]\n");
 #endif
     return 2;
   }
@@ -113,6 +115,7 @@ int main(int argc, char **argv) {
     if (cmd == "head4-calib") return xenithium::bake::cmd_head4_calib(a);
     if (cmd == "gdn4-calib") return xenithium::bake::cmd_gdn4_calib(a);
     if (cmd == "dense-tune") return xenithium::bake::cmd_dense_tune(a);
+    if (cmd == "dense-nvfp4") return xenithium::bake::cmd_dense_nvfp4(a);
     if (cmd == "dense-assemble") return xenithium::bake::cmd_dense_assemble(a);
 #endif
     if (cmd == "gguf-pack") return xenithium::bake::cmd_gguf_pack(a);

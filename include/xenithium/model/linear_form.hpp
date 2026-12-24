@@ -2,7 +2,10 @@
 //   dense  BF16 / F16 [n][k]
 //   fp8    F8_E4M3 [n][k], weight_scale F32 (one, or one per row): value = e4m3 x scale (ModelOpt FP8)
 //   nvfp4  U8 [n][k / 2] E2M1 codes, weight_scale F8_E4M3 [n][k / 16], weight_scale_2 F32: value = e2m1 x e4m3 x scale_2
-// ModelOpt's activation scales (input_scale) are not read: the engine's activations are bf16.
+//   nvfp4_ct  the same as compressed-tensors writes it: `<module>.weight_packed` in the place of `<module>.weight`, and
+//             weight_global_scale F32: value = e2m1 x e4m3 / global_scale
+// `name` is `<module>.weight` for every form. Activation scales (input_scale, input_global_scale) are not read: the engine's
+// activations are bf16.
 #pragma once
 
 #include <array>
@@ -16,12 +19,17 @@
 
 namespace xenithium::model {
 
-enum class LinearForm : uint8_t { dense, fp8, nvfp4 };
+enum class LinearForm : uint8_t { dense, fp8, nvfp4, nvfp4_ct };
+inline bool is_nvfp4(LinearForm f) { return f == LinearForm::nvfp4 || f == LinearForm::nvfp4_ct; }
 
 // The form of tensor `name`; a tensor without ModelOpt's scales beside it is dense (or raw bytes, whatever its type).
 LinearForm linear_form(const Checkpoint &ck, const std::string &name);
-// The tensor beside `<module>.weight`: `<module>.<which>`.
-const TensorInfo &linear_part(const Checkpoint &ck, const std::string &name, const char *which);
+// The tensor that holds Linear `name`: itself, or its `.weight_packed`; null without either.
+const TensorInfo *linear_tensor(const Checkpoint &ck, const std::string &name);
+// The scales beside it: weight_scale, and an NVFP4 one's fp32 scale (nvfp4_scale2 gives its value).
+const TensorInfo &linear_scale(const Checkpoint &ck, const std::string &name);
+const TensorInfo &linear_scale2(const Checkpoint &ck, const std::string &name);
+float nvfp4_scale2(LinearForm form, const uint8_t *data);  // the factor of e2m1 x e4m3, from linear_scale2's bytes
 int64_t linear_k(const TensorInfo &t, LinearForm form);  // the input columns
 // Empty when `name` is an [n][k] Linear in one of the forms, else what is wrong with it.
 std::string linear_problem(const Checkpoint &ck, const std::string &name, int64_t n, int64_t k);
