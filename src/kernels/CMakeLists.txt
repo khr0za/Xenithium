@@ -8,8 +8,8 @@
 # which slows a kernel that does not spill. Both libraries are shared: their device code is compiled once per build.
 
 xenithium_kernel_family(gemm
-  SOURCES int8_gemm.cpp w4a16_gemm.cpp dense.cpp pf_dense.cpp w8g32.cpp mlp.cpp w4kn_rows.cpp lora.cpp block_scaled.cpp
-  XL      w4a16_rows.cpp onednn_pf.cpp w8g32_pf_xl.cpp
+  SOURCES int8_gemm.cpp w4a16_gemm.cpp dense.cpp pf_dense.cpp w8g32.cpp nvfp4.cpp mlp.cpp w4kn_rows.cpp lora.cpp block_scaled.cpp
+  XL      w4a16_rows.cpp onednn_pf.cpp w8g32_pf_xl.cpp nvfp4_pf_xl.cpp
   REF     lora_ref.cpp)
 xenithium_kernel_family(attention
   SOURCES gqa.cpp gqa_sel.cpp qsa.cpp kv_copy.cpp mla.cpp csa.cpp csa_proj.cpp csa_index.cpp inkling2.cpp
@@ -60,8 +60,10 @@ set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/gemm/block_scaled.cpp ${
                             ${CMAKE_CURRENT_SOURCE_DIR}/moe/inkling2.cpp ${CMAKE_CURRENT_SOURCE_DIR}/attention/inkling2.cpp
                             ${CMAKE_CURRENT_SOURCE_DIR}/residual/inkling2.cpp ${CMAKE_CURRENT_SOURCE_DIR}/drafter/dspark.cpp
                             PROPERTIES COMPILE_OPTIONS "-fp-model=precise")
-# the group-32 int8 GEMMs: the written order of the scaled group sums in every row shape (a row's bits are the same in each)
-set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/gemm/w8g32.cpp ${CMAKE_CURRENT_SOURCE_DIR}/gemm/w8g32_pf_xl.cpp PROPERTIES COMPILE_OPTIONS "-fp-model=precise")
+# the group-32 int8 and the NVFP4 GEMMs: the written order of the scaled sums in every row shape (a row's bits are the same in each)
+set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/gemm/w8g32.cpp ${CMAKE_CURRENT_SOURCE_DIR}/gemm/w8g32_pf_xl.cpp
+                            ${CMAKE_CURRENT_SOURCE_DIR}/gemm/nvfp4.cpp ${CMAKE_CURRENT_SOURCE_DIR}/gemm/nvfp4_pf_xl.cpp
+                            PROPERTIES COMPILE_OPTIONS "-fp-model=precise")
 option(XENITHIUM_W8_FP_FAST "The 8-bit expert kernels without -fp-model=precise (an experiment: gate xenithium-test-moe-fp8 first)" OFF)
 if(NOT XENITHIUM_W8_FP_FAST)
   set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/moe/moe_fp8.cpp ${CMAKE_CURRENT_SOURCE_DIR}/moe/moe_i8.cpp

@@ -149,15 +149,6 @@ PfA8 w8g32_own_a8(sycl::queue &q, int m, int k, bool row) {
   return PfA8{.q = b.q, .s = b.s, .row = row};
 }
 
-namespace {
-int split_of(const DenseWeights &w, int ksplit) {
-  const int want = std::min({ksplit <= 0 ? dense_auto_ksplit(w.n, w.k) : ksplit, 16, w.k / kGroup});
-  int ks = 1;
-  while (ks * 2 <= want) ks *= 2;
-  return ks;
-}
-}  // namespace
-
 sycl::event w8g32_gemm_swiglu(sycl::queue &q, int rows, const bf16 *x, const DenseWeights &w, const float *silu_tab, bf16 *h, int ksplit) {
   if (rows < 1 || rows > kMaxShape) throw std::invalid_argument("w8g32_gemm_swiglu: rows 1..128");
   if (w.n % (2 * kW) || !silu_tab || !h) throw std::invalid_argument("w8g32_gemm_swiglu: n / table / h");

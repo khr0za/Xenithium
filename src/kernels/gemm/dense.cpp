@@ -5,6 +5,7 @@
 #include <stdexcept>
 #include <sycl/ext/intel/esimd.hpp>
 
+#include "xenithium/kernels/gemm/nvfp4.hpp"
 #include "xenithium/kernels/gemm/w8g32.hpp"
 #include "xenithium/kernels/tile/rot_quant.hpp"
 
@@ -586,7 +587,7 @@ sycl::event launch_tiles(sycl::queue &q, int rows, const bf16 *x, const DenseWei
 
 sycl::event dense_gemm_tiles(sycl::queue &q, int rows, const bf16 *x, const DenseWeights &w, float *y, const int32_t *tiles, int per_row) {
   if (rows < 1 || rows > kMaxRows || per_row < 1) throw std::invalid_argument("dense_gemm_tiles: rows 1..128, per_row >= 1");
-  if (!w.valid() || w.kind == DenseKind::i2 || w.kind == DenseKind::i8g32) throw std::invalid_argument("dense_gemm_tiles: bf16 / int8 weights");
+  if (!w.valid() || (w.kind != DenseKind::bf16 && w.kind != DenseKind::i8)) throw std::invalid_argument("dense_gemm_tiles: bf16 / int8 weights");
   if (dense_auto_ksplit(w.n, w.k) != 1) throw std::invalid_argument("dense_gemm_tiles: the matrix's dense_gemm splits k (not the same bits)");
   return w.kind == DenseKind::i8 ? launch_tiles<DenseKind::i8>(q, rows, x, w, y, tiles, per_row) : launch_tiles<DenseKind::bf16>(q, rows, x, w, y, tiles, per_row);
 }
@@ -601,12 +602,14 @@ int dense_auto_ksplit(int n, int k) {
 
 sycl::event dense_gemm_m4(sycl::queue &q, const bf16 *x, const DenseWeights &w, float *y, int ksplit) {
   if (w.kind == DenseKind::i8g32) return w8g32_gemm(q, kDenseRows, x, w, y, ksplit);
+  if (w.kind == DenseKind::nvfp4) return nvfp4_gemm(q, kDenseRows, x, w, y, ksplit);
   return run<kDenseRows>(q, x, w, y, ksplit);
 }
 
 sycl::event dense_gemm(sycl::queue &q, int rows, const bf16 *x, const DenseWeights &w, float *y, int ksplit) {
   if (rows < 1 || rows > kMaxShape) throw std::invalid_argument("dense_gemm: rows 1.." + std::to_string(kMaxShape) + ", got " + std::to_string(rows));
   if (w.kind == DenseKind::i8g32) return w8g32_gemm(q, rows, x, w, y, ksplit);
+  if (w.kind == DenseKind::nvfp4) return nvfp4_gemm(q, rows, x, w, y, ksplit);
   // 65-128 rows: rows 0-63, then the rest, each as its own call below (the weights are read twice).
   if (rows > kStepRows64) {
     dense_gemm(q, kStepRows64, x, w, y, ksplit);

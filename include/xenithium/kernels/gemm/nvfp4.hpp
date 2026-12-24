@@ -23,8 +23,9 @@ sycl::event nvfp4_gemm_swiglu(sycl::queue &q, int rows, const sycl::ext::oneapi:
                               sycl::ext::oneapi::bfloat16 *h, int ksplit = 0);
 
 // pf_dense's contract (row stride lda, PfOut f32 and / or b16, no PfOut::gate), any m >= 1. On int8 activations (a8, or
-// w8g32_pf_set_a8's mode, for a call of 33+ rows) the weights of each 32 k join on one int8 scale in registers: another
-// numerics than the bf16 activations', its weight error at most 1 / 254 of the largest value the 32 weights can hold.
+// w8g32_pf_set_a8's mode, for a call of 33+ rows) the weights of each 32 k join on one int8 scale in registers, the larger of
+// their two scales / 20: another numerics than the bf16 activations'. The 16 weights under the larger scale stay exact; the
+// other 16 move by at most 1 / 40 of the larger scale (a little more where the staging rounds twice).
 sycl::event nvfp4_pf(sycl::queue &q, int m, const DenseWeights &w, const sycl::ext::oneapi::bfloat16 *a, int lda, const PfOut &out,
                      const PfA8 *a8 = nullptr);
 

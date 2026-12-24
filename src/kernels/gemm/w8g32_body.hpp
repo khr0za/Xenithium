@@ -490,6 +490,14 @@ sycl::event launch_a8(sycl::queue &q, const typename Src::JobT &job, const PfA8 
   });
 }
 
+// The k split of a decode call: a power of two, at most 16 and the full 128-k groups. 0 = the shape's own (dense_auto_ksplit).
+inline int split_of(const DenseWeights &w, int ksplit) {
+  const int want = std::min({ksplit <= 0 ? dense_auto_ksplit(w.n, w.k) : ksplit, 16, w.k / kGroup});
+  int ks = 1;
+  while (ks * 2 <= want) ks *= 2;
+  return ks;
+}
+
 inline Job job_of(const DenseWeights &w, const bf16 *a, int lda, int m) {
   if (!w.valid() || w.kind != DenseKind::i8g32) throw std::invalid_argument("w8g32: i8g32 weights");
   Job J;

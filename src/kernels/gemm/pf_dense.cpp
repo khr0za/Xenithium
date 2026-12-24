@@ -12,6 +12,7 @@
 #include <type_traits>
 
 #include "xenithium/kernels/gemm/onednn_pf.hpp"
+#include "xenithium/kernels/gemm/nvfp4.hpp"
 #include "xenithium/kernels/gemm/w8g32.hpp"
 
 #include "xenithium/kernels/tile/dpas_int8.hpp"
@@ -1450,9 +1451,12 @@ bool rows_outweigh_weights(int m, const DenseWeights &w, bool a_int8) {
   return a_bytes > b_bytes;
 }
 
+// The kinds with group scales run their own bodies (w8g32.hpp, nvfp4.hpp), behind pf_dense only.
+bool own_bodies(const DenseWeights &w) { return w.kind == DenseKind::i8g32 || w.kind == DenseKind::nvfp4; }
+
 Args base(int m, const DenseWeights &w, const bf16 *a, int lda, const PfA8 *a8 = nullptr) {
   if (!w.valid()) throw std::invalid_argument("pf_dense: invalid weights");
-  if (w.kind == DenseKind::i8g32) throw std::invalid_argument("pf_dense: i8g32 weights run in pf_dense only");
+  if (own_bodies(w)) throw std::invalid_argument("pf_dense: i8g32 / nvfp4 weights run in pf_dense only");
   if (m < 1 || lda < w.k || lda % 8 != 0) throw std::invalid_argument("pf_dense: bad m / lda");
   Args A;
   A.w = w.w;
@@ -1878,6 +1882,7 @@ sycl::event pf_a8_quantize(sycl::queue &q, int m, const bf16 *a, int lda, int k,
 
 sycl::event pf_dense(sycl::queue &q, int m, const DenseWeights &w, const bf16 *a, int lda, const PfOut &out, const PfA8 *a8) {
   if (w.kind == DenseKind::i8g32) return w8g32_pf(q, m, w, a, lda, out, a8);
+  if (w.kind == DenseKind::nvfp4) return nvfp4_pf(q, m, w, a, lda, out, a8);
   Args A = base(m, w, a, lda, a8);
   A.f32 = out.f32;
   A.b16 = out.b16;
@@ -1913,7 +1918,7 @@ sycl::event pf_dense_tiles(sycl::queue &q, int m, const DenseWeights &w, const b
 
 bool pf_dense_pairable(int m, const DenseWeights &w0, const DenseWeights &w1, bool a8_0, bool a8_1) {
   if (!w0.valid() || !w1.valid() || m < 1) return false;
-  if (w0.kind == DenseKind::i8g32 || w1.kind == DenseKind::i8g32) return false;
+  if (own_bodies(w0) || own_bodies(w1)) return false;
   const bool u0 = a8_0 && w0.kind == DenseKind::i8, u1 = a8_1 && w1.kind == DenseKind::i8;
   if (w0.kind == DenseKind::i8 && w1.kind == DenseKind::i8 && u0 != u1) return false;
   const auto args = [m](const DenseWeights &w) {
@@ -1927,8 +1932,8 @@ bool pf_dense_pairable(int m, const DenseWeights &w0, const DenseWeights &w1, bo
 
 sycl::event pf_dense_pair(sycl::queue &q, int m, const DenseWeights &w0, const bf16 *a0, int lda0, const PfOut &out0, const DenseWeights &w1,
                           const bf16 *a1, int lda1, const PfOut &out1, bool pair, const PfRowQuant *rq, const PfA8 *a8_0, const PfA8 *a8_1) {
-  if (w0.kind == DenseKind::i8g32 || w1.kind == DenseKind::i8g32) {  // no pair body: each its own call
-    if (rq) throw std::invalid_argument("pf_dense_pair: i8g32 weights take no row quantiser");
+  if (own_bodies(w0) || own_bodies(w1)) {  // no pair body: each its own call
+    if (rq) throw std::invalid_argument("pf_dense_pair: i8g32 / nvfp4 weights take no row quantiser");
     pf_dense(q, m, w0, a0, lda0, out0, a8_0);
     return pf_dense(q, m, w1, a1, lda1, out1, a8_1);
   }

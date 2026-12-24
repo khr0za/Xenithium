@@ -62,6 +62,7 @@ xenithium_test(expert-cache LIBS xenithium_model)  # the decode expert cache's p
 xenithium_test(moe-cpu-host LIBS xenithium_pack)  # the decode MoE's CPU path (ISAs bit-equal, reference, pool; the two halves and uneven spans)
 xenithium_test(tp-blob LIBS xenithium_pack)  # a card's span of the expert columns: legality, scale rows, the int4 and FP8 per-card blobs tile the expert
 xenithium_test(w8g32-host LIBS xenithium_pack)  # int8 with one scale per 32 k: quantiser, packed layout, a cols split == the whole
+xenithium_test(nvfp4-host LIBS xenithium_pack)  # NVFP4: the packed layout as the kernels index it, the dropped scales
 xenithium_test(moe-i8-host LIBS xenithium_pack)  # the signed int8 experts: quantiser, two-card blob and its size, W8A16 / W8A8 references; the 8-bit decode grid (rows 0-63), the W8A8 gate_up's items
 xenithium_test(moe-i8g32-host LIBS xenithium_pack)  # int8 experts with a scale per 32 k: two-card blob and its size, the references vs the dequantised product
 xenithium_test(qwen38-dense-bf16-host LIBS xenithium_model xenithium_pack)  # Qwen4-35B-A3B BF16 dense-trunk mode (--dense-bytes 2): plan, VRAM delta, pack parity, settings
@@ -208,6 +209,7 @@ add_executable(xenithium-bench-mhc bench_mhc.cpp)
 xenithium_sycl(xenithium-bench-mhc)
 target_link_libraries(xenithium-bench-mhc PRIVATE xenithium_kernels)
 xenithium_test(w8g32 GPU LIBS xenithium_kernels)  # its decode and prefill kernels vs the host reference, a row's bits at every row count
+xenithium_test(nvfp4 GPU LIBS xenithium_kernels)  # its expansion, decode and prefill kernels vs the bf16 kernels on the expanded weights
 xenithium_test(rows16 GPU LIBS xenithium_kernels)  # the 16-row kernel shape keeps every row's bits
 xenithium_test(vision GPU TIMEOUT 900 LIBS xenithium_arch)  # the encoder kernels + the vision tower vs the reference
 target_compile_definitions(xenithium-test-vision PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
