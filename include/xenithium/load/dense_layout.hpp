@@ -12,6 +12,7 @@
 
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/checkpoint.hpp"
+#include "xenithium/model/linear_form.hpp"
 #include "xenithium/util/card_spans.hpp"
 
 namespace xenithium::load {
@@ -32,12 +33,14 @@ struct DenseSlice {
   size_t spec = 0;  // index in the plan
   int card = 0;
   const model::TensorInfo *t = nullptr;
+  model::LinearForm form = model::LinearForm::dense;  // how the source tensors store it; not dense: src_s = weight_scale, src_z = weight_scale_2
   std::vector<std::pair<int64_t, int64_t>> src_rows{};  // source row ranges, in slice order
   std::vector<const model::TensorInfo *> src_t{};  // the tensor of each range (appends)
   std::vector<const model::TensorInfo *> src_s{};  // w4: the scale tensor of each range
   std::vector<const model::TensorInfo *> src_z{};  // w4 gptq: the qzeros tensor of each range; ct_zp: weight_zero_point
   int64_t G = 128;  // w4: k per scale (ct_zp: 32)
-  // w4 ct_zp: the zero-point nibbles [k/64][rows_pad] within the slice; affine: the bf16 biases [k/64][rows_pad]
+  // w4 ct_zp: the zero-point nibbles [k/64][rows_pad] within the slice; affine: the bf16 biases [k/64][rows_pad]; nvfp4: the
+  // fp32 row multipliers [rows_pad] (scale_off: its E4M3 scales)
   size_t zero_off = 0;
   int64_t col0 = 0;  // first source column (cols split; w4: in k elements)
   int64_t rows = 0, cols = 0, rows_pad = 0;  // slice; rows padded to 16 for matrices (w4: cols = k)

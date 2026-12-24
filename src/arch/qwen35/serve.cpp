@@ -591,13 +591,16 @@ class Backend final : public serve::Backend {
     else if (m.has_drafter())
       drafter = "MTP drafter (depth " + std::to_string(o_.mtp_depth) + ", draft vocabulary " +
                  std::to_string(m.drafter()->draft_vocab()) + ")";
-    const char *what = arch_ == "llama" ? "llama (dense, qwen35 runtime)" : arch_ == "flint" ? "flint (MoE, qwen35 runtime, step graphs)"
-                       : arch_ == "muse_glimmer" ? (o_.dense_bytes == 2 ? "muse_glimmer (BF16 weights, qwen35 runtime, step graphs)" : "muse_glimmer (int8 group-32 weights, qwen35 runtime, step graphs)")
-                       : !m.config().w_dense ? "qwen35"
-                       : o_.dense_bytes == 2 ? "qwen35 (BF16 weights)" : "qwen35 (int8 group-32 weights)";
+    const std::string weights = o_.dense_bytes == 2 ? "BF16" : m.dense_stats().nvfp4_weights ? "NVFP4" : "int8 group-32";
+    const std::string what = arch_ == "llama" ? "llama (dense, qwen35 runtime)" : arch_ == "flint" ? "flint (MoE, qwen35 runtime, step graphs)"
+                             : arch_ == "muse_glimmer" ? "muse_glimmer (" + weights + " weights, qwen35 runtime, step graphs)"
+                             : m.config().w_dense ? "qwen35 (" + weights + " weights)" : std::string("qwen35");
     std::fprintf(stderr, "server: %s model loaded in %.1f s (%s); %d slots x %lld tokens, KV %s, prefill chunk %d (attention %s, W4 %s), lm_head %s, W4 split %d items; %s\n",
-                 what, m.load_seconds(), tp_desc.c_str(), m.slots(), static_cast<long long>(m.capacity()), o_.kv.c_str(), m.prefill_chunk(), o_.prefill_attn.c_str(),
+                 what.c_str(), m.load_seconds(), tp_desc.c_str(), m.slots(), static_cast<long long>(m.capacity()), o_.kv.c_str(), m.prefill_chunk(), o_.prefill_attn.c_str(),
                  o_.prefill_w4.c_str(), head_desc.c_str(), o_.w4_items, drafter.c_str());
+    if (const load::DenseStoreStats &st = m.dense_stats(); st.nvfp4_weights)
+      std::fprintf(stderr, "server: %.2f billion weights in NVFP4 (the other Linears int8 or BF16), %llu of their group scales read as 0\n",
+                   static_cast<double>(st.nvfp4_weights) / 1e9, static_cast<unsigned long long>(st.nvfp4_zero_scales));
     if (const LoraSet *lora = m.lora())
       std::fprintf(stderr, "server: LoRA adapter %s (base %s): rank %d, scale %g, %zu matrices, %.2f GiB per card; every request runs it\n", lora->name().c_str(),
                    lora->base_model().empty() ? "not named" : lora->base_model().c_str(), lora->plan().rank, static_cast<double>(lora->plan().scale),

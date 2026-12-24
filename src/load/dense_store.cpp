@@ -8,6 +8,7 @@
 #include <cstring>
 #include <functional>
 #include <future>
+#include <memory>
 #include <stdexcept>
 #include <thread>
 
@@ -47,8 +48,6 @@ uint16_t float_to_bf16(float f) {
   std::memcpy(&b, &f, 4);
   return static_cast<uint16_t>((b + 0x7FFFu + ((b >> 16) & 1u)) >> 16);
 }
-// f16 -> bf16 (exact through f32, then RNE).
-uint16_t f16_to_bf16(uint16_t x) { return float_to_bf16(f16_to_float(x)); }
 float bf16_to_float(uint16_t x) {
   const uint32_t u = static_cast<uint32_t>(x) << 16;
   float f;
@@ -124,6 +123,10 @@ kernels::DenseWeights DeviceTensor::dense() const {
   if (store == DenseSpec::Store::i8g32) {
     w.kind = kernels::DenseKind::i8g32;
     w.scale16 = reinterpret_cast<const sycl::ext::oneapi::bfloat16 *>(scale16);
+  }
+  if (store == DenseSpec::Store::nvfp4) {
+    w.kind = kernels::DenseKind::nvfp4;
+    w.scale8 = scale8;
   }
   w.n = static_cast<int>((rows + 15) / 16 * 16);
   w.k = static_cast<int>(cols);
@@ -248,6 +251,8 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec> 
       std::vector<std::vector<uint16_t>> cts(groups[g].size());  // w4 ct: its scales [rows_pad][k/G] (fp16 bits); gptq: [k/128][rows_pad]
       std::vector<std::vector<uint8_t>> ctz(groups[g].size());  // w4 ct_zp: its zero points [rows_pad][k/32], one per byte
       std::vector<std::vector<uint16_t>> ctb(groups[g].size());  // w4 affine: its bf16 biases [rows_pad][k/64] (scales in cts, bf16 bits)
+      std::vector<std::vector<uint8_t>> fp4(groups[g].size());  // nvfp4: the slice's codes [rows_pad][k/2] (its scales [rows_pad][k/16] in ctz)
+      std::atomic<int64_t> lost_scales{0};  // nvfp4: scales the kernels read as 0
       std::atomic<int64_t> inexact_scales{0};  // w4 ct_zp: bf16 scales fp16 cannot hold exactly
       std::atomic<int64_t> bad_zeros{0};  // w4 gptq: qzeros words that are not the symmetric 0x77777777
       std::vector<std::function<void()>> tasks;
@@ -260,24 +265,44 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec> 
         const bool w4r = est == DenseSpec::Store::w4r;
         const bool w4d = sp.store == DenseSpec::Store::w4d;
         const bool gptq = (sp.store == DenseSpec::Store::w4 || w4d) && sp.w4_layout == W4L::gptq;
-        const int64_t src_cols = w4 || w4d ? w4_k(*it.t, sp.w4_layout) : it.t->numel() / std::max<int64_t>(1, it.t->dim(0));
-        // slice row r -> its source row's bytes (appended tensors follow the first)
-        auto src_row = [&it, &buf, src_cols](int64_t r) -> const uint8_t * {
+        const int64_t src_cols = w4 || w4d ? w4_k(*it.t, sp.w4_layout) : model::linear_k(*it.t, it.form);
+        // slice row r -> (its source range, its row in that tensor); appended tensors follow the first
+        auto src_at = [&it](int64_t r) -> std::pair<size_t, int64_t> {
           for (size_t i = 0; i < it.src_rows.size(); ++i) {
             const auto &rg = it.src_rows[i];
-            if (r < rg.second - rg.first)
-              return buf.data(*it.src_t[i]) + (static_cast<size_t>(rg.first + r) * src_cols + it.col0) * it.esize;
+            if (r < rg.second - rg.first) return {i, rg.first + r};
             r -= rg.second - rg.first;
           }
           throw std::logic_error("dense store: slice row out of range");
         };
-        const bool f16src = it.t->dtype == model::DType::f16;
+        // slice row r's bytes as stored, from this card's first column
+        auto src_row = [&it, &buf, src_cols, src_at](int64_t r) -> const uint8_t * {
+          const auto [i, row] = src_at(r);
+          return buf.data(*it.src_t[i]) + (static_cast<size_t>(row) * src_cols + it.col0) * it.esize;
+        };
+        // columns [col0, col0 + cols) of slice row r as bf16, whatever form the checkpoint has (in place, or in tmp)
+        std::shared_ptr<std::vector<model::Bf16Rows>> sources;
+        const bool to_bf16 = !w4 && !w4d && (it.form != model::LinearForm::dense || it.t->dtype == model::DType::bf16 || it.t->dtype == model::DType::f16);
+        if (to_bf16 && est != DenseSpec::Store::nvfp4) {
+          sources = std::make_shared<std::vector<model::Bf16Rows>>();
+          for (size_t i = 0; i < it.src_t.size(); ++i)
+            sources->emplace_back(*it.src_t[i], it.form, buf.data(*it.src_t[i]), it.src_s.empty() ? nullptr : buf.data(*it.src_s[i]),
+                                  it.src_s.empty() ? 0 : it.src_s[i]->numel(), it.src_z.empty() ? nullptr : buf.data(*it.src_z[i]));
+        }
+        auto bf16_row = [sources, src_at](int64_t r, int64_t col0, int64_t cols, std::vector<uint16_t> &tmp) {
+          const auto [i, row] = src_at(r);
+          return (*sources)[i].row(row, col0, cols, tmp);
+        };
         const bool target_bf16 = est == DenseSpec::Store::bf16 || (w4d && sp.dense_bytes == 2);
         const bool target_i8 = est == DenseSpec::Store::i8 || (w4d && sp.dense_bytes == 1);
         if (target_bf16) wide[ii].assign(static_cast<size_t>(it.rows_pad * it.cols), 0);
         const bool i8g32 = est == DenseSpec::Store::i8g32;
         if (target_i8 || i8g32) codes[ii].assign(static_cast<size_t>(it.rows_pad * it.cols), 0);
         if (i8g32) cts[ii].assign(static_cast<size_t>(it.rows_pad * (it.cols / kernels::kI8G32)), 0);  // its bf16 scales [rows_pad][k/32]
+        if (est == DenseSpec::Store::nvfp4) {  // the codes and E4M3 scales as stored; pad rows are zeros
+          fp4[ii].assign(static_cast<size_t>(it.rows_pad * (it.cols / 2)), 0);
+          ctz[ii].assign(static_cast<size_t>(it.rows_pad * (it.cols / kernels::kFp4Group)), 0);
+        }
         if (w4 || w4r || w4d) {
           // Pad rows (gptq: pad columns): code 8 (zero) under scale 0.
           ctw[ii].assign(static_cast<size_t>(it.rows_pad * (it.cols / 8)), 0x88888888u);
@@ -328,9 +353,20 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec> 
         };
         for (int64_t r0 = 0; r0 < it.rows; r0 += kChunkRows) {
           const int64_t r1 = std::min(it.rows, r0 + kChunkRows);
-          tasks.push_back([&, ii, r0, r1, src_row, src_w4, gather_gptq, gptq, f16src, src_cols] {  // loop locals by value: the task runs later
+          tasks.push_back([&, ii, r0, r1, src_at, src_row, bf16_row, to_bf16, src_w4, gather_gptq, gptq, src_cols] {  // loop locals by value: the task runs later
             const Item &it2 = groups[g][ii];
             const DenseSpec &sp2 = plan[it2.spec];
+            if (sp2.store == DenseSpec::Store::nvfp4) {
+              const auto cb = static_cast<size_t>(it2.cols / 2), sb = static_cast<size_t>(it2.cols / kernels::kFp4Group);
+              for (int64_t r = r0; r < r1; ++r) {
+                const auto [i, row] = src_at(r);
+                const auto at = static_cast<size_t>(row * src_cols + it2.col0);
+                std::memcpy(&fp4[ii][static_cast<size_t>(r) * cb], buf.data(*it2.src_t[i]) + at / 2, cb);
+                std::memcpy(&ctz[ii][static_cast<size_t>(r) * sb], buf.data(*it2.src_s[i]) + at / kernels::kFp4Group, sb);
+                std::memcpy(dst(it2) + it2.zero_off + static_cast<size_t>(r) * 4, buf.data(*it2.src_z[i]), 4);
+              }
+              return;
+            }
             const bool w4d2 = sp2.store == DenseSpec::Store::w4d;
             if (gptq && !w4d2) {
               gather_gptq(r0, r1);
@@ -426,12 +462,7 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec> 
             if (sp2.store == DenseSpec::Store::i8g32) {
               thread_local std::vector<uint16_t> tmp;
               for (int64_t r = r0; r < r1; ++r) {
-                const uint16_t *w = reinterpret_cast<const uint16_t *>(src_row(r));
-                if (f16src) {
-                  if (tmp.size() < static_cast<size_t>(it2.cols)) tmp.resize(it2.cols);
-                  for (int64_t c2 = 0; c2 < it2.cols; ++c2) tmp[c2] = f16_to_bf16(w[c2]);
-                  w = tmp.data();
-                }
+                const uint16_t *w = bf16_row(r, it2.col0, it2.cols, tmp);
                 kernels::quantize_i8g32_rows(w, 1, static_cast<int>(it2.cols), &codes[ii][static_cast<size_t>(r * it2.cols)],
                                              &cts[ii][static_cast<size_t>(r * (it2.cols / kernels::kI8G32))]);
               }
@@ -440,57 +471,28 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec> 
             if (sp2.store == DenseSpec::Store::w4r) {  // RTN int4 into the ct words / scales of the slice
               thread_local std::vector<uint16_t> tmp;
               for (int64_t r = r0; r < r1; ++r) {
-                uint16_t const *w = reinterpret_cast<const uint16_t *>(src_row(r));
-                if (f16src) {
-                  if (tmp.size() < static_cast<size_t>(it2.cols)) tmp.resize(it2.cols);
-                  for (int64_t c2 = 0; c2 < it2.cols; ++c2) tmp[c2] = f16_to_bf16(w[c2]);
-                  w = tmp.data();
-                }
+                const uint16_t *w = bf16_row(r, it2.col0, it2.cols, tmp);
                 kernels::quantize_w4_row(w, it2.cols, &ctw[ii][static_cast<size_t>(r * (it2.cols / 8))],
                                          &cts[ii][static_cast<size_t>(r * (it2.cols / kernels::kW4Group))], sp2.w4_mse);
               }
               return;
             }
+            thread_local std::vector<uint16_t> tmp;
             for (int64_t r = r0; r < r1; ++r) {
-              const uint8_t *row = src_row(r);
               if (sp2.store == DenseSpec::Store::raw) {
-                if (f16src) {  // an f16 source: the card reads bf16
-                  auto *o = reinterpret_cast<uint16_t *>(dst(it2) + static_cast<size_t>(r * it2.cols) * it2.esize);
-                  const auto *s = reinterpret_cast<const uint16_t *>(row);
-                  for (int64_t c2 = 0; c2 < it2.cols; ++c2) o[c2] = f16_to_bf16(s[c2]);
-                } else
-                  std::memcpy(dst(it2) + static_cast<size_t>(r * it2.cols) * it2.esize, row, static_cast<size_t>(it2.cols) * it2.esize);
+                const auto n = static_cast<size_t>(it2.cols);
+                std::memcpy(dst(it2) + static_cast<size_t>(r) * n * it2.esize, to_bf16 ? static_cast<const void *>(bf16_row(r, it2.col0, it2.cols, tmp)) : src_row(r), n * it2.esize);
               } else if (sp2.store == DenseSpec::Store::bf16) {
-                if (f16src) {
-                  auto *o = &wide[ii][static_cast<size_t>(r * it2.cols)];
-                  const auto *s = reinterpret_cast<const uint16_t *>(row);
-                  for (int64_t c2 = 0; c2 < it2.cols; ++c2) o[c2] = f16_to_bf16(s[c2]);
-                } else
-                  std::memcpy(&wide[ii][static_cast<size_t>(r * it2.cols)], row, static_cast<size_t>(it2.cols) * 2);
+                std::memcpy(&wide[ii][static_cast<size_t>(r * it2.cols)], bf16_row(r, it2.col0, it2.cols, tmp), static_cast<size_t>(it2.cols) * 2);
               } else {  // i8
-                uint16_t const *w = reinterpret_cast<const uint16_t *>(row);
-                if (f16src) {
-                  thread_local std::vector<uint16_t> tmp;
-                  if (tmp.size() < static_cast<size_t>(it2.cols)) tmp.resize(it2.cols);
-                  for (int64_t c2 = 0; c2 < it2.cols; ++c2) tmp[c2] = f16_to_bf16(w[c2]);
-                  w = tmp.data();
-                }
                 float sc;
                 if (sp2.row_scale_all && it2.cols != src_cols) {  // DenseSpec::row_scale_all: the whole row's codes, this card's columns
-                  thread_local std::vector<uint16_t> all;
                   thread_local std::vector<int8_t> q;
-                  const auto *full = reinterpret_cast<const uint16_t *>(row - static_cast<size_t>(it2.col0) * it2.esize);
-                  if (f16src) {
-                    all.resize(static_cast<size_t>(src_cols));
-                    for (int64_t c2 = 0; c2 < src_cols; ++c2) all[c2] = f16_to_bf16(full[c2]);
-                    full = all.data();
-                  }
                   q.resize(static_cast<size_t>(src_cols));
-                  kernels::quantize_i8_rows(full, 1, static_cast<int>(src_cols), q.data(), &sc, 1);
+                  kernels::quantize_i8_rows(bf16_row(r, 0, src_cols, tmp), 1, static_cast<int>(src_cols), q.data(), &sc, 1);
                   std::memcpy(&codes[ii][static_cast<size_t>(r * it2.cols)], q.data() + it2.col0, static_cast<size_t>(it2.cols));
                 } else {
-                  kernels::quantize_i8_rows(w, 1, static_cast<int>(it2.cols),
-                                            &codes[ii][static_cast<size_t>(r * it2.cols)], &sc, 1);
+                  kernels::quantize_i8_rows(bf16_row(r, it2.col0, it2.cols, tmp), 1, static_cast<int>(it2.cols), &codes[ii][static_cast<size_t>(r * it2.cols)], &sc, 1);
                 }
                 std::memcpy(dst(it2) + it2.scale_off + static_cast<size_t>(r) * 4, &sc, 4);
               }
@@ -501,6 +503,8 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec> 
           const float one = 1.f;
           for (int64_t r = it.rows; r < it.rows_pad; ++r) std::memcpy(dst(it) + it.scale_off + static_cast<size_t>(r) * 4, &one, 4);
         }
+        if (est == DenseSpec::Store::nvfp4)
+          std::memset(dst(it) + it.zero_off + static_cast<size_t>(it.rows) * 4, 0, static_cast<size_t>(it.rows_pad - it.rows) * 4);
       }
       run_tasks(tasks, threads);
       if (inexact_scales)
@@ -538,6 +542,12 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec> 
               kernels::ct_to_gptq_scales(cts[ii].data(), static_cast<int>(it2.rows_pad), static_cast<int>(it2.cols),
                                          reinterpret_cast<uint16_t *>(dst(it2) + it2.scale_off));
           });
+        if (sp.store == DenseSpec::Store::nvfp4)
+          tasks.push_back([&, ii] {
+            const Item &it2 = groups[g][ii];
+            lost_scales += static_cast<int64_t>(
+                kernels::pack_nvfp4_scales(ctz[ii].data(), static_cast<int>(it2.rows_pad), static_cast<int>(it2.cols), dst(it2) + it2.scale_off));
+          });
         if (sp.store == DenseSpec::Store::i8g32)
           tasks.push_back([&, ii] {
             const Item &it2 = groups[g][ii];
@@ -557,11 +567,14 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec> 
               kernels::pack_w4_ct_rows(ctw[ii].data(), n, kk, static_cast<int>(r0), r1, dst(it2));
             else if (sp3.store == DenseSpec::Store::bf16 || (w4d3 && sp3.dense_bytes == 2))
               kernels::pack_dense_bf16_rows(wide[ii].data(), n, kk, static_cast<int>(r0), r1, reinterpret_cast<uint16_t *>(dst(it2)));
+            else if (sp3.store == DenseSpec::Store::nvfp4)
+              kernels::pack_nvfp4_rows(fp4[ii].data(), n, kk, static_cast<int>(r0), r1, dst(it2));
             else
               kernels::pack_dense_i8_rows(codes[ii].data(), n, kk, static_cast<int>(r0), r1, reinterpret_cast<int8_t *>(dst(it2)));
           });
       }
       run_tasks(tasks, threads);
+      stats_.nvfp4_zero_scales += static_cast<uint64_t>(lost_scales.load());
       stats_.pack_s += secs(t0);
 
       // Record tensors; ship the staging slot to each card.
@@ -573,6 +586,11 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec> 
                  : sp.store;  // w4r is held as a w4 tensor; w4d as its dense target
         dt.ptr = blocks[g][static_cast<size_t>(it.card)] + it.off;
         dt.scale = dt.store == DenseSpec::Store::i8 ? reinterpret_cast<const float *>(dt.ptr + it.scale_off) : nullptr;
+        if (dt.store == DenseSpec::Store::nvfp4) {
+          dt.scale = reinterpret_cast<const float *>(dt.ptr + it.zero_off);
+          dt.scale8 = dt.ptr + it.scale_off;
+          stats_.nvfp4_weights += static_cast<uint64_t>(it.rows * it.cols);
+        }
         dt.scale16 = dt.store == DenseSpec::Store::w4 || dt.store == DenseSpec::Store::i8g32 ? reinterpret_cast<const uint16_t *>(dt.ptr + it.scale_off) : nullptr;
         if (sp.store == DenseSpec::Store::w4 && sp.w4_layout == W4L::ct_zp) {
           dt.zeros = dt.ptr + it.zero_off;

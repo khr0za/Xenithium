@@ -5,6 +5,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "xenithium/kernels/gemm/nvfp4.hpp"
 #include "xenithium/kernels/gemm/pf_dense.hpp"
 #include "xenithium/kernels/gemm/w4a16_gemm.hpp"
 #include "xenithium/kernels/gemm/w8g32.hpp"
@@ -172,13 +173,18 @@ void Mlp::gate_up_unfused(int c, int lo, int rows, const bf16 *x, const MlpWeigh
   Events &ev = ev_[static_cast<size_t>(c)];
   auto &q = fab_.compute(static_cast<size_t>(c));
   const int ipc = this->ipc(c), gate_up_n = 2 * ipc;  // the card's columns: gu's row is [gate | up], h's row the columns
-  if (w.dense() && !w.lora && kernels::w8g32_pf_swiglu_fits(rows, w.gate_up_d, x + static_cast<size_t>(lo) * hidden_, hidden_)) {
-    ev.gu = ev.silu = kernels::w8g32_pf_swiglu(q, rows, w.gate_up_d, x + static_cast<size_t>(lo) * hidden_, hidden_, cards_[static_cast<size_t>(c)].silu,
-                                               r.h + static_cast<size_t>(lo) * ipc, ipc);
-    return;
+  const bf16 *xr = x + static_cast<size_t>(lo) * hidden_;
+  if (w.dense() && !w.lora) {  // swiglu in the GEMM's epilogue (same bits)
+    const float *silu = cards_[static_cast<size_t>(c)].silu;
+    bf16 *h = r.h + static_cast<size_t>(lo) * ipc;
+    if (w.gate_up_d.kind == kernels::DenseKind::nvfp4 ? kernels::nvfp4_pf_swiglu_fits(rows, w.gate_up_d, xr, hidden_)
+                                                      : kernels::w8g32_pf_swiglu_fits(rows, w.gate_up_d, xr, hidden_)) {
+      ev.gu = ev.silu = w.gate_up_d.kind == kernels::DenseKind::nvfp4 ? kernels::nvfp4_pf_swiglu(q, rows, w.gate_up_d, xr, hidden_, silu, h, ipc)
+                                                                      : kernels::w8g32_pf_swiglu(q, rows, w.gate_up_d, xr, hidden_, silu, h, ipc);
+      return;
+    }
   }
   if (!r.gu) r.gu = alloc_rows_gate_up(c);
-  const bf16 *xr = x + static_cast<size_t>(lo) * hidden_;
   float *gu = r.gu + static_cast<size_t>(lo) * gate_up_n;
   ev.gu = w.dense() ? kernels::pf_dense(q, rows, w.gate_up_d, xr, hidden_, {.f32 = gu, .ld = gate_up_n})
                     : kernels::w4a16_gemm_pf(q, rows, xr, hidden_, w.gate_up.w, w.gate_up.scales, gu, gate_up_n, gate_up_n, hidden_);
@@ -304,6 +310,8 @@ void Mlp::run(int rows, const std::vector<const bf16 *> &x, const std::vector<Ml
       // 16-row halves of a step, the fused launch once per half (Muse at 8 and 16 streams: 7-9 % slower, measured).
       if (fused_ && rows <= 16 && w[c].gate_up_d.kind == kernels::DenseKind::i8g32) {
         ev_[c].gu = ev_[c].silu = kernels::w8g32_gemm_swiglu(q, rows, x[c], w[c].gate_up_d, k.silu, k.h, gu_ksplit);
+      } else if (fused_ && w[c].gate_up_d.kind == kernels::DenseKind::nvfp4) {
+        ev_[c].gu = ev_[c].silu = kernels::nvfp4_gemm_swiglu(q, rows, x[c], w[c].gate_up_d, k.silu, k.h, gu_ksplit);
       } else {
         ev_[c].gu = kernels::dense_gemm(q, rows, x[c], w[c].gate_up_d, k.gu, gu_ksplit);
         ev_[c].silu = kernels::swiglu(q, rows, ipc, k.gu, k.h);

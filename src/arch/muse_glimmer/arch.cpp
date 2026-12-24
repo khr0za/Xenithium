@@ -7,6 +7,7 @@
 #include <stdexcept>
 
 #include "xenithium/arch/muse_glimmer/settings.hpp"
+#include "xenithium/model/linear_form.hpp"
 
 namespace xenithium::arch::muse_glimmer {
 
@@ -128,7 +129,7 @@ class MuseGlimmer final : public model::Arch {
       << ", rotary theta " << c_.rope_theta << ") + " << c_.full_layers() << " full (no positions)\n"
       << "  MLP: dense SwiGLU, inter " << c_.inter << "; four (1 + w) norms per layer, eps " << c_.rms_eps << " / " << c_.post_eps << " (post)\n"
       << "  logits: " << c_.logit_cap << " tanh(" << c_.logit_mult << " x / " << c_.logit_cap << "), untied lm_head; positions " << c_.max_positions
-      << "; every tensor BF16";
+      << "; Linears BF16, FP8 or NVFP4 by tensor";
     return o.str();
   }
 
@@ -161,20 +162,23 @@ class MuseGlimmer final : public model::Arch {
       if (!t) bad.push_back("missing " + name);
       else if (t->dtype != DType::bf16 || t->shape != shape) bad.push_back(name + ": " + t->dtype_str + " " + fmt(t->shape) + ", want BF16 " + fmt(shape));
     };
+    auto linear = [&](const std::string &name, int64_t n, int64_t k) {
+      if (std::string p = model::linear_problem(ck, name, n, k); !p.empty()) bad.push_back(std::move(p));
+    };
     const int64_t H = c_.hidden, QD = c_.q_dim(), KD = c_.kv_dim(), I = c_.inter;
-    want(T("embed_tokens.weight"), {c_.vocab, H});
-    want("lm_head.weight", {c_.vocab, H});
+    linear(T("embed_tokens.weight"), c_.vocab, H);
+    linear("lm_head.weight", c_.vocab, H);
     want(T("norm.weight"), {H});
     for (int l = 0; l < c_.layers; ++l) {
       for (const char *n : kLayerNorms) want(L(l, n), {H});
-      want(L(l, "self_attn.q_proj.weight"), {QD, H});
-      want(L(l, "self_attn.gate_proj.weight"), {QD, H});
-      want(L(l, "self_attn.k_proj.weight"), {KD, H});
-      want(L(l, "self_attn.v_proj.weight"), {KD, H});
-      want(L(l, "self_attn.o_proj.weight"), {H, QD});
-      want(L(l, "mlp.gate_proj.weight"), {I, H});
-      want(L(l, "mlp.up_proj.weight"), {I, H});
-      want(L(l, "mlp.down_proj.weight"), {H, I});
+      linear(L(l, "self_attn.q_proj.weight"), QD, H);
+      linear(L(l, "self_attn.gate_proj.weight"), QD, H);
+      linear(L(l, "self_attn.k_proj.weight"), KD, H);
+      linear(L(l, "self_attn.v_proj.weight"), KD, H);
+      linear(L(l, "self_attn.o_proj.weight"), H, QD);
+      linear(L(l, "mlp.gate_proj.weight"), I, H);
+      linear(L(l, "mlp.up_proj.weight"), I, H);
+      linear(L(l, "mlp.down_proj.weight"), H, I);
     }
     size_t other = 0, vision = 0, record = 0;
     for (const auto &t : ck.tensors()) {
@@ -195,8 +199,8 @@ class MuseGlimmer final : public model::Arch {
 
   // Placement (TP over the cards): one matrix [q x hq | gate x hq | k x hkv | v x hkv] of each card's heads, o_proj along
   // k; gate | up by intermediate row in one matrix, down along k; norms replicated; lm_head by vocabulary row; the
-  // embedding in pinned host memory. dense_bytes 2: the checkpoint's BF16. 1: int8 in groups of 32 of the decoder's
-  // Linears, converted at load; the lm_head stays BF16.
+  // embedding in pinned host memory as BF16. dense_bytes 2: BF16. 1: the decoder's BF16 Linears as int8 in groups of 32,
+  // converted at load, a BF16 lm_head as it is; an NVFP4 one stays NVFP4 (model::linear_store).
   // Four cards (KvShard::tokens): cards 2h and 2h + 1 share kv head h, each with its k / v rows whole and half of its
   // tokens. A card attends the q heads of both over its tokens: [q x own | q x partner's | gate x own | k | v]. No
   // runtime loads this plan yet.
@@ -216,28 +220,28 @@ class MuseGlimmer final : public model::Arch {
         if (!ck.find(n)) throw std::runtime_error("muse_glimmer dense plan: missing " + n);
       out.push_back(std::move(sp));
     };
-    const auto mat = p.dense_bytes == 1 ? S::Store::i8g32 : S::Store::bf16;
+    const auto mat = [&](const std::string &name) { return model::linear_store(ck, name, S::Store::i8g32, p.dense_bytes); };
     const auto R = S::Split::replicate;
     add(T("embed_tokens.weight"), S::Split::host, S::Store::raw, Component::embedding, -1);
-    add("lm_head.weight", S::Split::rows, S::Store::bf16, Component::lm_head, -1);
+    add("lm_head.weight", S::Split::rows, model::linear_store(ck, "lm_head.weight", S::Store::bf16, p.dense_bytes), Component::lm_head, -1);
     add(T("norm.weight"), R, S::Store::raw, Component::norm, -1);
     for (int l = 0; l < c_.layers; ++l) {
       for (const char *n : kLayerNorms) add(L(l, n), R, S::Store::raw, Component::norm, l);
-      add(L(l, "self_attn.q_proj.weight"), S::Split::rows, mat, Component::attention, l,
+      add(L(l, "self_attn.q_proj.weight"), S::Split::rows, mat(L(l, "self_attn.q_proj.weight")), Component::attention, l,
           {L(l, "self_attn.gate_proj.weight"), L(l, "self_attn.k_proj.weight"), L(l, "self_attn.v_proj.weight")});
       if (kv_by_tokens(p)) {
         out.back().append_heads = c_.kv_heads, out.back().append_heads_from = 1;
         out.back().peer_block = out.back().peer_keep = c_.q_dim() / p.cards;
       }
-      add(L(l, "self_attn.o_proj.weight"), S::Split::cols, mat, Component::attention, l);
-      add(L(l, "mlp.gate_proj.weight"), S::Split::rows, mat, Component::dense_mlp, l, {L(l, "mlp.up_proj.weight")});
-      add(L(l, "mlp.down_proj.weight"), S::Split::cols, mat, Component::dense_mlp, l);
+      add(L(l, "self_attn.o_proj.weight"), S::Split::cols, mat(L(l, "self_attn.o_proj.weight")), Component::attention, l);
+      add(L(l, "mlp.gate_proj.weight"), S::Split::rows, mat(L(l, "mlp.gate_proj.weight")), Component::dense_mlp, l, {L(l, "mlp.up_proj.weight")});
+      add(L(l, "mlp.down_proj.weight"), S::Split::cols, mat(L(l, "mlp.down_proj.weight")), Component::dense_mlp, l);
     }
     return out;
   }
 
   // Per-card bytes, of the placement dense_plan gives.
-  model::Budget budget(const model::Checkpoint &, const model::DeployParams &p) const override {
+  model::Budget budget(const model::Checkpoint &ck, const model::DeployParams &p) const override {
     const bool by_tokens = kv_by_tokens(p);
     const int kv_split = by_tokens ? c_.kv_heads : p.cards;
     if (p.cards < 1 || c_.kv_heads % kv_split || p.cards % kv_split || c_.q_heads % p.cards || c_.vocab % (16ll * p.cards) || c_.inter % (32 * p.cards))
@@ -246,18 +250,29 @@ class MuseGlimmer final : public model::Arch {
     if (p.kv_bytes != 1 && p.kv_bytes != 2) throw std::runtime_error("muse_glimmer budget: kv_bytes 1 or 2");
     if (p.dense_bytes != 1 && p.dense_bytes != 2) throw std::runtime_error("muse_glimmer budget: dense_bytes 1 or 2");
     const double C = p.cards, H = c_.hidden, QD = c_.q_dim(), KD = c_.kv_dim(), I = c_.inter;
-    const double w = p.dense_bytes == 2 ? 2.0 : 1.0 + 2.0 / 32;  // int8 codes + one bf16 scale per 32
-    const std::string fmt = p.dense_bytes == 2 ? "bf16" : "int8 + a bf16 scale per 32";
+    using Store = model::DenseSpec::Store;
+    bool nvfp4 = false;
+    const auto w = [&](const std::string &name, Store bf16_as) {  // bytes per weight on the card
+      const Store s = model::linear_store(ck, name, bf16_as, p.dense_bytes);
+      nvfp4 = nvfp4 || s == Store::nvfp4;
+      return model::linear_store_bytes(s);
+    };
 
     model::Budget b;
     auto row = [&](std::string name, double resident, double step, std::string note) { b.rows.push_back({std::move(name), resident, step, std::move(note)}); };
     if (p.embed_on_host) row("embedding", 0, 0, "pinned host table, a step gathers its rows over PCIe");
     else row("embedding", c_.vocab * H * 2, 0, "replicated bf16 table");
-    const double lm = c_.vocab * H * 2 / C;
-    row("lm_head", lm, lm, "bf16, vocab-parallel");
-    const double attn = (((by_tokens ? 4 : 3) * QD / C + 2 * KD / kv_split) * H * w) * c_.layers;  // (by tokens: the partner's q rows too)
+    const double lm = c_.vocab * H * w("lm_head.weight", Store::bf16) / C;
+    row("lm_head", lm, lm, "vocab-parallel");
+    double attn = 0, mlp = 0;
+    nvfp4 = false;
+    for (int l = 0; l < c_.layers; ++l) {
+      attn += (((by_tokens ? 3 : 2) * QD / C + 2 * KD / kv_split) * H) * w(L(l, "self_attn.q_proj.weight"), Store::i8g32) +  // (by tokens: the partner's q rows too)
+              QD / C * H * w(L(l, "self_attn.o_proj.weight"), Store::i8g32);
+      mlp += I * H / C * (2 * w(L(l, "mlp.gate_proj.weight"), Store::i8g32) + w(L(l, "mlp.down_proj.weight"), Store::i8g32));
+    }
+    const std::string fmt = p.dense_bytes == 2 ? "bf16" : nvfp4 ? "NVFP4 (or int8 + a bf16 scale per 32)" : "int8 + a bf16 scale per 32";
     row("attention x" + std::to_string(c_.layers), attn, attn, fmt + "; heads split (q, gate, k, v one GEMM)");
-    const double mlp = 3 * I * H / C * w * c_.layers;
     row("dense MLP x" + std::to_string(c_.layers), mlp, mlp, fmt + "; gate | up by intermediate row, down along k");
     const double norms = (4.0 * c_.layers + 1) * H * 2;
     row("norms x" + std::to_string(4 * c_.layers + 1), norms, norms, "replicated bf16 vectors");
@@ -332,7 +347,7 @@ qwen35::Config runtime_config(const ModelConfig &mc) {
 model::ArchEntry entry() {
   return {
       "muse_glimmer",
-      "Muse Glimmer 1.5 (muse_glimmer): dense, sliding-window + full gated GQA (16 q heads per kv head), capped logits, BF16 or int8 g32",
+      "Muse Glimmer 1.5 (muse_glimmer): dense, sliding-window + full gated GQA (16 q heads per kv head), capped logits, BF16, int8 g32 or NVFP4",
       "dense Muse Glimmer 1.5",
       "muse_glimmer",
       [](const ModelConfig &mc) { return mc.model_type() == "muse_glimmer" || mc.model_type() == "muse_glimmer_text"; },

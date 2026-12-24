@@ -64,6 +64,7 @@ target_link_libraries(xenithium_eval PUBLIC xenithium_util)
 add_library(xenithium_model STATIC
   model/checkpoint.cpp model/adapter.cpp model/bulk_read.cpp model/row_reader.cpp model/route_counts.cpp model/route_record.cpp model/placement.cpp model/expert_cache.cpp model/config.cpp model/registry.cpp model/arch_settings.cpp model/vision.cpp
   model/ocast.cpp  # activation-steering bundles (--steering)
+  model/linear_form.cpp  # a Linear as the checkpoint stores it (BF16, FP8, NVFP4)
   model/weights_id.cpp  # GET /v1/models/{id} weights_id
   model/gguf.cpp model/gguf_dequant.cpp
   model/basalt.cpp  # the Inkling 2 .basalt pack (arch inkling2)
