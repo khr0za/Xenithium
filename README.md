@@ -137,6 +137,7 @@ curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/
   -d '{"model": "qwen4", "messages": [{"role": "user", "content": "What is the capital of France?"}]}'
 ```
 
+- For questions about images, add the line `XEN_VISION=1` to `server.env` before the start ([guide](docs/images.md)).
 - `XEN_HOST=0.0.0.0` opens the server to your network. Then everyone there can use it, until you set `XEN_API_KEYS_FILE` to a key file with `"require": true` ([guide](docs/server-env.md#who-may-call-what-the-admin-token-and-api-keys)).
 - If the computer has more than two cards, the server takes cards 0 and 1. To use two others: `ZE_AFFINITY_MASK=2,3 scripts/start-server.sh`.
 - `scripts/gpu-power.sh 150` sets the power limit of our tests. It needs Intel's `xpu-smi`, which the install script does not install. The limit is lost at a reboot.
