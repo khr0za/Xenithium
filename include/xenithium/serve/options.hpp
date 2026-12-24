@@ -18,7 +18,11 @@ namespace xenithium::serve {
 // Options::qsa_prefill_rows's `auto` (the catalog's word for it): the runtime picks the rows per launch.
 inline constexpr int kQsaPrefillRowsAuto = -1;
 
-inline constexpr int kFairPromptRows = 2048;  // --prefill-fair: the rows of a prompt call while others decode
+// --prefill-fair (Options::prefill_fair)
+inline constexpr int kFairPromptRows = 2048;    // the rows of a prompt call while others decode
+inline constexpr int kFairCohortRows = 8192;    // BatchConfig::prefill_cohort_rows
+inline constexpr double kFairShareMax = 0.8;    // BatchConfig::prefill_share_max
+inline constexpr int kFairAgeRowsPerS = 1000;   // BatchConfig::prefill_age_rows_s
 
 struct Options {
   // ---- what and where ----

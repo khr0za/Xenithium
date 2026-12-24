@@ -7613,6 +7613,32 @@ void test_track_a_optimizations(const std::string &dir) {
     expect(limit == 0 ? steps_before_last == 0 : steps_before_last > 0,
            "track-a: cohort limit " + std::to_string(limit) + ": " + std::to_string(steps_before_last) + " decode steps before the long prompt's last call");
   }
+  // 2d. BatchConfig::prefill_age_rows_s: short prompts that keep coming do not hold back a long prompt that waits longer.
+  for (const double age : {0.0, 1e9}) {
+    FakeModel fm(8, 512, 16, 256);
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.prefill_age_rows_s = age;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    core::SamplingParams p;
+    p.temperature = 0;
+    p.max_tokens = 4;
+    int sent = 0;
+    fm.on_prefill = [&](int, int) {
+      if (sent < 6) e.submit(static_cast<uint64_t>(2 + sent++), {31, 32, 33, 34}, p);
+    };
+    e.start(&c);
+    e.submit(1, std::vector<int32_t>(64, 50), p);
+    expect(c.wait(7, 15.0), "track-a: a long prompt and the short ones that come later complete");
+    e.stop();
+    size_t last_long = 0;
+    for (size_t k = 0; k < fm.pf_log.size(); ++k)
+      if (fm.pf_log[k].n == 16) last_long = k;
+    expect(age == 0 ? last_long > 6 : last_long == 3,
+           "track-a: prompt age " + std::to_string(age) + ": the long prompt's last call is call " + std::to_string(last_long));
+  }
   // 3. Batch-aware depth cap + confidence early-stop trim + logit(q) conf_rows + wide_depth cap: lossless output parity
   {
     constexpr int V = 256;

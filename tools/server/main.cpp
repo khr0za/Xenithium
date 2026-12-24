@@ -254,9 +254,9 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
   bc.prefill_part_ms = o.prefill_part_ms >= 0 ? o.prefill_part_ms : (o.prefill_stall_ms <= 0 ? 0.0 : arch_part_ms);
   bc.prefill_cohort = xenithium::util::env_unless_zero("XEN_PREFILL_COHORT");
   if (o.prefill_fair) {
-    bc.prefill_cohort_rows = 8192;
-    bc.prefill_share_max = xenithium::util::env_real_or("XEN_PREFILL_SHARE_MAX", 0.8);
-    bc.prefill_age_rows_s = xenithium::util::env_int_or("XEN_PREFILL_AGE", 1000);
+    bc.prefill_cohort_rows = serve::kFairCohortRows;
+    bc.prefill_share_max = serve::kFairShareMax;
+    bc.prefill_age_rows_s = serve::kFairAgeRowsPerS;
   }
   {
     const std::string coalesce_ms(xenithium::util::env_text("XEN_PF_COALESCE_MS").value_or(""));
