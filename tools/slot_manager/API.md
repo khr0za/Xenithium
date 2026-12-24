@@ -306,7 +306,7 @@ The queue is fair between sessions: a session with many requests cannot hold bac
 
 ## Logs
 
-The manager writes one line for each event to the journal of its service: `journalctl -u asrock-llm`. No line has the text of a chat, the API key or the name of a session.
+The manager writes one line for each event to the journal of its service: `journalctl -u llm-slots`. No line has the text of a chat, the API key or the name of a session.
 
 - **Loads and unloads:** `loading <model> on slots ...`, `ready <model> ... after N s`, `stopping <model> on slots ...: <reason>`, `stopped`, `load of <model> waits for cards`, `load of <model>: <why it failed>`.
 - **Reasons of `stopping`:** `exchange for <new model>, slots: <state of each slot>`, `unload call`, `no request for 15 minutes`, `reservation`, `it exited`, `failed load`, `the service stops`.

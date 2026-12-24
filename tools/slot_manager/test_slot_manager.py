@@ -860,9 +860,9 @@ class SlotManagerTest(unittest.TestCase):
             self.assertEqual((status, data["request"]["session_class"], "priority" in data["request"]), (200, want, False))
         for bad in ("high", ["agent"], 1):
             self.assertEqual(self.chat("a", priority=bad)[0], 400)
-        body = {"model": "a", "priority": "chat", "session_id": "core4:3c7ae27c-2218", "messages": []}
+        body = {"model": "a", "priority": "chat", "session_id": "agent1:3c7ae27c-2218", "messages": []}
         status, data = self.call("POST", "/v1/chat/completions", body, X_Priority="agent")  # An agent if one of the two says so.
-        self.assertEqual((status, data["mock"]["request"]["session_class"], data["mock"]["request"]["session_id"]), (200, "agent", "core4:3c7ae27c-2218"))
+        self.assertEqual((status, data["mock"]["request"]["session_class"], data["mock"]["request"]["session_id"]), (200, "agent", "agent1:3c7ae27c-2218"))
         image = [{"role": "user", "content": [{"type": "text", "text": "What is this?"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}]
         status, data = self.call("POST", "/v1/chat/completions", {"model": "a", "messages": image})
         self.assertEqual((status, data["error"]["type"]), (400, "images_not_supported"))
