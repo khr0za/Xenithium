@@ -32,10 +32,29 @@ change it.
   and the height of the picture."
 - One argument `coordinate`, an array `[x, y]`, is the form that the Qwen models write by themselves. With two arguments
   `x` and `y`, Qwen4 wrote both numbers into `x` in 15 of 80 answers.
-- Use `temperature: 0`. In a long chat with a long system text, Qwen4 mixes the two scales (x from 0 to 1000, y in pixels).
-  Transformers with the original weights does the same: it gives the wrong first digit of y 23% there.
+- Keep the system text short, and let it fit the task. On 98 marked targets Qwen4 hit 97 with 800 characters of system
+  text, and 87 with 8,000 characters of rules for an agent. A system text that asks for another task than the user cost 10 more.
+- Let the tool ask for the control's name before the coordinate (`name` required, and first in the schema). Name the corners in
+  the rule: "[0, 0] is the top left corner of the picture, [1000, 1000] the bottom right corner". Together: 6 more hits of 98.
+- A larger picture or a better JPEG quality (75 or 92) gave no clear gain. The standard error of these counts is about 4.
+- Use `temperature: 0`. The same request then gives the same click again, so say in the tool's answer where a wrong click went.
+- What stays wrong is mostly one of the two scales mixed in (x from 0 to 1000, y in pixels). Transformers with the original
+  weights makes such errors too.
 
-`tools/vision_check/coords.py` measures this for any model. `tools/vision_check/loop.py` plays a page of 40 steps with a new
+### A separate call that only finds the point
+
+An agent with long rules can keep them: it names the control, and a second small call finds the point. On the 98 targets Qwen4
+hit 98 this way, in 0.31 s for each call, and it said "not shown" for 96 of 98 controls that were not in the picture. The call
+has no history and no tools, `temperature: 0`, thinking off, and:
+
+- system: `You find controls on screenshots. Coordinates are [x, y], not pixels: [0, 0] is the top left corner of the picture,
+  [1000, 1000] the bottom right corner, [500, 500] the middle.`
+- user, first this text, then the one picture: `Find the control for this step: <description>. First look if the picture shows
+  this control. Answer only with JSON: {"shown": true or false, "point_2d": [x, y] or null, "label": "the text on the control"}.`
+
+The question about `shown` has to come first. Without it Qwen4 made up a point for 97 of 98 controls that were not there.
+
+`tools/vision_check/coords.py` measures this for any model (`--locate`: the separate call). `tools/vision_check/loop.py` plays a page of 40 steps with a new
 screenshot in each step, and `--cases` checks single requests.
 
 ## How an image is encoded
@@ -53,3 +72,19 @@ image.
 The weights are BF16. What an encoder adds up stays in fp32: in BF16, Qwen4's image rows were 3% off, and that alone moved
 its answers by 0.007 to 0.041 nats per token. `tools/vision_check/vision_ref.py` compares the engine with the model's own
 Transformers code on the CPU: the image rows, and the KLD of the tokens that the engine writes.
+
+**Qwen4-35B-A3B needs `XEN_DENSE_SCALES=group32` for pictures.** With the default (one int8 scale for each row of the trunk) it
+gave a wrong click with 99% certainty where Transformers and the finer form are right. Measured on two B70 cards at 150 W, BF16
+KV, one run:
+
+| Form of Qwen4 | KLD on 5 pictures | Text KLD | tok/s at 1 / 4 / 8 streams | 16K prompt, tok/s |
+|---|---|---|---|---|
+| int8 trunk with a scale for each row, FP8 experts | 0.054 | 0.0174 | 283 / 644 / 736 | 8,539 |
+| int8 trunk and int8 experts with a scale for each 32 weights | 0.029 | 0.0129 | 275 / 598 / 693 | 7,732 |
+
+The picture KLD is over 240 fixed tokens, against the original weights in fp32. Its standard error is 0.014 in the first row and
+0.005 in the second. The original weights in BF16 arithmetic have 0.037 on the tokens of an earlier test.
+
+**Qwen3.8-27B and Muse-Glimmer-1.5-30B** have a KLD of 0.0028 and 0.0023 on the same 5 pictures (240 tokens that the engine
+wrote), with int8 weights and a scale for each 32. In the separate call
+Qwen3.8 hit 96 of 98 targets and Muse 82 of 98.

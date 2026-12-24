@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · arch module "muse_glimmer": Muse Glimmer 1.5 (HF model_type muse_glimmer), a dense decoder; text only.
 //
 // Served checkpoint: Muse-Glimmer-1.5-30B: 52 layers, hidden 6656, vocab 202048, 1,048,576 positions, every tensor BF16.

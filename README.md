@@ -479,7 +479,7 @@ curl -s http://localhost:8000/v1/chat/completions \
   }'
 ```
 
-*Vision input:* Enable with `XEN_VISION=1`. Accepts base64 `data:` and HTTP URLs for images, or video files parsed directly via FFmpeg (`XEN_VISION_FFMPEG`).
+*Vision input:* Enable with `XEN_VISION=1`. Accepts base64 `data:` and HTTP URLs for images, or video files parsed directly via FFmpeg (`XEN_VISION_FFMPEG`). Qwen4-35B-A3B, Qwen3.8-27B, Muse-Glimmer-1.5-30B and NemoChonk take images. For agents that click on screenshots, read [docs/images.md](docs/images.md): the form of the coordinates, a call that finds one control, and the settings for each model.
 
 ---
 

@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // HTTP/1.1 for the server: an incremental request parser and response framing.
 // The parser is fed the connection's input buffer as bytes arrive; it keeps its
 // position so a large body arriving in many reads is scanned once. Supports

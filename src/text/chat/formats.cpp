@@ -167,8 +167,17 @@ class MistralV15OutputParser final : public text::OutputParser {
 
   void feed(std::string_view text, std::vector<text::Delta> &out) override {
     out_ = &out;
+    if (by_tokens_) return on_text(text);
     buf_.append(text);
     drain(false);
+  }
+  bool by_tokens(std::span<const std::string> tokens) override {
+    return by_tokens_ = has_all(tokens, {"[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]"});
+  }
+  void mark(std::string_view literal, std::vector<text::Delta> &out) override {
+    out_ = &out;
+    for (const auto &sp : kTags)
+      if (literal == sp.lit) return on_tag(sp.tag);
   }
   void finish(std::vector<text::Delta> &out) override {
     out_ = &out;
@@ -376,6 +385,7 @@ class MistralV15OutputParser final : public text::OutputParser {
   }
 
   const bool tools_, suppress_;
+  bool by_tokens_ = false;
   const Value *schemas_;
   std::vector<text::Delta> *out_ = nullptr;
   std::string buf_, name_, args_, held_;

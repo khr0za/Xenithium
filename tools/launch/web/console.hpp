@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the web console's context: the paths it works in, the settings catalog, and the services every module
 // uses. A module is one function `void add_<name>_routes(Router &, Console &)`, listed once in modules.cpp; it adds
 // its routes and reaches the rest through this object:

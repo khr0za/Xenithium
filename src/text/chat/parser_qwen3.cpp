@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the qwen3 reasoning + qwen3_xml tool-call output parser (qwen38, qwen35, llama).
 #include "chat_internal.hpp"
 
@@ -5,6 +6,13 @@ namespace xenithium::text::chat::detail {
 
 namespace {
 
+// The marks that are tokens, and the special tokens that kLiterals drops: their letters in ordinary text are text.
+constexpr Literal kMarkLiterals[] = {
+    {"<think>", kThinkStart},       {"</think>", kThinkEnd},     {"<tool_call>", kToolStart},     {"</tool_call>", kToolEnd},
+    {"<|im_end|>", kSpecial},       {"<|endoftext|>", kSpecial}, {"<|audio_start|>", kSpecial},   {"<|audio_end|>", kSpecial},
+    {"<|audio_pad|>", kSpecial},    {"<|image_pad|>", kSpecial}, {"<|video_pad|>", kSpecial},     {"<|vision_start|>", kSpecial},
+    {"<|vision_end|>", kSpecial},
+};
 
 // The non-streaming result, produced incrementally. Two passes:
 // pass 1 (reasoning parser) splits reasoning from content; pass 2 (tool parser) runs the qwen3
@@ -23,16 +31,25 @@ class Qwen3Parser final : public text::OutputParser {
       }
   }
 
+  // By tokens: text with a mark's letters goes on with its '<' masked, so nothing below takes it for the mark; the results
+  // are unmasked. A <tool_call> in an argument's text still opens a quoted call there (quote).
+  bool by_tokens(std::span<const std::string> tokens) override {
+    return by_tokens_ = has_all(tokens, {"<think>", "</think>", "<tool_call>", "</tool_call>"});
+  }
+  void mark(std::string_view literal, std::vector<text::Delta> &out) override {
+    end_text(out);
+    read(literal);
+  }
   void feed(std::string_view text, std::vector<text::Delta> &out) override {
     out_ = &out;
-    if (thinking_) lex1_.feed(text, [&](Lit k, std::string_view t) { pass1(k, t); });
-    else pass2_text(text);  // thinking off: the reasoning pass returns the text untouched
+    if (!by_tokens_) return read(text);
+    text_.feed(text, [&](Lit k, std::string_view t) { read_text(k, t); });
   }
 
   void cut() override { cut_ = true; }
 
   void finish(std::vector<text::Delta> &out) override {
-    out_ = &out;
+    end_text(out);
     if (thinking_) lex1_.finish([&](Lit k, std::string_view t) { pass1(k, t); });
     if (probing_) end_probe();
     if (draft_state_ == kUndecided || (draft_state_ == kCall && cut_)) end_draft();  // cut: the reasoning was still going
@@ -62,6 +79,16 @@ class Qwen3Parser final : public text::OutputParser {
   bool tool_markup() const override { return called_; }  // a complete call was parsed (returned or not)
 
  private:
+  void read_text(Lit k, std::string_view t) { read(k == kText ? std::string(t) : std::string(kMasked).append(t.substr(1))); }
+  void end_text(std::vector<text::Delta> &out) {
+    out_ = &out;
+    text_.finish([&](Lit k, std::string_view t) { read_text(k, t); });
+  }
+  void read(std::string_view text) {
+    if (thinking_) lex1_.feed(text, [&](Lit k, std::string_view t) { pass1(k, t); });
+    else pass2_text(text);  // thinking off: the reasoning pass returns the text untouched
+  }
+
   enum S1 : uint8_t { kReasoning, kAfter };
   enum Draft : uint8_t { kNoDraft, kUndecided, kCall };  // a <tool_call> in the reasoning: none, what follows it not seen, a call
   enum S2 : uint8_t { kContent, kPreamble, kName, kArgs, kBetween };
@@ -73,6 +100,7 @@ class Qwen3Parser final : public text::OutputParser {
   // </think> are dropped, as are special tokens; other tool markup is plain text here.
   void pass1(Lit k, std::string_view t) {
     if (k == kSpecial) return;
+    if (k == kToolStartText || k == kToolEndText) k = kText;
     if (s1_ == kReasoning) {
       if (draft_state_ != kNoDraft) return draft(k, t);
       if (k == kThinkStart) return;
@@ -104,8 +132,8 @@ class Qwen3Parser final : public text::OutputParser {
   }
 
   void reasoning_text(std::string_view t) {
-    if (!out_->empty() && out_->back().kind == text::Delta::reasoning) out_->back().text += t;
-    else out_->push_back({text::Delta::reasoning, std::string(t), 0});
+    if (!out_->empty() && out_->back().kind == text::Delta::reasoning) out_->back().text += shown(t);
+    else out_->push_back({text::Delta::reasoning, shown(t), 0});
   }
   void begin_draft(std::string_view t) {
     draft_ = t;
@@ -155,6 +183,7 @@ class Qwen3Parser final : public text::OutputParser {
   // is the value's text, as in qwen4_args). A value may quote a whole call: see quote.
   void pass2(Lit k, std::string_view t) {
     if (k == kSpecial) return;
+    if ((k == kToolStartText || k == kToolEndText) && s2_ != kArgs) k = kText;
     switch (s2_) {
       case kContent:
         if (!names_.empty()) {  // a call missing its `<function` prefix: a line `=NAME>` then `<parameter=`
@@ -227,6 +256,8 @@ class Qwen3Parser final : public text::OutputParser {
   bool quote(Lit k, std::string_view t) {
     if (logging_) log_.emplace_back(k, t);
     if (quotes_off_ || (depth_ == 0 && !in_param_)) return false;
+    if (k == kToolStartText) k = kToolStart;
+    if (k == kToolEndText) k = kToolEnd;
     bool opened = false;
     if (k == kToolStart) {
       watching_ = true;
@@ -256,8 +287,16 @@ class Qwen3Parser final : public text::OutputParser {
     args_.replace(quote_at_, npos, q);
     masked_ = true;
   }
+  static void unmask(std::string &s) {
+    for (size_t i = s.find(kMasked); i != npos; i = s.find(kMasked, i + 1)) s.replace(i, kMasked.size(), "<");
+  }
+  std::string shown(std::string_view t) const {
+    std::string s(t);
+    if (by_tokens_) unmask(s);
+    return s;
+  }
   static void unmask(Value &v) {
-    for (size_t i = v.str.find(kMasked); i != npos; i = v.str.find(kMasked, i + 1)) v.str.replace(i, kMasked.size(), "<");
+    unmask(v.str);
     for (auto &x : v.arr) unmask(x);
     for (auto &kv : v.obj) unmask(kv.second);
   }
@@ -373,7 +412,7 @@ class Qwen3Parser final : public text::OutputParser {
       args = all_space(args_) ? Value::object() : convert_args(args_);
       fix_arg_types(args, schemas_, name);
     }
-    if (masked_) unmask(args);
+    if (masked_ || by_tokens_) unmask(args);
     std::string args_text = json::dump(args, json::Style::python);
     called_ = true;
     if (!tools_) return;  // a request without tools: the call is parsed (it shapes the content) but not returned
@@ -405,6 +444,7 @@ class Qwen3Parser final : public text::OutputParser {
       if (py_json_loads(py_strip(a->str), parsed) && parsed.is_object()) args = std::move(parsed);
     }
     fix_arg_types(args, schemas_, name);
+    if (by_tokens_) unmask(args);
     std::string args_text = json::dump(args, json::Style::python);
     called_ = true;
     if (!tools_) return;
@@ -434,14 +474,15 @@ class Qwen3Parser final : public text::OutputParser {
   void emit_content(std::string_view t) {
     if (t.empty()) return;
     emitted_ = true;
-    if (!out_->empty() && out_->back().kind == text::Delta::content) out_->back().text += t;
-    else out_->push_back({text::Delta::content, std::string(t), 0});
+    if (!out_->empty() && out_->back().kind == text::Delta::content) out_->back().text += shown(t);
+    else out_->push_back({text::Delta::content, shown(t), 0});
   }
 
   const bool thinking_, tools_, raw_, qwen4_;
   const Value *schemas_;
   std::vector<text::Delta> *out_ = nullptr;
-  Lexer lex1_, lex2_;
+  Lexer lex1_, lex2_, text_{kMarkLiterals};
+  bool by_tokens_ = false;
   S1 s1_;
   S2 s2_ = kContent;
   std::string name_, args_, pre_;  // the open call (pre_: its preamble, a JSON call's body)
@@ -449,7 +490,6 @@ class Qwen3Parser final : public text::OutputParser {
   std::string hold_;  // content held while it may be a prefix-less call's `=NAME>` line
   bool gt_ = false, line_start_ = true, in_param_ = false, probing_ = false;  // probing_: pass 1 holds `<function=NAME` in probe_
   bool open_ = false, tool_seen_ = false, named_ = false, called_ = false, emitted_ = false;
-  static constexpr std::string_view kMasked = "\xEF\xB7\x90";  // U+FDD0, not a character: no text holds it
   std::vector<std::pair<Lit, std::string>> log_;  // logging_: what came since the argument's first quote opened
   std::string near_;  // watching_: the text since a <tool_call> in an argument
   std::string before_quote_;  // logging_: args_ then

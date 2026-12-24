@@ -37,7 +37,7 @@ One entry for each variant. The site can group them by `root`.
   "root": "qwen4-35b", "name": "Qwen4-35B-A3B", "variant": "fp8-bf16", "default": true, "aliases": ["qwen4"],
   "weight_quant": "FP8", "kv_format": "bf16",
   "context": 479232, "context_max": 479232, "context_note": null, "max_model_len": 479232, "drafter": true,
-  "cards_needed": 2, "slots_needed": 1, "images": false, "tools": true, "abliterated": false, "saved_chats": true, "kv_store": true,
+  "cards_needed": 2, "slots_needed": 1, "images": false, "coordinates": "rel1000", "tools": true, "abliterated": false, "saved_chats": true, "kv_store": true,
   "kld": {"value": 0.0185, "unit": "nats per token", "note": "code 0.004, prose 0.039"},
   "speed": {"unit": "tokens/s", "streams": {"1": 261, "4": 529, "8": 608, "16": 690}, "normal_chat": 235, "prompt": 8850, "note": null},
   "long_chats": {"tokens_each": 400000, "count": 2, "note": null}, "kv_limit_tokens": 819200,
@@ -65,6 +65,7 @@ One entry for each variant. The site can group them by `root`.
   A chat of a person can get cards more often than this field says (see "Chats and agents").
 - **Images are off for all models now.** The engine loads the image encoder only with `XEN_VISION=1`, and the default is 0. The encoder takes about 1.1 GiB of each card: from the KV memory of Qwen3.8, and from the experts of Qwen4 on the cards.
   To turn them on: set `"XEN_VISION": "1"` in `env` and `"images": true` for a variant in `models.json`, then measure its speed, its KLD and its KV limit again, because each of them can change. Qwen3.8 has an encoder in this engine. For Muse, the engine does not load the encoder of the model, so it needs an engine change. For Qwen4, nobody tested it here.
+- `coordinates`: how the model names a point in a picture. `rel1000`: x and y go from 0 to 1000, relative to the picture. `pixels`: pixels. `null` or missing: not measured, so take it as pixels. The service does not start if a model has `images: true` and no `coordinates`.
 - `state`: `unloaded`, `loading`, `ready` (loaded), `stopping`. With two copies, the best state wins.
 - `progress` is `null` except in `loading`. `stage`: `waiting_for_cards` (a load with `wait_for_cards` waits for another program; `detail` has the cause), `waiting` (running requests must end first), `unloading` (another model leaves the cards), `loading`.
   `percent` and `left_s` come from the time that the last load of this variant took, so they are estimates. `percent` stays at 99 or less until the model is ready. In `waiting` and `unloading`, `left_s` is `null` and `detail` says what the load waits for.
@@ -86,7 +87,7 @@ One entry for each variant. The site can group them by `root`.
    "running": 2, "agents": 1, "idle_s": 0, "unload_in_s": null,
    "tokens_per_s": {"answer": 310.5, "prompt": 0.0},
    "kv": {"used_tokens": 61000, "pool_tokens": 819200, "limit_tokens": 819200, "planned_tokens": 77000}}],
- "cards": [{"card": 0, "slot": 0, "model": "qwen4-35b:fp8-bf16", "vram_used_gib": 27.9, "vram_total_gib": 32, "watts": 118.0, "watts_note": null, "warning": null}],
+ "cards": [{"card": 0, "slot": 0, "model": "qwen4-35b:fp8-bf16", "vram_used_gib": 27.9, "vram_total_gib": 32, "watts": 118.0, "watts_at_ms": 1798054800000, "watts_note": null, "asleep": false, "warning": null}],
  "queue": [{"kind": "chat", "model": "qwen4-35b:fp8-bf16", "session_id": "chat-81", "priority": "chat", "place": 1, "of": 2, "waited_s": 4}],
  "models": ["(the entries of GET /v1/models)"],
  "idle_minutes": 15,
@@ -100,7 +101,8 @@ One entry for each variant. The site can group them by `root`.
 - `kv_store`: the store on disk, or `null`. `oldest_used_at` is the last use of the oldest chat, in ms. If the store is nearly full and this time is less than `keep_days` ago, chats go before their time ends.
 - `unload_in_s`: seconds until the automatic unload. It is `null` while a request runs. Each request sets it back to `idle_minutes`.
 - `warning` of a card is `null`, or a text to show to the user. Before each load, the manager sets the power limit of the cards to `card_watt_limit` of `models.json`. The text says if that failed. The model works in that case too.
-- `watts` is `null` for a card with no model, because a read can wake the card. `watts_note` then says `not read: the card sleeps`.
+- `watts` is measured only while a request runs on the slot, and one time after its end, because a read can keep a quiet card awake. After that it stays at the last value, and `watts_at_ms` is the time of that value. So do not show an old value as the present one. It is `null` for a card with no model, or before the first longer request.
+- `asleep`: `true` if the card is in its low power state, `false` while it works or loads, `null` if nobody can say it. Then show "quiet". It comes from `runtime_status` of the kernel, and from the file of the idle power service (`low_power_state` in `models.json`). That service keeps the cards "active" for the kernel, because these cards use less power so.
 - Poll this call every 2 seconds or slower. It does not wake a card.
 
 ## POST /manager/load
@@ -196,6 +198,11 @@ A chat request has a class: `"priority": "chat"` (the default, a person) or `"pr
 
 The error is **503 `try_again`**, with the header `Retry-After`: `{"error": {"message": "...", "type": "try_again", "code": 503, "retry_after": 60}}`. In a stream that already started, it is the last event: `data: {"error": {...}}`, and no `[DONE]` follows.
 Send the same request again after that many seconds.
+
+For the client of an agent:
+- An agent request can wait up to 10 minutes for cards, and then a load of the model can follow. Without `"stream": true`, nothing comes before the answer or the 503, so the client needs a timeout of 15 minutes or more. With a stream, a comment comes each second of the wait, so a timeout between two parts can be short.
+- A stream gets its status 200 after about one second of waiting. Every later error comes as the last event of the stream, also `try_again`: when the 10 minutes are over, or when a chat takes the cards during the answer. So read the last event, not only the HTTP status.
+- A stream that ends without `[DONE]` is never a complete answer.
 
 The numbers are in `agents` in `models.json`: `chat_minutes`, `streams`, `kv_share`, `end_s`, `wait_minutes`.
 

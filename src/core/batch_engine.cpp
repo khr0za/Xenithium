@@ -2761,7 +2761,7 @@ int64_t BatchEngine::pc_cut(const Req &r) const {
   const int64_t al = std::max(1, m_.snap_align()), TN = static_cast<int64_t>(r.prompt.size());
   const bool unmarked = r.params.prefix_mark < 0 && r.cached == 0 && TN <= m_.prefill_chunk() && m_.snap_unmarked();
   const int64_t mark = unmarked ? TN : r.params.prefix_mark;
-  if (mark < 0 || mark < cfg_.prefix_mark_min) return -1;
+  if (mark < 0 || mark < cfg_.prefix_mark_min || (al == 1 && mark >= TN)) return -1;  // (al 1: the last call's end is a snapshot)
   const int64_t mk = std::min<int64_t>(mark, TN - 1);
   const int64_t a = std::min<int64_t>(mark / al * al, (TN - al) / al * al);
   // prefix_mark_last: the mark's aligned position when it is the cold run's last call start (a call ends there anyway)

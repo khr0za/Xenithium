@@ -1371,6 +1371,12 @@ int32_t Tokenizer::token_id(std::string_view token) const {
   return it == m.by_bytes.end() ? -1 : it->second;
 }
 
+std::vector<int32_t> Tokenizer::added_ids() const {
+  std::vector<int32_t> ids;
+  for (const Impl::Added &a : impl_->added) ids.push_back(a.id);
+  return ids;
+}
+
 bool Tokenizer::is_special(int32_t id) const { return id >= 0 && id < impl_->n_ids && impl_->special[id]; }
 
 bool Tokenizer::byte_fallback() const { return impl_->sp; }

@@ -30,6 +30,7 @@
   "max_waiting": 64,
   "card_vram_gib": 32,
   "card_watt_limit": 150,
+  "low_power_state": "/run/idle_power/state.{}",
   "agents": {
     "streams": 12,
     "kv_share": 0.75,
@@ -40,6 +41,7 @@
   "models": {
     "qwen4-35b": {
       "name": "Qwen4-35B-A3B",
+      "coordinates": "rel1000",
       "tools": true,
       "abliterated": false,
       "slots": 1,

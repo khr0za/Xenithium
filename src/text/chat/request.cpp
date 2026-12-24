@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the chat request's normalisation ('openai' content format): messages, tool calls, tools;
 // plus the Python-semantics text helpers the renderers and parsers share. The cases:
 // tests/data/chat_golden*.json.

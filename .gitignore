@@ -1,3 +1,4 @@
+# Changed by khr0za.
 /docs/internal/
 /build/
 /.spike/
@@ -18,3 +19,4 @@
 # the shipped settings are models/presets/
 /models/*
 !/models/presets/
+__pycache__/
