@@ -101,7 +101,7 @@ ExpertStore::ExpertStore(Fabric &fabric, const Config &cfg, const kernels::MoeSh
     throw std::runtime_error("expert store: the MoE shape is for " + std::to_string(shape.cards) + " cards, the fabric has " + std::to_string(cards_));
   if (experts_ % cards_) throw std::runtime_error("expert store: experts do not split over the cards");
   per_card_ = tp_ ? experts_ : experts_ / cards_;
-  if (cfg.w8_experts() && !tp_) throw std::runtime_error("expert store: FP8 and int8 experts need the expert TP layout (moe_tp)");
+  if (cfg.w8_experts() && !tp_) throw std::runtime_error("expert store: FP8, int8 and NVFP4 experts need the expert TP layout (moe_tp)");
   stride_ = expert_card_strides(cfg, shape);
   if (tp_) set_tp_layouts();
   hot_.assign(static_cast<size_t>(cards_) * layers_, 0);

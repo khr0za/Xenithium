@@ -128,6 +128,7 @@ std::optional<std::string> experts_option_conflict(const Config &cfg, const Mode
   const bool i8 = cfg.int8_experts();  // its prompt reads also run W8A8 (prefill_moe_a8; the server's XEN_W8_EXPERT_ACT=int8)
   const std::string fp8 = i8                      ? "int8 experts run the W8A16 kernels (prompt reads also W8A8)"
                           : cfg.int8g32_experts() ? "int8 experts with group scales (w8g32) run the W8A16 kernels only"
+                          : cfg.nvfp4_experts()   ? "NVFP4 experts run the W4A16 kernels only"
                                                   : "FP8 experts run the W8A16 kernels only";
   if (!opt.moe_tp) return fp8 + ": they need the expert TP layout (moe_tp), not EP";
   if (cfg.hidden % kernels::kFp8Block)

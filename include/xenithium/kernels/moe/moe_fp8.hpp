@@ -6,8 +6,13 @@
 //
 // The other weight form of the same kernels, MoeShape::i8g32: signed int8 codes with one bf16 scale per (output column,
 // 32 k), in i8g32_experts.hpp's blob (tile/i8_tile.hpp's chain_g32). Each 32-k group is its own DPAS chain from zero, then
-// acc = fma(sum, scale, acc) in k order. Every function below takes either form, by MoeShape::format. Host reference:
-// i8g32_gate_up_ref / i8g32_down_ref.
+// acc = fma(sum, scale, acc) in k order. Host reference: i8g32_gate_up_ref / i8g32_down_ref.
+//
+// The third, MoeShape::nvfp4: 4-bit floats with one E4M3 scale per (output column, 16 k) in nvfp4_experts.hpp's blob. Code x
+// scale is exact in the bf16 weight operand, so a k part's sum is one DPAS chain over all its k, then x the matrix's
+// multiplier. Host reference: nvfp4_gate_up_ref / nvfp4_down_ref.
+//
+// Every function below takes each form, by MoeShape::format.
 //
 // moe_decode and moe_rows call these for the routed slots when MoeShape::fp8; routing, the combine and the wires are
 // the int4 path's launches, and so is the shared expert unless the decode launches carry it (MoeShape::w8_fused). A
@@ -22,6 +27,7 @@
 
 #include "xenithium/kernels/moe/fp8_experts.hpp"
 #include "xenithium/kernels/moe/i8g32_experts.hpp"
+#include "xenithium/kernels/moe/nvfp4_experts.hpp"
 #include "xenithium/kernels/moe/moe.hpp"
 #include "xenithium/kernels/moe/moe_rows.hpp"
 

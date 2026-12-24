@@ -1114,7 +1114,7 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
       else quant_rows<kHalf>(q, m * s.topk, s.inter_local(), sc.h, sc.hq, sc.hs);
       ev.down = down8(q, s, max_segs, ws, sc);
     }
-  } else if (s.fp8() || s.i8g32()) {
+  } else if (s.fp8() || s.i8g32() || s.nvfp4()) {
     if (sc.blk && sc.blk_n && moe_rows_fp8_blk_shape(s)) {  // a work-group per block of the list (moe_rows_fp8_blk.cpp)
       const int max_blks = moe_rows_max_blks(s, m);
       ev.gate_up = moe_rows_fp8_gate_up_blk(q, s, max_blks, x, ws, sc);

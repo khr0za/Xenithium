@@ -490,7 +490,7 @@ std::optional<std::string> uneven_experts_conflict(const serve::Options &o, cons
   if (!c.w8_experts() && native_blob_dir(o.model_dir) && !model::Checkpoint::open(o.model_dir).find(first_expert_tensor))
     return "the model directory holds its experts packed ahead as two equal halves (native/) and no expert tensors to pack another split from (no " +
            first_expert_tensor + "): set --tp-split even";
-  if (c.w8_experts()) return "FP8 and int8 experts are not gated at an uneven split (their kernels are checked card by card only): set --tp-split even";
+  if (c.w8_experts()) return "FP8, int8 and NVFP4 experts are not gated at an uneven split (their kernels are checked card by card only): set --tp-split even";
   if (c.moe_inter != kUnevenSplitGatedColumns)
     return "an uneven split is gated on experts of " + std::to_string(kUnevenSplitGatedColumns) + " columns, and this checkpoint's have " +
            std::to_string(c.moe_inter) + ": set --tp-split even";
@@ -591,6 +591,7 @@ class Backend final : public serve::Backend {
                    o_.drafter_feature == "attention-input" ? "attention inputs (the HC mix)" : "streams' mean", o_.drafter_feature.c_str());
     const std::string_view pf_moe = m.config().fp8_experts()       ? "w8a16 (FP8 experts)"
                                     : m.config().int8g32_experts() ? "w8a16 (int8 experts, a scale per 32 inputs)"
+                                    : m.config().nvfp4_experts()   ? "w4a16 (NVFP4 experts)"
                                     : !m.config().int8_experts()   ? prefill_moe_of(o_, m.config(), mo.expert_spans)
                                     : o_.w8_expert_act == "int8"   ? "w8a8 (int8 experts, --w8-expert-act int8)"
                                                                    : "w8a16 (int8 experts)";

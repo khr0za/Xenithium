@@ -1,11 +1,13 @@
 // Changed by khr0za.
 // blueshift-bake assemble: the bake's pieces -> one model directory the engine loads as it is.
-// blueshift-bake assemble --src BF16_DIR --out DIR --ple PLE_DIR [--trunk-per-file-gib 4] [--expert-bits 4|8] [--expert-group 32]
+// blueshift-bake assemble --src BF16_DIR --out DIR --ple PLE_DIR [--trunk-per-file-gib 4] [--expert-bits 4|8] [--expert-group 32] [--expert-format nvfp4]
 // DIR already holds the tuned experts (experts-LNN.safetensors, native/experts-LNN.s4.tp2; `tune`).
 // --expert-bits 8: DIR holds `rtn --bits 8`'s int8 experts instead (and experts-mtp.safetensors when the source ships
 // the MTP layer); their quantization_config is xenithium-int8-row / xenithium:w8r1, and no native blobs are needed
 // (`pack-native` writes them from the assembled DIR afterwards).
 // --expert-bits 8 --expert-group 32: the same for `rtn --bits 8 --group 32`'s experts (xenithium-int8-group / xenithium:w8g32).
+// --expert-format nvfp4: the same for `rtn --format nvfp4`'s experts, or any experts-LNN.safetensors with ModelOpt's NVFP4 tensors
+// under Qwen4's names (quant_method modelopt, a quantized_layers entry for each layer's experts).
 // Adds: trunk-NN.safetensors (every source tensor but the routed experts and the PLE table, BF16 as
 // it is; the engine converts its plan matrices to int8 at load), the PLE rows (hard links to PLE_DIR/ple-int8-*.safetensors
 // or ple-int4-*.safetensors, one kind, a copy across file systems), config.json with a quantization_config
@@ -87,6 +89,8 @@ int cmd_assemble(const Args &a) {
   if (expert_bits != 4 && expert_bits != 8) throw std::runtime_error("--expert-bits 4 (int4 g128, the default) or 8 (int8 rows)");
   const bool int8 = expert_bits == 8, g32 = a.has("expert-group");
   if (g32 && (!int8 || a.num("expert-group", 0) != 32)) throw std::runtime_error("--expert-group is 32, with --expert-bits 8 (format w8g32)");
+  const bool nvfp4 = a.has("expert-format");
+  if (nvfp4 && (a.str("expert-format") != "nvfp4" || a.has("expert-bits") || g32)) throw std::runtime_error("--expert-format is nvfp4, without --expert-bits and --expert-group");
   const auto ck = m::Checkpoint::open(src);
   const auto qcfg = xenithium::arch::qwen38::Config::parse(m::ModelConfig::load(src));
   const int layers = qcfg.layers;
@@ -95,11 +99,11 @@ int cmd_assemble(const Args &a) {
     std::snprintf(e, sizeof e, "/experts-L%02d.safetensors", l);
     if (!fs::exists(out + e)) throw std::runtime_error("assemble: layer " + std::to_string(l) + " is not baked (" + out + e + ")");
   }
-  if (int8) {
+  if (int8 || nvfp4) {
     const std::string mp = xenithium::arch::qwen38::mtp_experts_prefix();
     if ((ck.find(mp + "gate_up_proj") || ck.find(mp + "0.gate_proj.weight")) && !fs::exists(out + "/experts-mtp.safetensors"))
-      throw std::runtime_error("assemble: the MTP layer's experts are not baked (" + out + "/experts-mtp.safetensors; run rtn --bits 8 " +
-                               (g32 ? "--group 32 " : "") + "without --layers)");
+      throw std::runtime_error("assemble: the MTP layer's experts are not baked (" + out + "/experts-mtp.safetensors; run rtn " +
+                               (nvfp4 ? "--format nvfp4 " : g32 ? "--bits 8 --group 32 " : "--bits 8 ") + "without --layers)");
   } else if (ck.find("mtp.layers.0.mlp.experts.gate_up_proj")) {
     check_mtp_experts(out, static_cast<int>(ck.at("mtp.layers.0.mlp.experts.gate_up_proj").shape.at(0)), a.num("rotate", 0) != 0);
   } else if (ck.find("mtp.layers.0.mlp.experts.0.gate_proj.weight")) {
@@ -215,7 +219,12 @@ int cmd_assemble(const Args &a) {
   const size_t close = cfg.rfind('}');
   if (close == std::string::npos) throw std::runtime_error("assemble: config.json is not an object");
   const std::string ple_note = keep_src_ple ? "as in the source" : ple4 ? "int4 rows" : "int8 rows";
-  const std::string qc = int8 ? std::string(",\n  \"quantization_config\": {\"quant_method\": ") +
+  std::string named;  // ModelOpt's list of quantised modules
+  for (int l = 0; l < layers; ++l)
+    named += (l ? ", \"" : "\"") + ("model.language_model.layers." + std::to_string(l)) + ".mlp.experts\": {\"quant_algo\": \"NVFP4\", \"group_size\": 16}";
+  const std::string qc = nvfp4 ? ",\n  \"quantization_config\": {\"quant_method\": \"modelopt\", \"quant_algo\": \"MIXED_PRECISION\", \"quantized_layers\": {" + named +
+                                     "}, \"xenithium_note\": \"routed experts only; trunk BF16 (int8 at load); PLE " + ple_note + "\"}\n"
+                       : int8 ? std::string(",\n  \"quantization_config\": {\"quant_method\": ") +
                                     (g32 ? "\"xenithium-int8-group\", \"bits\": 8, \"group_size\": 32, " : "\"xenithium-int8-row\", \"bits\": 8, ") +
                                     "\"sym\": true, \"data_type\": \"int\", \"packing_format\": \"xenithium:" + (g32 ? "w8g32" : "w8r1") +
                                     "\", \"block_name_to_quantize\": \"model.language_model.layers\", "

@@ -48,10 +48,12 @@ inline void by_tier_to(int c, Body &&body) SYCL_ESIMD_FUNCTION {
   else by_row_tier(c, body);
 }
 
-// launch.template operator()<F>() for the weight form of the FP8 kernels' shape: MoeWeightFormat::i8g32 or fp8.
+// launch.template operator()<F>() for the weight form of the FP8 kernels' shape: MoeWeightFormat::i8g32, nvfp4 or fp8.
 template <typename Launch>
 inline sycl::event by_form(const MoeShape &s, Launch &&launch) {
-  return s.i8g32() ? launch.template operator()<MoeWeightFormat::i8g32>() : launch.template operator()<MoeWeightFormat::fp8>();
+  return s.i8g32()   ? launch.template operator()<MoeWeightFormat::i8g32>()
+         : s.nvfp4() ? launch.template operator()<MoeWeightFormat::nvfp4>()
+                     : launch.template operator()<MoeWeightFormat::fp8>();
 }
 
 // Block nb of a codes section (w8_step.hpp's numbers).

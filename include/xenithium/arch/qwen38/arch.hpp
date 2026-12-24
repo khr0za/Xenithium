@@ -78,10 +78,13 @@ struct Config {
   //   int8g32  quantization_config.quant_method "xenithium-int8-group" (blueshift-bake rtn --bits 8 --group 32): int8's codes
   //         with BF16 weight_scale [out][in / 32], one scale per 32 consecutive inputs of a row (kernels/moe/i8g32_experts.hpp);
   //         FP8's limits, W8A16 only.
+  //   nvfp4  quantization_config.quant_method "modelopt" (NVIDIA's NVFP4 checkpoint; blueshift-bake rtn --format nvfp4): every
+  //         routed expert as U8 [out][in / 2] E2M1 codes + F8_E4M3 weight_scale [out][in / 16] + one F32 weight_scale_2
+  //         (kernels/moe/nvfp4_experts.hpp), the trunk BF16; FP8's limits, W4A16 only.
   //   bf16  no quantization_config: fused BF16 experts, the bake's input (validate() checks the fused tensors).
-  enum class ExpertFormat : uint8_t { int4, fp8, bf16, int8, int8g32 };
+  enum class ExpertFormat : uint8_t { int4, fp8, bf16, int8, int8g32, nvfp4 };
   ExpertFormat experts_format = ExpertFormat::int4;
-  int w_bits = 0, w_group = 0;  // int4: 4 / 128; the 8-bit formats: 8 / 128 (the kernels' block; the group checks hold for all)
+  int w_bits = 0, w_group = 0;  // int4: 4 / 128; nvfp4: 4 / 128, the 8-bit formats: 8 / 128 (the kernels' block; the group checks hold for all)
   bool w_sym = false;
   std::string w_packing;
   // quantization_config.act_bits: 8 = the experts were tuned for int8 activations (the AutoRound W4A8
@@ -91,7 +94,9 @@ struct Config {
   bool fp8_experts() const { return experts_format == ExpertFormat::fp8; }
   bool int8_experts() const { return experts_format == ExpertFormat::int8; }
   bool int8g32_experts() const { return experts_format == ExpertFormat::int8g32; }
-  bool w8_experts() const { return fp8_experts() || int8_experts() || int8g32_experts(); }  // an 8-bit format: per-card TP blobs, its own kernels
+  bool nvfp4_experts() const { return experts_format == ExpertFormat::nvfp4; }
+  // an 8-bit format or nvfp4: per-card TP blobs, its own kernels
+  bool w8_experts() const { return fp8_experts() || int8_experts() || int8g32_experts() || nvfp4_experts(); }
 
   int64_t bos = -1;
   std::vector<int64_t> eos;

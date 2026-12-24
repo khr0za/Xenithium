@@ -1,6 +1,6 @@
 // Changed by khr0za.
-// Xenithium · moe_rows' FP8 and i8g32 W8A16 gate_up and down as a work-group per block of <= kMoeBlkRows list rows of one
-// expert (moe_fp8.hpp), each a template on the weight form F (MoeWeightFormat::fp8 or i8g32). Their own TU because they
+// Xenithium · moe_rows' FP8, i8g32 and NVFP4 gate_up and down as a work-group per block of <= kMoeBlkRows list rows of one
+// expert (moe_fp8.hpp), each a template on the weight form F (MoeWeightFormat::fp8, i8g32 or nvfp4). Their own TU because they
 // need 256 GRF: built in xenithium_kernels_xl (-doubleGRF).
 //
 // The per-segment pair (moe_fp8.cpp) runs an item per (16-row segment's 8-row half, 16-column tile): every FP8 tile is
@@ -10,12 +10,13 @@
 // output tiles, share each call's A load. Each (row, column) keeps the per-segment kernels' chain: per 128-k group the
 // eight dpas<8, 8> calls in k order from zero, then acc = fma(sum, scale * 2^8, acc) in group order; g, u, h bf16; y
 // rounded to bf16. So h and y have the same bits (test-moe-fp8 compares the two). i8g32: per 32-k group the two calls from
-// zero, then i8t::fold on the group's column scales.
+// zero, then i8t::fold on the group's column scales. nvfp4: one chain over every group, then the matrix's multiplier.
 #include <stdexcept>
 #include <string>
 
 #include <sycl/ext/intel/esimd.hpp>
 
+#include "nvfp4_chain.hpp"
 #include "w8_rows.hpp"
 #include "xenithium/kernels/moe/moe_fp8.hpp"
 #include "xenithium/kernels/tile/fp8_tile.hpp"
@@ -54,7 +55,7 @@ inline esimd::simd<float, N> sigmoid_v(esimd::simd<float, N> x) SYCL_ESIMD_FUNCT
   return esimd::inv(esimd::simd<float, N>(1.f) + esimd::exp(-x));
 }
 
-// i8g32's h before its bf16 rounding, g x sigmoid(g) x u in the written order: this file's fast floating point regroups the
+// i8g32's and nvfp4's h before its bf16 rounding, g x sigmoid(g) x u in the written order: this file's fast floating point regroups the
 // operators' product, and the segment kernels (compiled precise) do not.
 template <int N>
 inline esimd::simd<float, N> silu_mul_ordered(esimd::simd<float, N> g, esimd::simd<float, N> u) SYCL_ESIMD_FUNCTION {
@@ -64,19 +65,27 @@ inline esimd::simd<float, N> silu_mul_ordered(esimd::simd<float, N> g, esimd::si
 }
 
 // NT weight blocks (one 128-k group of NT 16-column tiles at codes[0..NT)) times NRB staged 8-row A blocks: per tile and
-// block the sums of calls [first, first + CALLS) from zero, in k order ([tile][rb][8][16]). The tiles share each call's A
-// load from SLM.
+// block `sum` ([tile][rb][8][16]) goes on over the calls [first, first + CALLS) in k order. The tiles share each call's A
+// load from SLM. nvfp4: scales[tt] is tile tt's 128 scale bytes.
 template <MoeWeightFormat F, int NT, int NRB, int CALLS = kCalls>
-inline esimd::simd<float, NT * NRB * 8 * kW> group_dot(const uint8_t *const (&codes)[NT], uint32_t slm_a, int first = 0) SYCL_ESIMD_FUNCTION {
+inline esimd::simd<float, NT * NRB * 8 * kW> group_dot(const uint8_t *const (&codes)[NT], uint32_t slm_a, int first = 0, esimd::simd<float, NT * NRB * 8 * kW> sum = esimd::simd<float, NT * NRB * 8 * kW>(0.f),
+                                                       const uint8_t *const *scales = nullptr) SYCL_ESIMD_FUNCTION {
   constexpr int kAcc = NRB * 8 * kW;
-  esimd::simd<float, NT * kAcc> sum(0.f);
+  esimd::simd<uint8_t, NT * kNvfp4ExpertBlockScales> sb;
+  if constexpr (F == MoeWeightFormat::nvfp4)
+#pragma unroll
+    for (int tt = 0; tt < NT; ++tt)
+      sb.template select<kNvfp4ExpertBlockScales, 1>(tt * kNvfp4ExpertBlockScales) = esimd::block_load<uint8_t, kNvfp4ExpertBlockScales>(scales[tt]);
 #pragma unroll
   for (int jc = first; jc < first + CALLS; ++jc) {
     esimd::simd<bf16, NRB * kTile> at = esimd::slm_block_load<bf16, NRB * kTile>(slm_a + static_cast<uint32_t>(jc * NRB * kTile * 2));
 #pragma unroll
     for (int tt = 0; tt < NT; ++tt) {
       esimd::simd<bf16, kCallBytes> b;
-      if constexpr (F == MoeWeightFormat::i8g32) b = i8t::widen_call(esimd::block_load<uint8_t, kCallBytes>(codes[tt] + jc * kCallBytes));
+      if constexpr (F == MoeWeightFormat::nvfp4)
+        b = fp4t::expand_call(esimd::block_load<uint8_t, kFp4CallBytes>(codes[tt] + jc * kFp4CallBytes),
+                              fp4t::call_scales<kW>(sb.template select<kW, 1>(tt * kNvfp4ExpertBlockScales + jc * kW).read()));
+      else if constexpr (F == MoeWeightFormat::i8g32) b = i8t::widen_call(esimd::block_load<uint8_t, kCallBytes>(codes[tt] + jc * kCallBytes));
       else b = fp8t::widen<kCallBytes>(esimd::block_load<uint8_t, kCallBytes>(codes[tt] + jc * kCallBytes));
 #pragma unroll
       for (int rb = 0; rb < NRB; ++rb) {
@@ -90,9 +99,10 @@ inline esimd::simd<float, NT * NRB * 8 * kW> group_dot(const uint8_t *const (&co
 }
 
 // Stages row r of the block (a bf16 row of 128 k at src) into a group slot as the A tiles [call][rb][8][16].
-template <int NRB>
+template <MoeWeightFormat F, int NRB>
 inline void stage_row(const bf16 *src, int r, uint32_t slot) SYCL_ESIMD_FUNCTION {
   esimd::simd<bf16, kGroup> a = esimd::block_load<bf16, kGroup>(src);
+  if constexpr (F == MoeWeightFormat::nvfp4) a = fp4t::shift_a<kGroup>(a);
   const int rb = r / 8, rl = r % 8;
 #pragma unroll
   for (int jc = 0; jc < kCalls; ++jc)
@@ -114,7 +124,7 @@ inline void gate_up_body(int j, int n, int p0, int H, int I, int G, const uint8_
   auto stage = [&](int g, int slot) SYCL_ESIMD_FUNCTION {
 #pragma unroll
     for (int i = 0; i < kMine; ++i)
-      if (rr[i] >= 0) stage_row<NRB>(x + static_cast<size_t>(rr[i]) * H + g * kGroup, j + i * TI, static_cast<uint32_t>(slot * kGroupSlotBytes));
+      if (rr[i] >= 0) stage_row<F, NRB>(x + static_cast<size_t>(rr[i]) * H + g * kGroup, j + i * TI, static_cast<uint32_t>(slot * kGroupSlotBytes));
   };
   const int CB = I / kGroup, cb = j * kW / kGroup;
   esimd::simd<float, R * kW> ag(0.f), au(0.f);
@@ -125,11 +135,19 @@ inline void gate_up_body(int j, int n, int p0, int H, int I, int G, const uint8_
     if (g % KG == 0 && g + KG < G)  // the next KG groups into the other half of the slots
 #pragma unroll
       for (int gi = 0; gi < KG; ++gi) stage(g + KG + gi, ((g / KG + 1) & 1) * KG + gi);
-    const uint8_t *bg = codes + (static_cast<size_t>(g) * 2 * TI + j) * kFp8TileBytes;
+    constexpr int kBlock = F == MoeWeightFormat::nvfp4 ? kNvfp4ExpertBlock : kFp8TileBytes;
+    const ptrdiff_t nb = static_cast<ptrdiff_t>(g) * 2 * TI + j;
+    const uint8_t *bg = codes + nb * kBlock;
     const uint32_t slot = static_cast<uint32_t>((((g / KG) & 1) * KG + g % KG) * kGroupSlotBytes);
-    const uint8_t *const gu[2] = {bg, bg + static_cast<size_t>(TI) * kFp8TileBytes};  // this tile's gate and up blocks
-    if constexpr (F == MoeWeightFormat::i8g32) {
-      const bf16 *gs = i8t::block_scales(scales, static_cast<ptrdiff_t>(g) * 2 * TI + j);
+    const uint8_t *const gu[2] = {bg, bg + static_cast<size_t>(TI) * kBlock};  // this tile's gate and up blocks
+    if constexpr (F == MoeWeightFormat::nvfp4) {
+      const uint8_t *const gus[2] = {fp4e::scales_of(scales, nb), fp4e::scales_of(scales, nb + TI)};
+      esimd::simd<float, 2 * R * kW> sums;
+      sums.template select<R * kW, 1>(0) = ag, sums.template select<R * kW, 1>(R * kW) = au;
+      sums = group_dot<F, 2, NRB>(gu, slot, 0, sums, gus);
+      ag = sums.template select<R * kW, 1>(0), au = sums.template select<R * kW, 1>(R * kW);
+    } else if constexpr (F == MoeWeightFormat::i8g32) {
+      const bf16 *gs = i8t::block_scales(scales, nb);
       esimd::simd<bf16, i8t::kBlockScales> sg = esimd::block_load<bf16, i8t::kBlockScales>(gs);
       esimd::simd<bf16, i8t::kBlockScales> su = esimd::block_load<bf16, i8t::kBlockScales>(gs + TI * i8t::kBlockScales);
 #pragma unroll
@@ -147,12 +165,13 @@ inline void gate_up_body(int j, int n, int p0, int H, int I, int G, const uint8_
     }
     if ((g + 1) % KG == 0) esimd::barrier();  // these KG groups' SLM reads are done and the next KG are staged
   }
+  if constexpr (F == MoeWeightFormat::nvfp4) ag *= fp4e::multiplier(scales, 0), au *= fp4e::multiplier(scales, 1);
 #pragma unroll
   for (int rb = 0; rb < NRB; ++rb) {
     const esimd::simd<float, 8 * kW> gb = esimd::simd<bf16, 8 * kW>(ag.template select<8 * kW, 1>(rb * 8 * kW));
     const esimd::simd<float, 8 * kW> ub = esimd::simd<bf16, 8 * kW>(au.template select<8 * kW, 1>(rb * 8 * kW));
     esimd::simd<bf16, 8 * kW> hv;
-    if constexpr (F == MoeWeightFormat::i8g32) hv = silu_mul_ordered<8 * kW>(gb, ub);
+    if constexpr (F == MoeWeightFormat::i8g32 || F == MoeWeightFormat::nvfp4) hv = silu_mul_ordered<8 * kW>(gb, ub);
     else hv = gb * sigmoid_v<8 * kW>(gb) * ub;
 #pragma unroll
     for (int r = 0; r < 8; ++r)
@@ -202,7 +221,7 @@ inline void down_body(int j, int n, int p0, int H, int I, const uint8_t *codes, 
   for (int r = j; r < R; r += kDownThreads) {
     const bf16 *src = hbuf + static_cast<size_t>(p0 + (r < n ? r : n - 1)) * I;
 #pragma unroll
-    for (int g = 0; g < CB; ++g) stage_row<NRB>(src + g * kGroup, r, static_cast<uint32_t>(g * NRB * 8 * kGroup * 2));
+    for (int g = 0; g < CB; ++g) stage_row<F, NRB>(src + g * kGroup, r, static_cast<uint32_t>(g * NRB * 8 * kGroup * 2));
   }
   esimd::barrier();
   constexpr auto hint = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::streaming>, esimd::cache_hint_L2<esimd::cache_hint::write_back>,
@@ -214,12 +233,16 @@ inline void down_body(int j, int n, int p0, int H, int I, const uint8_t *codes, 
     esimd::simd<float, kDownPairTiles * R * kW> acc(0.f);  // [tile][R][16]
 #pragma unroll
     for (int g = 0; g < CB; ++g) {
-      const uint8_t *p = codes + (static_cast<size_t>(g) * T + t) * kFp8TileBytes;
-      const uint8_t *const pair[kDownPairTiles] = {p, p + kFp8TileBytes};
+      constexpr int kBlock = F == MoeWeightFormat::nvfp4 ? kNvfp4ExpertBlock : kFp8TileBytes;
+      const ptrdiff_t nb = static_cast<ptrdiff_t>(g) * T + t;
+      const uint8_t *p = codes + nb * kBlock;
+      const uint8_t *const pair[kDownPairTiles] = {p, p + kBlock};
       const uint32_t slot = static_cast<uint32_t>(g * NRB * 8 * kGroup * 2);
-      if constexpr (F == MoeWeightFormat::i8g32) {
-        esimd::simd<bf16, kDownPairTiles * i8t::kBlockScales> sd =
-            esimd::block_load<bf16, kDownPairTiles * i8t::kBlockScales>(i8t::block_scales(scales, static_cast<ptrdiff_t>(g) * T + t));
+      if constexpr (F == MoeWeightFormat::nvfp4) {
+        const uint8_t *const ps[kDownPairTiles] = {fp4e::scales_of(scales, nb), fp4e::scales_of(scales, nb + 1)};
+        acc = group_dot<F, kDownPairTiles, NRB>(pair, slot, 0, acc, ps);
+      } else if constexpr (F == MoeWeightFormat::i8g32) {
+        esimd::simd<bf16, kDownPairTiles * i8t::kBlockScales> sd = esimd::block_load<bf16, kDownPairTiles * i8t::kBlockScales>(i8t::block_scales(scales, nb));
 #pragma unroll
         for (int i = 0; i < i8t::kScaleGroups; ++i) {
           esimd::simd<float, kDownPairTiles * R * kW> sums = group_dot<F, kDownPairTiles, NRB, kFoldCalls>(pair, slot, i * kFoldCalls);
@@ -232,6 +255,7 @@ inline void down_body(int j, int n, int p0, int H, int I, const uint8_t *codes, 
         acc = fma_acc<kDownPairTiles * R * kW>(acc, group_dot<F, kDownPairTiles, NRB>(pair, slot), reinterpret_cast<const float *>(scales)[g * HB + cb] * kWiden);
       }
     }
+    if constexpr (F == MoeWeightFormat::nvfp4) acc *= fp4e::multiplier(scales, 0);
     esimd::simd<bf16, kDownPairTiles * R * kW> yb = acc;  // y in bf16, as the per-segment kernel
 #pragma unroll
     for (int r = 0; r < R; ++r)
@@ -279,13 +303,13 @@ bool moe_rows_fp8_blk_shape(const MoeShape &s) {
   const int I = s.inter_local();
   // 16 tiles (Qwen4's 512 columns on two cards) or 32 (one card); this card's k in whole 128-k scale groups; hidden in
   // gate_up's pairs of staged groups
-  return (s.fp8() || s.i8g32()) && s.tp && s.hidden % (kGroup * kGuGroupsPerBarrier) == 0 && I % kGroup == 0 && (I / kW == 16 || I / kW == 32);
+  return (s.fp8() || s.i8g32() || s.nvfp4()) && s.tp && s.hidden % (kGroup * kGuGroupsPerBarrier) == 0 && I % kGroup == 0 && (I / kW == 16 || I / kW == 32);
 }
 
 namespace {
 void check_blk_shape(const MoeShape &s, const char *who) {
   if (!moe_rows_fp8_blk_shape(s))
-    throw std::invalid_argument(std::string(who) + ": FP8 and group-32 int8 TP experts with 256 or 512 columns per card and hidden a multiple of 256 (inter_local " +
+    throw std::invalid_argument(std::string(who) + ": FP8, group-32 int8 and NVFP4 TP experts with 256 or 512 columns per card and hidden a multiple of 256 (inter_local " +
                                 std::to_string(s.inter_local()) + ", hidden " + std::to_string(s.hidden) + "); use the segment kernels");
 }
 }  // namespace

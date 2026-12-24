@@ -59,22 +59,24 @@ inline constexpr int kPrepackedCards = 2;
 [[nodiscard]] bool reads_experts_ahead(const std::string &model_dir, const Config &c, bool moe_tp, const util::CardSpans &spans);
 
 // ---- 8-bit experts (Config::w8_experts), packed per card into the TP blob of Config::experts_format. Every format's blob has
-// kernels::Fp8ExpertLayout's sections. One expert has 6 checkpoint tensors, {gate, up, down}_proj.{weight, scales}:
+// kernels::Fp8ExpertLayout's sections. One expert has 6 checkpoint tensors, {gate, up, down}_proj.{weight, scales}, nvfp4 9:
 //   fp8      F8_E4M3 [out][in] + weight_scale_inv F32 [out / 128][in / 128]  (kernels/moe/fp8_experts.hpp; the Qwen4 FP8 checkpoint)
 //   int8     I8 [out][in] + weight_scale F32 [out]                           (i8_experts.hpp; blueshift-bake rtn --bits 8)
 //   int8g32  I8 [out][in] + weight_scale BF16 [out][in / 32]                 (i8g32_experts.hpp; rtn --bits 8 --group 32)
+//   nvfp4    U8 [out][in / 2] + weight_scale F8_E4M3 [out][in / 16] + weight_scale_2 F32 (nvfp4_experts.hpp; rtn --format nvfp4)
 // A tensor-name prefix names the experts of one MoE: layer_experts_prefix(L) for the trunk, "mtp.layers.0.mlp.experts."
 // for the checkpoint's MTP layer. These throw for a config without 8-bit experts.
 std::string layer_experts_prefix(int layer);  // kPrefix + "layers.L.mlp.experts."
 // The blob layout of a card with this span.
 kernels::Fp8ExpertLayout w8_expert_layout(const Config &c, util::CardSpan span);
-// The 6 tensors in the order above (gate weight, gate scales, up ..); for bulk reads.
+// The tensors in the order above (gate weight, gate scales, up ..; nvfp4: gate weight, weight_scale, weight_scale_2, up ..);
+// for bulk reads.
 std::vector<const model::TensorInfo *> expert_tensors_w8(const model::Checkpoint &ck, const Config &c, const std::string &prefix, int expert);
 // Throws on a dtype or shape other than the format's.
 void check_expert_w8(const Config &c, const std::vector<const model::TensorInfo *> &t);
-// The blob of one expert on the card whose layout `lay` is, from the six tensors' bytes (lay.stride bytes, the padding
+// The blob of one expert on the card whose layout `lay` is, from those tensors' bytes (lay.stride bytes, the padding
 // zeroed; the scales read in place).
-void pack_expert_w8(const Config &c, const kernels::Fp8ExpertLayout &lay, std::span<const uint8_t *const, 6> bytes, uint8_t *out);
+void pack_expert_w8(const Config &c, const kernels::Fp8ExpertLayout &lay, std::span<const uint8_t *const> bytes, uint8_t *out);
 // The same from bytes already read into buf, the tensors checked.
 void pack_expert_w8(const Config &c, const kernels::Fp8ExpertLayout &lay, const model::Checkpoint &ck, const model::BulkBuffer &buf, const std::string &prefix,
                     int expert, uint8_t *out);

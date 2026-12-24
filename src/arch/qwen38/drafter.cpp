@@ -87,12 +87,10 @@ void pack_mtp_experts_w8(const model::Checkpoint &ck, const Config &cfg, const u
   parallel_for_n(cfg.experts, threads, [&](int e) {
     const auto ts = expert_tensors_w8(ck, cfg, mtp_experts_prefix(), e);
     check_expert_w8(cfg, ts);
-    std::array<std::vector<uint8_t>, 6> raw;
-    std::array<const uint8_t *, 6> bytes{};
-    for (size_t i = 0; i < raw.size(); ++i) {
-      raw[i] = read_tensor(ck, *ts[i]);
-      bytes[i] = raw[i].data();
-    }
+    std::vector<std::vector<uint8_t>> raw;
+    std::vector<const uint8_t *> bytes;
+    for (const auto *t : ts) raw.push_back(read_tensor(ck, *t));
+    for (const auto &r : raw) bytes.push_back(r.data());
     for (size_t c = 0; c < lay.size(); ++c) pack_expert_w8(cfg, lay[c], bytes, host[c].data() + static_cast<size_t>(e) * strides[c]);
   });
 }
@@ -332,15 +330,17 @@ void Model::load_mtp(const std::string &dir) {
   const bool gptq = ck.find(mtp_expert_name(0, "gate_proj", "qweight")) != nullptr;  // a baked drafter
   // The drafter's experts run on the target's expert kernels and blob layout, so their format must be the target's:
   // keyed on the drafter checkpoint's own tensors (FP8: weight + weight_scale_inv; int8: weight + weight_scale F32;
-  // int8g32: weight + weight_scale BF16), not on the target's config.
+  // int8g32: weight + weight_scale BF16; nvfp4: weight_scale_2 too), not on the target's config.
   using Format = Config::ExpertFormat;
   const model::TensorInfo *scale = ck.find(mtp_expert_name(0, "gate_proj", "weight_scale"));
   const Format drafter_format = ck.find(mtp_expert_name(0, "gate_proj", "weight_scale_inv")) ? Format::fp8
+                                : ck.find(mtp_expert_name(0, "gate_proj", "weight_scale_2")) ? Format::nvfp4
                                 : !ck.find(mtp_expert_name(0, "gate_proj", "weight"))        ? Format::int4
                                 : scale && scale->dtype == model::DType::bf16                ? Format::int8g32
                                                                                              : Format::int8;
   auto format_name = [](Format f) {
-    return f == Format::fp8 ? "FP8" : f == Format::int8 ? "int8 with row scales (w8r1)" : f == Format::int8g32 ? "int8 with group scales (w8g32)" : "int4";
+    return f == Format::fp8 ? "FP8" : f == Format::int8 ? "int8 with row scales (w8r1)" : f == Format::int8g32 ? "int8 with group scales (w8g32)"
+           : f == Format::nvfp4 ? "NVFP4" : "int4";
   };
   if (drafter_format != cfg_.experts_format)
     throw std::runtime_error(std::string("qwen38 mtp: the drafter's experts are ") + format_name(drafter_format) + ", the target's " +
