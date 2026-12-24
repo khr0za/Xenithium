@@ -41,6 +41,7 @@
 #include "xenithium/model/bulk_read.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/kv_lend.hpp"
+#include "xenithium/model/linear_form.hpp"
 #include "xenithium/model/row_reader.hpp"
 #include "xenithium/model/weights_id.hpp"
 #include "xenithium/serve/options.hpp"
@@ -1211,6 +1212,9 @@ void qwen35_bf16() {
   const bool refused = throws([&] { (void)xenithium::arch::qwen35::Config::parse(config(R"("quantization_config":{"quant_method":"fp8"},)")); }, &msg);
   expect(refused && msg.find("quant_method 'fp8'") != std::string::npos,
          "qwen35 bf16: another quantization_config is still refused (" + msg + ")");
+  for (const char *quant : {R"("quantization_config":{"quant_method":"modelopt","quant_algo":"NVFP4"},)",
+                            R"("quantization_config":{"quant_method":"compressed-tensors","format":"nvfp4-pack-quantized","config_groups":{}},)"})
+    expect(xenithium::arch::qwen35::Config::parse(config(quant)).w_dense, std::string("qwen35 bf16: the Linears' tensors say their form with ") + quant);
   const auto cfg = config("");
   const auto c = xenithium::arch::qwen35::Config::parse(cfg);
   expect(c.w_dense && c.w_bits == 16 && c.w_group == 32 && c.packed_name("a") == "a.weight" && !c.muse, "qwen35 bf16: no quantization_config = dense Linears");
@@ -1810,6 +1814,67 @@ void decode_floor_bytes() {
   }
 }
 
+// The stored forms of a Linear (model/linear_form.hpp): the same 2 x 128 weights as ModelOpt's NVFP4, compressed-tensors'
+// NVFP4 and FP8 with a scale per row.
+void linear_forms() {
+  const char *tmp = std::getenv("TMPDIR");
+  const fs::path dir = fs::path(tmp ? tmp : "/tmp") / ("xen-test-linear-forms-" + std::to_string(::getpid()));
+  fs::remove_all(dir);
+  fs::create_directories(dir);
+  constexpr int N = 2, K = 128;
+  constexpr float kValue[8] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+  constexpr unsigned char kE4m3[8] = {0, 0x30, 0x38, 0x3C, 0x40, 0x44, 0x48, 0x4C};  // the same values in E4M3
+  const auto code = [](int r, int c) { return (c * 5 + r) % 16; };
+  std::string codes, fp8, header = "{", data;
+  for (int r = 0; r < N; ++r)
+    for (int c = 0; c < K; ++c) {
+      if (c % 2 == 0) codes += static_cast<char>(code(r, c) | code(r, c + 1) << 4);
+      fp8 += static_cast<char>(kE4m3[code(r, c) % 8] | (code(r, c) & 8) << 4);
+    }
+  const std::string scales = std::string(8, '\x38') + std::string(8, '\x41');  // 1 for row 0, 2.25 for row 1
+  const auto f32 = [](std::vector<float> v) { return std::string(reinterpret_cast<const char *>(v.data()), v.size() * 4); };
+  const auto add = [&](const std::string &name, const char *dtype, const std::string &shape, const std::string &bytes) {
+    header += (data.empty() ? "\"" : ",\"") + name + "\":{\"dtype\":\"" + dtype + "\",\"shape\":[" + shape + "],\"data_offsets\":[" + std::to_string(data.size()) + "," +
+              std::to_string(data.size() + bytes.size()) + "]}";
+    data += bytes;
+  };
+  add("opt.weight_scale_2", "F32", "", f32({.25f})), add("ct.weight_global_scale", "F32", "1", f32({4.f})), add("row.weight_scale", "F32", "2,1", f32({.25f, .5625f}));
+  add("opt.weight", "U8", "2,64", codes), add("opt.weight_scale", "F8_E4M3", "2,8", scales);
+  add("ct.weight_packed", "U8", "2,64", codes), add("ct.weight_scale", "F8_E4M3", "2,8", scales);
+  add("row.weight", "F8_E4M3", "2,128", fp8);
+  write_shard(dir / "model.safetensors", header + "}", data);
+  const auto ck = m::Checkpoint::open(dir.string());
+  using Form = m::LinearForm;
+  using Store = m::DenseSpec::Store;
+  const auto bytes_of = [&](const m::TensorInfo &t) { return reinterpret_cast<const uint8_t *>(data.data()) + (t.offset - ck.shards()[0].data_offset); };
+  for (const auto &[name, want] : {std::pair<std::string, Form>{"opt.weight", Form::nvfp4}, {"ct.weight", Form::nvfp4_ct}, {"row.weight", Form::fp8}}) {
+    const Form form = m::linear_form(ck, name);
+    const std::string bad = m::linear_problem(ck, name, N, K);
+    expect(form == want && bad.empty(), name + ": its form and shape are recognised" + (bad.empty() ? "" : ": " + bad));
+    expect(!m::linear_problem(ck, name, N, 2 * K).empty(), name + ": another shape is refused");
+    expect(m::linear_store(ck, name, Store::raw, 1) == (want == Form::fp8 ? Store::i8g32 : Store::nvfp4) && m::linear_store(ck, name, Store::raw, 2) == Store::bf16,
+           name + ": its store at each precision");
+    const m::TensorInfo &t = *m::linear_tensor(ck, name), &s = m::linear_scale(ck, name);
+    const m::Bf16Rows rows(t, form, bytes_of(t), bytes_of(s), s.numel(), m::is_nvfp4(form) ? bytes_of(m::linear_scale2(ck, name)) : nullptr);
+    std::vector<uint16_t> row;
+    int off = 0;
+    for (int r = 0; r < N; ++r) {
+      const uint16_t *got = rows.row(r, 16, K - 16, row);
+      for (int c = 16; c < K; ++c) {
+        const int x = code(r, c);
+        const float v = kValue[x % 8] * (r ? .5625f : .25f);
+        off += got[c - 16] != xenithium::kernels::bf16_bits(x & 8 ? -v : v);
+      }
+    }
+    expect(off == 0, name + ": its rows as bf16 (" + std::to_string(off) + " values off)");
+  }
+  m::DenseSpec both;  // gate | up in one device matrix
+  both.name = "opt.weight", both.append = {"row.weight"}, both.split = m::DenseSpec::Split::replicate, both.store = Store::nvfp4;
+  std::string msg;
+  expect(throws([&] { (void)xenithium::load::dense_slices(ck, {both}, 1); }, &msg), "two forms in one device matrix are refused (" + msg + ")");
+  fs::remove_all(dir);
+}
+
 int main() {
   try {
     decode_ksplits();
@@ -1832,6 +1897,7 @@ int main() {
     dspine_gptq_lm_head();
     qwen35_gptq_format();
     qwen35_bf16();
+    linear_forms();
     dflash_gptq_plan();
     mtp35_plan();
     select_share();
