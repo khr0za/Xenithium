@@ -34,8 +34,11 @@ bad=0
 while IFS= read -r p; do [ -z "$p" ] || grep -a -n -i -P -- "$p" "$tmp/new" | cut -c1-200 || true; done < "$tmp/patterns" | sort -u > "$tmp/hits"
 [ ! -s "$tmp/hits" ] || { echo "PRIVATE VALUE?"; cat "$tmp/hits"; [ -n "${HITS_OK:-}" ] || bad=1; }
 
-theirs=$(git log -1 --perl-regexp --author='^(?!khr0za <)' --format=%H "$base")  # the last commit of another author
-git diff --name-only --no-renames --diff-filter=M "$theirs" "$tree" | while IFS= read -r f; do
+# a file that another author wrote or changed, and that we changed too, needs the notice
+touched() { git log --perl-regexp --author="$1" --no-renames --name-only --format= "$base" | sort -u; }
+touched '^(?!khr0za <)' > "$tmp/theirs"
+{ touched '^khr0za <'; git diff --name-only --no-renames "$base" "$tree"; } | sort -u | comm -12 - "$tmp/theirs" | while IFS= read -r f; do
+  git cat-file -e "$tree:$f" 2>/dev/null || continue  # deleted
   git show "$tree:$f" > "$tmp/f"; grep -q -I . "$tmp/f" || continue  # a binary file
   case $f in dashboard/console/src/design/tokens.json|tests/data/settings_catalog.json) continue;; esac  # NOTICE names these two
   grep -a -q 'Changed by khr0za' "$tmp/f" || echo "NO NOTICE: $f"
