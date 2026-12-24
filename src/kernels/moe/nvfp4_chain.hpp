@@ -35,7 +35,7 @@ inline float multiplier(const uint8_t *section, int i) SYCL_ESIMD_FUNCTION { ret
 // Registers at M = 8: 32 (a) + 8 (two loads) + 2 (scales) + 8 (B) + 6 (expansion) + 4 (A tile) + 8 (acc) = 68.
 template <int M>
 inline esimd::simd<float, M * kW> chain(esimd::simd<float, M * kW> acc, const uint8_t *codes, const uint8_t *scales, esimd::simd<bf16, M * kGroup> a) SYCL_ESIMD_FUNCTION {
-  const esimd::simd<uint8_t, kNvfp4ExpertBlockScales> sb = esimd::block_load<uint8_t, kNvfp4ExpertBlockScales>(scales);
+  esimd::simd<uint8_t, kNvfp4ExpertBlockScales> sb = esimd::block_load<uint8_t, kNvfp4ExpertBlockScales>(scales);
   esimd::simd<uint8_t, kLoad> cur = esimd::block_load<uint8_t, kLoad>(codes);
 #pragma unroll
   for (int p = 0; p < kLoads; ++p) {

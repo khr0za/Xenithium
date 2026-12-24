@@ -124,7 +124,7 @@ inline esimd::simd<float, kW4Width> s8_units(esimd::simd<uint8_t, kS8Scales> sca
 // The operand: dword (k / 4) * 16 + column holds k % 4 of the 32 k. An fp16 sum with 192 = 1.5 x 2^7 has the unit 2^-3 in its
 // last place, so value x scale / unit x 2^-3 + 192 is rounded to the integer q and its low byte is q as int8.
 inline esimd::simd<int8_t, 2 * kCallElems> s8_operand(esimd::simd<uint8_t, kS8Codes> codes, esimd::simd<uint8_t, kS8Scales> scales) SYCL_ESIMD_FUNCTION {
-  const esimd::simd<float, kS8Scales> s = scale_fp32(scales);
+  esimd::simd<float, kS8Scales> s = scale_fp32(scales);
   // values() carries 2^-14 and the result 2^-3: the factor is scale / larger x kS8Full x 2^11, at most 40,960
   const esimd::simd<float, kW4Width> up = esimd::inv(larger_scale(s)) * static_cast<float>(kS8Full << 11);
   esimd::simd<uint16_t, 4 * kLanes> lanes = codes.template bit_cast_view<uint16_t>();
