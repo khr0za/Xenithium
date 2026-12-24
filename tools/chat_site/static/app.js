@@ -10,10 +10,10 @@ let pictures = [];      // Data URLs for the next message.
 let live = null;        // The answer that is being written.
 let editing = null;     // The id of the message that is being edited.
 
-async function call(path, body) {
+async function call(path, body, signal) {
   let answer;
   try {
-    answer = await fetch('/api/' + path, body && {
+    answer = await fetch('/api/' + path, !body ? { signal } : {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
     });
   } catch {
@@ -435,7 +435,10 @@ function activity(c) {
   ];
 }
 
+let lost = false;
+
 function summary(brief = false) {
+  if (lost) return state.answered ? `Picture of ${clock(state.answered)}` : '';
   const c = state.machine;
   if (brief && !state.ok) return state.answered ? `Last answer ${clock(state.answered)}` : 'No answer yet';
   if (brief && c?.queue.length) return `${c.running} now, ${c.queue.length} wait`;
@@ -446,7 +449,7 @@ function summary(brief = false) {
   return parts.join(', ');
 }
 
-const online = () => el('span', { class: 'online' + (state.ok ? '' : ' off') }, state.ok ? 'Online' : 'Offline');
+const online = () => el('span', { class: 'online' + (state.ok && !lost ? '' : ' off') }, lost ? 'Not connected' : state.ok ? 'Online' : 'Offline');
 const computer = () => el('div', { class: 'computer' },
   el('div', { class: 'who' }, el('h2', {}, state.computer), online(), el('p', {}, summary())),
   board(state.machine, state.ok), state.ok && state.machine ? activity(state.machine) : null);
@@ -455,7 +458,7 @@ function showComputer() {
   const page = !$('models').hidden;
   patch($('panel').firstElementChild, computer());
   patch($('strip').firstElementChild, el('span', { class: 'mini' }, el('span', { class: 'who' }, el('b', {}, state.computer), online(), el('span', { class: 'sum' }, summary(true))), strip(state.machine, state.ok)));
-  $('strip').ariaLabel = `${state.computer}: ${state.ok ? 'online' : 'offline'}. ${summary()}. Open the picture.`;
+  $('strip').ariaLabel = `${state.computer}: ${online().textContent}. ${summary()}. Open the picture.`;
   $('strip').hidden = page;
   $('panel-models').textContent = page ? 'Back to the chat' : 'Load a model';
   $('title').textContent = page ? 'Models' : chat ? chat.title : 'New chat';
@@ -697,16 +700,25 @@ function showSettings() {
 let timer, last = '', pressed = false;  // A new list under a pressed finger would lose the click.
 for (const [event, now] of [['pointerdown', true], ['pointerup', false], ['pointercancel', false]]) addEventListener(event, () => { pressed = now; });
 
+/** Without a connection to the site, the picture is old: it says so, and nothing in it moves. */
+function lose(now) {
+  if (now === lost) return;
+  lost = now;
+  document.body.classList.toggle('lost', lost);
+  showComputer();
+}
+
 /** Reads the state each 2 seconds, as soon as the server can have a new one. */
 async function poll() {
   clearTimeout(timer);
   let wait = 3;
   try {
-    const { age, answered, ...next } = await call('state'), now = JSON.stringify(next);
+    const { age, answered, ...next } = await call('state', null, AbortSignal.timeout(8000)), now = JSON.stringify(next);
     if (next.ok) wait = Math.max(.3, 2.1 - age);
     next.answered = answered;
     if (!next.ok) say(next.message);
     else if (!state.ok || $('notice').textContent.startsWith('The site does not answer')) say('');
+    lose(false);
     const first = !last;
     if (next.ok || !state.models.length) state = next; else state = { ...state, ok: false, message: next.message };
     if (now !== last && !pressed) {
@@ -718,6 +730,7 @@ async function poll() {
     }
   } catch (e) {
     say(e.message, true);
+    lose(true);
   }
   clearTimeout(timer);  // A second call can run at the same moment.
   if (!document.hidden) timer = setTimeout(poll, wait * 1000);

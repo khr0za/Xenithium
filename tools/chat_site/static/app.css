@@ -278,3 +278,7 @@ dialog summary { cursor: pointer; padding: 10px 0; font-weight: 600; }
 }
 @media (max-height: 560px) { .mini .bars { display: none; } .mini .who { margin: 0; } }  /* The keyboard of the phone is open. */
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } .light { stroke-dasharray: none; } }
+
+/* No connection to the site: the picture is old. */
+.lost :is(.board, .bars) { opacity: .45; }
+.lost :is(.board, .bars) *, .lost :is(.board, .bars) *::before, .lost :is(.board, .bars) *::after { animation: none !important; }
