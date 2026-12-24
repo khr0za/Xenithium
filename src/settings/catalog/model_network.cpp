@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the catalog's "Model & network" settings: what is served and where clients reach it.
 // One entry per setting: the field it fills, its bounds and its description (the help panel and the docs row of
 // docs/server-env.md); the default is the field's initialiser.
@@ -67,28 +68,31 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_VISION", .flag = "--vision", .label = "Image input", .group = Group::model_network, .kind = Kind::toggle,
      .bind = bind<&serve::Options::vision>(), .value_hint = "0|1", .needs = {Capability::vision}, .unsupported = Unsupported::refused,
      .moves_memory = true, .file = FileScope::model,
-     .brief = "qwen38 and the 27B: lets requests include images. PNG / JPEG as `data:` URLs, or http(s) links the server downloads, in `image_url` or "
+     .brief = "qwen38, the 27B, Muse Glimmer 1.5 and nemochonk: lets requests include images. PNG / JPEG as `data:` URLs, or http(s) links the server downloads, in `image_url` or "
          "`input_image` parts.\n"
          "\n"
          "`on`  load the model's image encoder\n"
          "`off`  text only: image parts are refused\n"
          "\n"
-         "Gives: + image (and video) input.\n"
-         "Takes: - VRAM: about 1.1 GiB per card at the default image size (the encoder on every card). qwen38 takes it from the hot experts, the 27B from the auto KV pool."},
+         "Gives: + image input (video on qwen38 and the 27B).\n"
+         "Takes: - VRAM per card at the default image size: 0.4 GiB on Qwen4-35B-A3B, 0.5 GiB on the 27B, 0.9 GiB on Muse, 1.1 GiB on nemochonk. qwen38 takes it from the "
+         "hot experts, the others from the auto KV pool. - Host RAM: the encoder's weights (0.9 GiB, Muse 3.7 GiB), which come to the cards block by "
+         "block, and up to 4 GiB of pictures of past requests."},
     {.key = "XEN_VISION_MAX_PIXELS", .flag = "--vision-max-pixels", .label = "Image size cap", .group = Group::model_network, .kind = Kind::integer,
      .bounds = {.lo = 65536, .hi = 16777216, .choices = kVisionMaxPixelsChoices}, .bind = bind<&serve::Options::vision_max_pixels>(), .unit = "pixels",
      .value_hint = "N", .needs = {Capability::vision}, .moves_memory = true, .file = FileScope::model,
      .brief = "Larger images are scaled down to at most this many pixels before encoding.\n"
          "\n"
-         "`1048576`  ~1,024 prompt tokens per image; reads fine print\n"
+         "`1048576`  ~1,024 prompt tokens per image (Muse ~1,337); reads fine print\n"
          "\n"
          "Gives (larger): + detail the model can read in an image.\n"
-         "Takes (larger): - prompt tokens and time to first token per image, - VRAM for the image encoder: 0.9-1.0 GiB per card at 1,048,576, 1.0-1.2 GiB "
-         "at 4,194,304, less with more cards (on the 27B from the auto KV pool)."},
+         "Takes (larger): - prompt tokens and time to first token per image, - VRAM for the image encoder's buffers and the "
+         "image rows (on the 27B and Muse from the auto KV pool)."},
     {.key = "XEN_VISION_IMAGES", .flag = "--vision-images", .label = "Images kept encoded", .group = Group::model_network, .kind = Kind::integer,
      .bounds = {.lo = 1, .hi = 256, .choices = kVisionImagesChoices}, .bind = bind<&serve::Options::vision_images>(), .value_hint = "N",
      .needs = {Capability::vision}, .moves_memory = true, .file = FileScope::model,
-     .brief = "How many images of the largest size stay encoded on the cards at once. A repeated image is not encoded again.\n"
+     .brief = "How many images of the largest size stay encoded on the cards at once. A repeated image is not encoded again. A chat may hold more: "
+         "its older images are in the prefix cache, and one that a prompt call needs again is encoded again.\n"
          "\n"
          "Gives (more): + time to first token when images repeat across requests.\n"
          "Takes (more): - VRAM: each takes ~5 MiB (qwen38) or ~10 MiB (27B) per card at the default size."},

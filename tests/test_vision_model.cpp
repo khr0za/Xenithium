@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · image input on the dense 27B (arch qwen35), model level. Needs both cards and the checkpoint
 // (~/models/swift15-w4a16-autoround or argv[1]; skipped when absent).
 // The interleaved M-RoPE has two paths in the model: a prefill call composes each row's rope row on the host (image rows
@@ -185,7 +186,7 @@ int main(int argc, char **argv) {
   int64_t want_delta = 0;
   for (const char *name : {"c_base420.jpg", "synthetic 1024 x 512"}) {
     xenithium::util::Image im;
-    m::VisionInput in;
+    std::vector<xenithium::util::Image> in(1);
     if (name[0] == 'c') {
       const std::string bytes = read_all(std::string(XENITHIUM_SOURCE_DIR) + "/tests/data/vision/" + name);
       CHECK(xenithium::util::decode_image(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size(), im, err), "%s: %s", name, err.c_str());
@@ -199,8 +200,8 @@ int main(int argc, char **argv) {
           p[0] = disc ? 230 : static_cast<uint8_t>(x / 4), p[1] = disc ? 200 : static_cast<uint8_t>(y / 2), p[2] = disc ? 20 : 160;
         }
     }
-    CHECK(m::preprocess(vc, im, 1048576, in, err), "%s: %s", name, err.c_str());
-    const int gh = in.gh / vc.merge, gw = in.gw / vc.merge;
+    CHECK(store.tower().resize(im, 1048576, in[0], err), "%s: %s", name, err.c_str());
+    const int gh = in[0].h / (vc.patch * vc.merge), gw = in[0].w / (vc.patch * vc.merge);
     auto lease = store.add(std::move(in), err);
     CHECK(lease != nullptr, "store.add: %s", err.c_str());
     if (!lease) return 1;

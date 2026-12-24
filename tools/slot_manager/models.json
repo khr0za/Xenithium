@@ -29,9 +29,21 @@
   "kv_store_disk_gib": 200,
   "max_waiting": 64,
   "card_vram_gib": 32,
+  "card_watt_limit": 150,
+  "low_power_state": "/run/idle_power/state.{}",
+  "agents": {
+    "streams": 12,
+    "kv_share": 0.75,
+    "chat_minutes": 15,
+    "end_s": 60,
+    "wait_minutes": 10
+  },
   "models": {
     "qwen4-35b": {
       "name": "Qwen4-35B-A3B",
+      "coordinates": "rel1000",
+      "tools": true,
+      "abliterated": false,
       "slots": 1,
       "streams": 4,
       "context": 479232,
@@ -94,6 +106,7 @@
               "8": 739,
               "16": 846
             },
+            "normal_chat": 235,
             "prompt": 8395,
             "note": null
           },
@@ -150,6 +163,7 @@
               "8": 732,
               "16": 840
             },
+            "normal_chat": null,
             "prompt": 9410,
             "note": null
           }
@@ -159,6 +173,8 @@
     },
     "muse-1.5": {
       "name": "Muse-Glimmer-1.5-30B",
+      "tools": true,
+      "abliterated": true,
       "slots": 1,
       "streams": 4,
       "context": 474112,
@@ -220,6 +236,7 @@
               "8": 253,
               "16": 394
             },
+            "normal_chat": 38,
             "prompt": 2234,
             "note": null
           },
@@ -241,6 +258,8 @@
     },
     "qwen38-27b": {
       "name": "Qwen3.8-27B",
+      "tools": true,
+      "abliterated": false,
       "slots": 1,
       "streams": 4,
       "context": 252928,
@@ -299,6 +318,7 @@
               "8": 341,
               "16": 446
             },
+            "normal_chat": 92,
             "prompt": 2190,
             "note": null
           },

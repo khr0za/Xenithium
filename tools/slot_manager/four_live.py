@@ -41,7 +41,7 @@ def chat(slot):
         "model": MODELS[slot], "max_tokens": 12000, **({"reasoning_effort": "low"} if "muse" in MODELS[slot] else {"thinking": False}), "messages": [
             {"role": "user", "content": f"Name the capital of {LAND[slot]} in the first line. Then write about 500 words about its history."}]})
     said = d["choices"][0]["message"] if status == 200 else {}
-    text = said.get("content") or f"NO ANSWER. Its thoughts end with: {(said.get('reasoning_content') or str(d))[-200:]}"
+    text = said.get("content") or f"NO ANSWER. Its thoughts end with: {(said.get('reasoning') or str(d))[-200:]}"
     return slot, status, text, d.get("timings") or {}, round(t, 1), round(time.time(), 1)
 
 def slots():

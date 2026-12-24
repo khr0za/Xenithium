@@ -83,7 +83,7 @@ constexpr auto kAcceptRetry = std::chrono::milliseconds(100);
 // How long a connection closed after an answer keeps reading what its client still sends, so the client gets to read
 // the answer before the socket goes (linger_close).
 constexpr auto kLinger = std::chrono::seconds(2);
-// A request body's limit on a server without media input. The default 64 MiB is for inline images and video; text
+// A request body's limit on a server without media input. The default 256 MiB is for inline images and video; text
 // alone fills a 262144-token context in about 1 MiB (2.4 MiB as JSON \u escapes of CJK), so 16 MiB leaves room for
 // long tool lists and token-id prompts.
 constexpr size_t kTextOnlyBodyBytes = size_t{16} << 20;
@@ -537,6 +537,7 @@ struct Server::Impl final : core::EventSink {
     int64_t drafted_tokens = 0, accepted_tokens = 0;
     const char* finish = "stop";
     text::Detokenizer detok;
+    bool marks = false;  // the parser takes its markup as tokens (OutputParser::by_tokens)
     text::StopMatcher stop;
     std::unique_ptr<text::OutputParser> parser;
     // Accumulators.
@@ -704,7 +705,12 @@ struct Server::Impl final : core::EventSink {
     // special in Qwen4's vocabulary; Inkling 2's, Muse Glimmer's and NemoChonk's reply parts (their parsers split reasoning from content on them)
     for (const char* m : {"<think>", "</think>", "<tool_call>", "</tool_call>", "<|message_model|>", "<|content_thinking|>", "<|content_text|>",
                           "<|end_message|>", "<|start|>", "<|message|>", "<|eom|>", "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "[CALL_ID]"})
-      if (const int32_t id = tok.token_id(m); id >= 0 && tok.is_special(id)) parser_markup.push_back(id);
+      if (const int32_t id = tok.token_id(m); id >= 0) {
+        if (tok.is_special(id)) parser_markup.push_back(id);
+        if (tok.encode(m) == std::vector<int32_t>{id}) mark_ids.push_back(id), marks.emplace_back(m);  // (special or not: NemoChonk's [THINK])
+      }
+    for (const int32_t id : tok.added_ids()) added_ids.insert(id);
+    tool_call = tok.token_id("[TOOL_CALLS]"), tool_args = tok.token_id("[ARGS]");
     im_start = tok.token_id("<|im_start|>");
     if (im_start < 0) im_start = tok.token_id("<|assistant|>");  // role-marker templates (flint): the generation prompt's header
   }
@@ -714,25 +720,47 @@ struct Server::Impl final : core::EventSink {
   std::shared_ptr<const text::ConstraintVocab> cvocab;
   std::unordered_map<std::string, std::shared_ptr<const core::ConstraintSpec>> specs;
   int32_t think_end = -1, think_begin = -1;
+  int32_t tool_call = -1, tool_args = -1;  // [TOOL_CALLS]name[ARGS]{json}: the arguments follow the tool's schema
+  std::unordered_set<int32_t> added_ids;  // the special and added tokens
+  std::vector<int32_t> mark_ids;       // the markup's tokens and their text, for a parser that takes them as such
+  std::vector<std::string> marks;      // (OutputParser::by_tokens)
   std::vector<int32_t> parser_markup;  // special tokens a chat output parser reads as text (Detokenizer::keep_special)
   int32_t im_start = -1;  // a chat prompt's last message header (<|im_start|>, flint: <|assistant|>) = the prefix cache's mark
   core::Histogram prepare_hist;  // loop thread only
 
   std::mutex spec_mu;  // cvocab and specs: the prepare threads share them
   core::PrefixAnchorCache prefix_anchors;  // byte-level BPE respelling for stable prefix-cache hits
-  std::shared_ptr<const core::ConstraintSpec> constraint_for(const Value& schema, bool raw, int32_t start_after, std::string& err) {
+  std::shared_ptr<const core::ConstraintSpec> constraint_for(const Value& schema, bool raw, int32_t start_after, std::string& err, bool any_order = false, int32_t opener = -1) {
     std::lock_guard<std::mutex> lk(spec_mu);
     if (!cvocab) {
       const int64_t v = cfg.vocab > 0 ? cfg.vocab : tok.vocab_size();
       cvocab = text::ConstraintVocab::build(tok, v, cfg.eos_ids);
     }
-    std::string key = (raw ? "c" : "s") + std::to_string(start_after) + ":" + json::dump(schema);
+    std::string key = (raw ? "c" : any_order ? "a" : "s") + std::to_string(start_after) + (opener < 0 ? ":" : "o:") + json::dump(schema);
     if (const auto it = specs.find(key); it != specs.end()) return it->second;
-    auto spec = text::compile_json_constraint(schema, raw, cvocab, start_after, err);
+    auto spec = text::compile_json_constraint(schema, raw, cvocab, start_after, err, any_order, opener);
     if (!spec) return nullptr;
     if (specs.size() >= 64) specs.clear();
     specs.emplace(std::move(key), spec);
     return spec;
+  }
+
+  // The constraint of a chat with tools (tool_calls_constraint). A schema that the grammar cannot express: any JSON object.
+  std::shared_ptr<const core::ConstraintSpec> tool_constraint(const Value& tools) {
+    std::string err;
+    Value object = Value::object();
+    object.set("type", Value::string("object"));
+    const auto any = constraint_for(object, false, -1, err);
+    text::ToolArgs specs_of;
+    for (const Value& t : tools.arr) {
+      const Value* f = t.get_object("function");
+      const std::string* name = f ? f->get_string("name") : nullptr;
+      const Value* params = f ? f->get_object("parameters") : nullptr;
+      if (!name || !params) continue;
+      auto spec = constraint_for(*params, false, -1, err, true);
+      specs_of.emplace(*name, spec ? std::move(spec) : any);
+    }
+    return text::tool_calls_constraint(std::move(specs_of), any, cvocab, tool_call, tool_args);
   }
 
   ~Impl() override {
@@ -1431,7 +1459,7 @@ struct Server::Impl final : core::EventSink {
   }
 
   // The answer to a request that its head alone refuses, before its body is read; nullopt = read on. A keyless
-  // request while keys are required: its body could be 64 MiB the server has no use for. A wrong token, or an address
+  // request while keys are required: its body could be 256 MiB the server has no use for. A wrong token, or an address
   // waiting out its wrong tokens: the same.
   std::optional<ApiError> refused_from_head(Conn& c, const http::Request& req) {
     c.bearer_judged = true;
@@ -2390,7 +2418,8 @@ struct Server::Impl final : core::EventSink {
       // parts (their own placeholder token, their own order)
       std::vector<const std::string*> image_urls, video_urls;
       if (messages->is_array())
-        for (const Value& msg : messages->arr) {
+        for (const size_t at : text::prompt_order(*messages)) {
+          const Value& msg = messages->arr[at];
           const Value* content = msg.is_object() ? msg.get("content") : nullptr;
           if (!content || !content->is_array()) continue;
           for (const Value& part : content->arr) {
@@ -2414,7 +2443,7 @@ struct Server::Impl final : core::EventSink {
       std::string terr;
       if (!chat_fmt->render_segments(*messages, tools, opt, segments, terr)) return send_error({400, terr});
       prompt.clear();
-      std::string rendered;  // the whole prompt text (the placeholder-literal path below)
+      std::string rendered;  // the whole prompt text (the quoted-token path below)
       bool data_segments = false;  // message data tokenized without special tokens (Qwen4): a quoted placeholder is text already
       for (const auto& seg : segments) {  // scaffolding with special tokens, message data as plain text (Qwen4)
         const auto ids = text::encode_segment(tok, seg);
@@ -2422,7 +2451,18 @@ struct Server::Impl final : core::EventSink {
         rendered += seg.text;
         data_segments |= !seg.special;
       }
-      if (image_urls.empty() && video_urls.empty() && !data_segments && prompt.size() >= 64) {
+      bool quoted = false;  // the request's text holds a special token's letters: they are text (a web page cannot forge a turn or a call)
+      if (!data_segments) {
+        std::vector<int32_t> ids;
+        for (const int32_t t : prompt)
+          if (added_ids.contains(t) && std::find(ids.begin(), ids.end(), t) == ids.end()) ids.push_back(t);
+        if (auto as_text = encode_quoted_tokens_as_text({.format = *chat_fmt, .messages = *messages, .tools = tools, .options = opt}, rendered, tok, ids)) {
+          prompt = std::move(*as_text);
+          quoted = true;
+        }
+      }
+      // (a prompt with quoted tokens has its own spelling of that text: it neither takes nor gives an anchor)
+      if (image_urls.empty() && video_urls.empty() && !data_segments && !quoted && prompt.size() >= 64) {
         core::PrefixAnchorCodec codec;
         codec.decode_piece = [&](int32_t id, std::string& out) { tok.decode_piece(id, out, false); };
         codec.encode = [&](std::string_view sv) { return tok.encode(sv); };
@@ -2463,6 +2503,15 @@ struct Server::Impl final : core::EventSink {
           if (std::chrono::steady_clock::now() >= media_deadline) return out_of_time("image " + std::to_string(k + 1));
           std::string bytes, ierr;
           util::ImageHostMs host;
+          server::MediaHook::Tokens t;
+          const std::string& url = *image_urls[k];
+          std::optional<util::Sha256::Digest> url_hash;
+          if (url.starts_with("data:")) url_hash = util::sha256_by_mib({reinterpret_cast<const uint8_t*>(url.data()), url.size()});
+          if (url_hash && cfg.media->known_image(*url_hash, t)) {
+            if (past_context(t.count)) return context_refusal("image " + std::to_string(k + 1));
+            imgs.push_back(std::move(t));
+            continue;
+          }
           const auto fetch_t0 = std::chrono::steady_clock::now();
           if (!util::load_media_url(*image_urls[k], cfg.fetch, fetch_budget, bytes, ierr)) return send_error({400, "image " + std::to_string(k + 1) + ": " + ierr, "BadRequestError", "messages"});
           const auto decode_t0 = std::chrono::steady_clock::now();
@@ -2471,10 +2520,10 @@ struct Server::Impl final : core::EventSink {
             return send_error({400, "image " + std::to_string(k + 1) + ": " + ierr, "BadRequestError", "messages"});
           host.fetch_ms = std::chrono::duration<double, std::milli>(decode_t0 - fetch_t0).count();
           host.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - decode_t0).count();
-          server::MediaHook::Tokens t;
           int status = 400;
           if (!cfg.media->add_image(im, host, t, status, ierr))
             return send_error({status, "image " + std::to_string(k + 1) + ": " + ierr, status == 503 ? "ServiceUnavailableError" : "BadRequestError", "messages"});
+          if (url_hash) cfg.media->remember_image(*url_hash, t);
           if (past_context(t.count)) return context_refusal("image " + std::to_string(k + 1));
           imgs.push_back(std::move(t));
         }
@@ -2510,26 +2559,22 @@ struct Server::Impl final : core::EventSink {
           for (int32_t t : prompt) n.first += t == pad, n.second += vpad >= 0 && t == vpad;
           return n;
         };
-        auto [found, vfound] = count_placeholders();
-        // the text quotes a placeholder: read those as text. A segment-wise format (Qwen4) never parses special tokens in
-        // message data, so its extra placeholders are the template's own and the request is refused as it stands.
-        if ((found > imgs.size() || vfound > vids.size()) && !data_segments) {
-          const int32_t placeholder_ids[] = {pad, vpad};
-          if (auto as_text = encode_placeholder_literals_as_text({.format = *chat_fmt, .messages = *messages, .tools = tools, .options = opt},
-                                                                 rendered, tok, placeholder_ids)) {
-            prompt = std::move(*as_text);
-            std::tie(found, vfound) = count_placeholders();
-          }
-        }
+        const auto [found, vfound] = count_placeholders();
         if (found != imgs.size() || vfound != vids.size())
           return send_error({400, "the rendered prompt has " + std::to_string(found) + " image and " + std::to_string(vfound) + " video placeholders for " +
                                       std::to_string(imgs.size()) + " images and " + std::to_string(vids.size()) + " videos",
                              "BadRequestError", "messages"});
         std::vector<int32_t> expanded;
+        const auto marks = cfg.media->image_marks();
+        const auto put_mark = [&](std::string_view mark) {
+          if (!mark.empty()) expanded.push_back(tok.token_id(mark));
+        };
         size_t k = 0, j = 0;
         for (int32_t t : prompt) {
           if (t == pad) {
+            put_mark(marks.first);
             for (int i = 0; i < imgs[k].count; ++i) expanded.push_back(static_cast<int32_t>(imgs[k].base + i));
+            put_mark(marks.second);
             p.media.push_back(std::move(imgs[k].lease));
             ++k;
           } else if (vpad >= 0 && t == vpad) {
@@ -2649,6 +2694,7 @@ struct Server::Impl final : core::EventSink {
           sp.prefix_mark = static_cast<int32_t>(i);
           break;
         }
+    if (chat && im_start < 0 && chat_fmt->opens_thinking()) sp.prefix_mark = static_cast<int32_t>(prompt.size());  // no such header: all of it stays
     if (!anchor_text.empty() && prompt.size() >= 64 && p.media.empty())
       prefix_anchors.record(anchor_text, prompt, sp.prefix_mark > 0 ? static_cast<size_t>(sp.prefix_mark) : prompt.size());
     if (!read_steering(r, prompt, chat, sp.steer, err)) return send_error(err);
@@ -2656,9 +2702,12 @@ struct Server::Impl final : core::EventSink {
     if (constrained) {  // a thinking chat is constrained after its reasoning ends (</think>)
       std::string cerr;
       const Value& s = raw_choice ? *constraint_schema.get("enum") : constraint_schema;
-      sp.constraint = constraint_for(s, raw_choice, chat && thinking ? think_end : -1, cerr);
+      const bool opens = chat && !thinking && think_begin >= 0 && think_end >= 0 && chat_fmt->opens_thinking();
+      sp.constraint = constraint_for(s, raw_choice, chat && (thinking || opens) ? think_end : -1, cerr, false, opens ? think_begin : -1);
       if (!sp.constraint)
         return send_error({400, "structured output: " + cerr, "BadRequestError", raw_choice ? "guided_choice" : "response_format"});
+    } else if (tools_on && !no_tool_parse && tool_call >= 0 && tool_args >= 0) {
+      sp.constraint = tool_constraint(tools_val);
     }
     bool& echo = p.echo;
     bool& token_ids = p.token_ids;
@@ -2788,6 +2837,7 @@ struct Server::Impl final : core::EventSink {
         ch->parser = forced ? chat_fmt->parser(thinking, nullptr)
                      : no_tool_parse ? chat_fmt->parser_no_tool_calls(thinking)
                                      : chat_fmt->parser(thinking, tools_on ? &gp->tools : nullptr);
+        ch->marks = ch->parser->by_tokens(marks);
         ch->detok.keep_special(parser_markup);  // the parser reads the markup as text
       }
       ch->echo_text = p.prompt_text;
@@ -3386,20 +3436,44 @@ struct Server::Impl final : core::EventSink {
         else add_completion_lp(ch, ev.tokens[i], &ev.logprobs[static_cast<size_t>(i)]);
       }
 
-    std::string piece;
-    for (int i = 0; i < ev.n - (ev.stop_token ? 1 : 0); ++i) ch.detok.push(ev.tokens[i]);
-    if (final_event) ch.detok.flush(piece);
-    else ch.detok.take(piece);
-
-    std::string out_text;
-    const bool stopped = ch.stop.feed(piece, out_text);
-    if (final_event && !stopped) ch.stop.flush(out_text);
+    std::string piece, out_text;
+    std::vector<text::Delta> deltas;
+    bool stopped = false;
+    for (int i = 0; i < ev.n - (ev.stop_token ? 1 : 0) && !stopped; ++i) {
+      const int32_t t = ev.tokens[i];
+      const auto at = ch.marks ? std::find(mark_ids.begin(), mark_ids.end(), t) : mark_ids.end();
+      if (at == mark_ids.end()) {
+        ch.detok.push(t);
+        continue;
+      }
+      ch.detok.flush(piece);  // the text before the mark, then the mark
+      stopped = ch.stop.feed(piece, out_text);
+      if (stopped) break;
+      ch.stop.flush(out_text);
+      ch.parser->feed(out_text, deltas);
+      if (g.tool_parse_log) ch.raw += out_text;
+      piece.clear();
+      out_text.clear();
+      const std::string& mark = marks[static_cast<size_t>(at - mark_ids.begin())];
+      std::string held;
+      stopped = ch.stop.feed(mark, held);  // a stop string can be a mark
+      if (stopped) break;
+      ch.stop.flush(held);
+      ch.parser->mark(mark, deltas);
+      if (g.tool_parse_log) ch.raw += mark;
+    }
+    if (!stopped) {
+      if (final_event) ch.detok.flush(piece);
+      else ch.detok.take(piece);
+      stopped = ch.stop.feed(piece, out_text);
+      if (final_event && !stopped) ch.stop.flush(out_text);
+    }
     const bool finishing = final_event || stopped;
 
-    std::vector<text::Delta> deltas;
     if (ch.parser) {
       if (g.tool_parse_log) ch.raw += out_text;
       ch.parser->feed(out_text, deltas);
+      if (finishing && !stopped && ev.finish == core::Finish::length) ch.parser->cut();
       if (finishing) ch.parser->finish(deltas);
     }
     if (g.forced) {  // the content is the call(s): collected, never sent as content

@@ -87,7 +87,9 @@ std::string_view prefill_moe_of(const serve::Options &o, const Config &c, const 
 bool prefill_moe_a8_of(const serve::Options &o, const Config &c, const util::CardSpans &expert_spans) {
   const bool w8a8 = o.w8_expert_act == "int8";
   if (w8a8 && !c.int8_experts())
-    throw serve::OptionError(backend_rule(BackendRule::experts), "--w8-expert-act int8 needs int8 experts (blueshift-bake rtn --bits 8); this checkpoint has none");
+    throw serve::OptionError(backend_rule(BackendRule::experts),
+                             "--w8-expert-act int8 needs int8 experts with one scale per output row (w8r1: blueshift-bake rtn --bits 8 without --group); "
+                             "this checkpoint has none");
   if (!c.int8_experts()) return prefill_moe_of(o, c, expert_spans) == "w4a8";
   if (o.prefill_moe == "w4a8")
     throw serve::OptionError(backend_rule(BackendRule::experts),
@@ -201,19 +203,23 @@ ModelOptions model_options_at(const serve::Options &o, const model::ModelConfig 
   mo.prefill_moe_a8 = prefill_moe_a8_of(o, Config::parse(cfg), mo.expert_spans);
   mo.prefill_moe_bias = o.prefill_moe == "w4a16-fast";
   mo.dense_bytes = o.dense_bytes;
+  mo.dense_group32 = o.dense_bytes == 1 && o.dense_scales == "group32";
   for (std::stringstream parts(o.bf16_tensors); parts.good();)
     if (std::string part; std::getline(parts, part, ',') && !part.empty()) {
-      if (part.find("shared") != std::string::npos) throw std::invalid_argument("qwen38: --bf16-tensors " + part + " (the shared expert is int8 only)");
+      if (part.find("shared") != std::string::npos && !Config::parse(cfg).w8_experts())
+        throw std::invalid_argument("qwen38: --bf16-tensors " + part + " (beside int4 experts the shared expert is int8 only)");
       mo.bf16_tensors.push_back(part);
     }
+  // The default's one activation scale per row is for the int8 rows: beside a scale per 32 weights it becomes one per 128 k.
+  const bool a8_default = mo.dense_group32 && !setting_named("XEN_PREFILL_DENSE", "--prefill-dense");
   mo.prefill_dense_a8 = o.prefill_dense == "w8a8" || o.prefill_dense == "w8a8-row";
-  mo.prefill_dense_a8_row = o.prefill_dense == "w8a8-row";
+  mo.prefill_dense_a8_row = o.prefill_dense == "w8a8-row" && !a8_default;
   mo.prefill_wire_bf16 = o.prefill_wire == "bf16";  // auto = fp32 (a numerics change: opt-in)
   // --wire: Qwen4 only (settings.cpp), bf16 by default as qwen35. Flash-Next keeps its fp32 decode sums
   mo.decode_wire_bf16 = o.wire == "bf16" && Config::parse(cfg).family == Config::Family::qwen4;
   // --prefill-gemm onednn = the int8 trunk's prefill calls of >= kDenseOneDnnRows rows on oneDNN (same bits), only with
   // prefill chunks of >= 2 x kDenseOneDnnRows rows (below, the per-call repack outweighs it)
-  mo.prefill_dense_onednn = o.prefill_gemm == "onednn" && mo.prefill_chunk >= 2 * kDenseOneDnnRows ? kDenseOneDnnRows : 0;
+  mo.prefill_dense_onednn = o.prefill_gemm == "onednn" && !mo.dense_group32 && mo.prefill_chunk >= 2 * kDenseOneDnnRows ? kDenseOneDnnRows : 0;
   mo.decode_moe_a8 = o.decode_moe == "auto" ? -1 : o.decode_moe == "w4a8" ? 1 : 0;
   mo.prefill_cold_stage = o.prefill_cold_stage;
   mo.prefill_fetch = o.prefill_fetch;
@@ -559,6 +565,9 @@ class Backend final : public serve::Backend {
                    static_cast<long long>(ls.hot_asked), static_cast<long long>(ls.hot[0]), o_.reserve_gib);
     if (o_.dense_bytes == 2)
       std::fprintf(stderr, "server: dense trunk and lm_head in bf16 (--dense-bytes 2)\n");
+    if (mo.dense_group32)
+      std::fprintf(stderr, "server: dense trunk and lm_head in int8 with a scale per 32 weights, hyper-connections in bf16 (--dense-scales group32); prompt activations %s\n",
+                   !mo.prefill_dense_a8 ? "bf16" : mo.prefill_dense_a8_row ? "int8 per row" : "int8 per 128 columns");
     if (ls.bf16_overrides > 0)
       std::fprintf(stderr, "server: %d trunk matrices in bf16 (--bf16-tensors %s)\n", ls.bf16_overrides, o_.bf16_tensors.c_str());
     if (ls.onednn_gib > 0)
@@ -581,10 +590,11 @@ class Backend final : public serve::Backend {
     if (m.has_dflash())  // --drafter-feature
       std::fprintf(stderr, "server: the DFlash drafter reads the target's %s (--drafter-feature %s)\n",
                    o_.drafter_feature == "attention-input" ? "attention inputs (the HC mix)" : "streams' mean", o_.drafter_feature.c_str());
-    const std::string_view pf_moe = m.config().fp8_experts()    ? "w8a16 (FP8 experts)"
-                                    : !m.config().int8_experts() ? prefill_moe_of(o_, m.config(), mo.expert_spans)
-                                    : o_.w8_expert_act == "int8" ? "w8a8 (int8 experts, --w8-expert-act int8)"
-                                                                 : "w8a16 (int8 experts)";
+    const std::string_view pf_moe = m.config().fp8_experts()       ? "w8a16 (FP8 experts)"
+                                    : m.config().int8g32_experts() ? "w8a16 (int8 experts, a scale per 32 inputs)"
+                                    : !m.config().int8_experts()   ? prefill_moe_of(o_, m.config(), mo.expert_spans)
+                                    : o_.w8_expert_act == "int8"   ? "w8a8 (int8 experts, --w8-expert-act int8)"
+                                                                   : "w8a16 (int8 experts)";
     std::fprintf(stderr, "server: prompt reads run the experts %.*s (--prefill-moe %s)\n", static_cast<int>(pf_moe.size()), pf_moe.data(),
                  o_.prefill_moe.c_str());
     std::fprintf(stderr, "server: prompt attention on %s, %d rows per launch (--qsa-prefill %s)\n",

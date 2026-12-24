@@ -1487,6 +1487,7 @@ std::optional<Model::PfGraphKey> Model::pf_graph_key(int count) const {
   const bool diagnostic = profiling_ || pf_trace_ || calib_cap_ || calib_hook_ || pf_prof_env() != nullptr;
   if (!opt_.prefill_graphs || diagnostic || R.m >= kPfGraphMaxRows || !R.lanes.empty() || R.fetch || !ms_.shape.tp) return std::nullopt;
   if (R.segs.size() > 1) return std::nullopt;  // (a call for several slots: its segments' rows are not in the key)
+  if (R.mr_rows) return std::nullopt;  // (a call with image rows ropes from its own rows, a text call from the table)
   const k::HcState &st = R.cs[0];
   return PfGraphKey{.rows = R.m,
                     .layer0 = R.l,

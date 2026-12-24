@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "xenithium/arch/common/vision.hpp"
 #include "xenithium/arch/qwen38/model.hpp"
 #include "xenithium/core/batch_engine.hpp"
 
@@ -21,6 +22,11 @@ class StepModelAdapter final : public core::StepModel {
   int slots() const override { return m_.slots(); }
   int64_t capacity() const override { return m_.capacity(); }
   int64_t vocab() const override { return m_.config().vocab; }
+  bool content_ids(const int32_t *tokens, int64_t n, int32_t *out) const override {
+    if (!m_.vision()) return false;
+    m_.vision()->content_ids(tokens, static_cast<int>(n), out);
+    return true;
+  }
   int max_rows() const override { return step_rows_; }
   // With 32-row steps (XEN_STEP_ROWS 32) a step of fewer than kRows32From sequences keeps the 16-row budget: its drafts
   // per sequence and layouts are the 16-row step's, so it runs the 16-row shape. With 64-row steps (XEN_STEP_ROWS 64,

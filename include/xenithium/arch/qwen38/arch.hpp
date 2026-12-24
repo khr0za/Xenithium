@@ -75,10 +75,13 @@ struct Config {
   //         the MTP layer's too, as I8 [out][in] + F32 weight_scale [out] (value = code x scale, one scale per output
   //         row, scale = max|row| / 127; kernels/moe/i8_experts.hpp), the trunk BF16; the int8 kernels
   //         (kernels/moe/moe_i8.hpp) serve it under FP8's limits, on W8A16 or (prompt reads, opt-in) W8A8.
+  //   int8g32  quantization_config.quant_method "xenithium-int8-group" (blueshift-bake rtn --bits 8 --group 32): int8's codes
+  //         with BF16 weight_scale [out][in / 32], one scale per 32 consecutive inputs of a row (kernels/moe/i8g32_experts.hpp);
+  //         FP8's limits, W8A16 only.
   //   bf16  no quantization_config: fused BF16 experts, the bake's input (validate() checks the fused tensors).
-  enum class ExpertFormat : uint8_t { int4, fp8, bf16, int8 };
+  enum class ExpertFormat : uint8_t { int4, fp8, bf16, int8, int8g32 };
   ExpertFormat experts_format = ExpertFormat::int4;
-  int w_bits = 0, w_group = 0;  // int4: 4 / 128; fp8 and int8: 8 / 128 (the kernels' block; the group checks hold for all)
+  int w_bits = 0, w_group = 0;  // int4: 4 / 128; the 8-bit formats: 8 / 128 (the kernels' block; the group checks hold for all)
   bool w_sym = false;
   std::string w_packing;
   // quantization_config.act_bits: 8 = the experts were tuned for int8 activations (the AutoRound W4A8
@@ -87,7 +90,8 @@ struct Config {
   bool w_rotate = false;  // quantization_config.xenithium_rotation == "hadamard-x128-h64"
   bool fp8_experts() const { return experts_format == ExpertFormat::fp8; }
   bool int8_experts() const { return experts_format == ExpertFormat::int8; }
-  bool w8_experts() const { return fp8_experts() || int8_experts(); }  // an 8-bit format: per-card TP blobs, its own kernels
+  bool int8g32_experts() const { return experts_format == ExpertFormat::int8g32; }
+  bool w8_experts() const { return fp8_experts() || int8_experts() || int8g32_experts(); }  // an 8-bit format: per-card TP blobs, its own kernels
 
   int64_t bos = -1;
   std::vector<int64_t> eos;

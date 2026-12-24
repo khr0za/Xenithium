@@ -37,7 +37,7 @@ int failures = 0;
     }                                                             \
   } while (0)
 
-constexpr int kVocab = 50000, kCards = 2, kRowBytes = 8;
+constexpr int kVocab = 50000, kCards = 2, kRowBytes = 8, kImageTokens = 200;
 uint64_t mix(uint64_t h, uint64_t v) {
   h = (h ^ v) * 0x9E3779B97F4A7C15ull;
   return h ^ (h >> 29);
@@ -74,13 +74,24 @@ struct FakeModel final : core::StepModel {
         pages(slots, static_cast<int>(capacity / 64), static_cast<int>(pool / 64), true), seq(static_cast<size_t>(slots)) {
     for (auto &k : kv) k.assign(static_cast<size_t>(pool), 0);
   }
+  // images: first id -> picture, kImageTokens ids each; the rows of an id follow from the picture
+  std::map<int32_t, int32_t> pictures;
+  int32_t name(int32_t t) const {
+    if (t < kVocab) return t;
+    const auto it = std::prev(pictures.upper_bound(t));
+    return -2 - it->second * kImageTokens - (t - it->first);
+  }
+  bool content_ids(const int32_t *t, int64_t n, int32_t *out) const override {
+    for (int64_t i = 0; i < n; ++i) out[i] = name(t[i]);
+    return true;
+  }
   uint64_t &row(int c, int slot, int64_t p) { return kv[c][static_cast<size_t>(pages.page(slot, static_cast<int>(p / 64))) * 64 + static_cast<size_t>(p % 64)]; }
   void feed(int slot, const int32_t *t, int n) {
     Seq &s = seq[static_cast<size_t>(slot)];
     if (pages.held_pages(slot) * 64 < s.pos + n) throw std::logic_error("fake model: rows without pages");
     for (int i = 0; i < n; ++i) {
-      for (int c = 0; c < kCards; ++c) row(c, slot, s.pos) = mix(mix(s.h, static_cast<uint64_t>(t[i])), static_cast<uint64_t>(c));
-      s.h = mix(s.h, static_cast<uint64_t>(t[i]) + 7);
+      for (int c = 0; c < kCards; ++c) row(c, slot, s.pos) = mix(mix(s.h, static_cast<uint64_t>(name(t[i]))), static_cast<uint64_t>(c));
+      s.h = mix(s.h, static_cast<uint64_t>(name(t[i])) + 7);
       ++s.pos;
     }
   }
@@ -303,6 +314,32 @@ struct Dir {
     return n;
   }
 };
+
+// Another process gives a picture other ids, and the ids that it had to another picture.
+void images_after_restart() {
+  Dir d;
+  const Setup s;
+  const auto prompt = [](int32_t first_id) {
+    std::vector<int32_t> p = text(21, 1500);
+    for (int32_t i = 0; i < kImageTokens; ++i) p.push_back(first_id + i);
+    const auto more = text(22, 3000);
+    p.insert(p.end(), more.begin(), more.end());
+    return p;
+  };
+  const int32_t x = kVocab + 5000, y = kVocab + 9000;
+  std::vector<int32_t> answer;
+  {
+    Server a(d.path, s);
+    a.model.pictures = {{x, 1}};
+    answer = a.ask("chat", prompt(x), 20).tokens;
+  }
+  Server b(d.path, s);
+  b.model.pictures = {{x, 2}, {y, 1}};
+  const auto same = b.ask("chat", prompt(y), 20);
+  CHECK(same.tokens == answer && same.source == core::CacheSource::disk && same.cached > 1500 + kImageTokens);
+  const auto other = b.ask("other", prompt(x), 20);
+  CHECK(other.tokens != answer && other.cached <= 1500);
+}
 
 void restart_continues(bool share) {
   Dir d;

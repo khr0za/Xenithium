@@ -63,6 +63,7 @@ xenithium_test(moe-cpu-host LIBS xenithium_pack)  # the decode MoE's CPU path (I
 xenithium_test(tp-blob LIBS xenithium_pack)  # a card's span of the expert columns: legality, scale rows, the int4 and FP8 per-card blobs tile the expert
 xenithium_test(w8g32-host LIBS xenithium_pack)  # int8 with one scale per 32 k: quantiser, packed layout, a cols split == the whole
 xenithium_test(moe-i8-host LIBS xenithium_pack)  # the signed int8 experts: quantiser, two-card blob and its size, W8A16 / W8A8 references; the 8-bit decode grid (rows 0-63), the W8A8 gate_up's items
+xenithium_test(moe-i8g32-host LIBS xenithium_pack)  # int8 experts with a scale per 32 k: two-card blob and its size, the references vs the dequantised product
 xenithium_test(qwen38-dense-bf16-host LIBS xenithium_model xenithium_pack)  # Qwen4-35B-A3B BF16 dense-trunk mode (--dense-bytes 2): plan, VRAM delta, pack parity, settings
 xenithium_test(track-b-parity-host LIBS xenithium_pack xenithium_util)  # Track B / B2 kernel optimizations host numerical parity and launch rules
 xenithium_test(cards LIBS xenithium_util)  # the Battlemage card table (B70 / B65 / B60 / B50), identification, XEN_EMU_CARD
@@ -135,6 +136,8 @@ target_include_directories(xenithium-test-dspark-host PRIVATE ${PROJECT_SOURCE_D
 xenithium_test(l0 GPU TIMEOUT 120 LIBS xenithium_rt)
 xenithium_test(kernels GPU LIBS xenithium_kernels)
 xenithium_test(nemochonk-kv-extents-host)  # KvExtents: random reservations, the moves applied to a model of the pool
+xenithium_test(nemochonk-kv-pins-host)  # KvPins: copies beside moves of the same pages
+xenithium_test(nemochonk-image-host LIBS xenithium_model)  # the image processor vs mistral-common
 xenithium_test(nemochonk-topk GPU LIBS xenithium_arch)
 xenithium_test(nemochonk-prefill GPU LIBS xenithium_arch)  # the prompt kernels vs the ones decode runs
 xenithium_test(w4kn GPU LIBS xenithium_kernels)  # onednn-refactor: the kn-layout decode GEMM vs w4a16_gemm_rows
@@ -210,6 +213,7 @@ xenithium_test(vision GPU TIMEOUT 900 LIBS xenithium_arch)  # the encoder kernel
 target_compile_definitions(xenithium-test-vision PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(vision-model GPU TIMEOUT 900 LIBS xenithium_arch xenithium_text)  # the 27B's M-RoPE (decode == prefill after images, snapshots)
 target_compile_definitions(xenithium-test-vision-model PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+xenithium_test(vision-rows GPU LIBS xenithium_gpu_engine)  # a model's image rows as files for scripts/vision_ref.py; skipped without arguments
 xenithium_test(autoround GPU LIBS xenithium_quant_gpu xenithium_quant)
 # The GGUF IQ expert store in host mode (no card is used; a SYCL target because xenithium_arch is): placement, card blobs
 # and resolve() vs the GGUF bytes. Needs the GLM-5.3-Flash GGUF (skips without it).

@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Gate for the vision tower on the cards: the encoder's own kernels bit-exact against their host
 // references (kernels/encoder/vit.hpp: position-grid sampling, 2-D rope), the attention kernels (bounded against a
 // double attention; the matrix-unit one exact on one-hot and uniform p, its query-row ranges, its refusals), then the
@@ -114,11 +115,52 @@ void kernel_cases(sycl::queue &q) {
       .wait();
   q.memcpy(qh.data(), dq, qh.size() * 2);
   q.memcpy(kvh.data(), dkv, kvh.size() * 2).wait();
+  const std::vector<uint16_t> unrotated = qkv;
   k::vit_rope_ref(n, heads, hd, cs.data(), sn.data(), qkv.data());
   bad = 0;
   for (size_t p = 0; p < static_cast<size_t>(n); ++p)
     for (size_t j = 0; j < 3 * qw; ++j) bad += qkv[p * 3 * qw + j] != (j < qw ? qh[p * qw + j] : kvh[p * 2 * qw + j - qw]);
   CHECK(bad == 0, "vit_rope: %zu of %zu words differ from the host reference", bad, qkv.size());
+  {  // from fp32 rows of the same values: the same words without a centre; with one, bf16(the rotated key - the centre)
+    std::vector<float> wide(unrotated.size()), centre(qw);
+    for (size_t i = 0; i < wide.size(); ++i) wide[i] = k::bf16_value(unrotated[i]);
+    auto *df = sycl::malloc_device<float>(wide.size(), q), *dm = sycl::malloc_device<float>(qw, q);
+    q.memcpy(df, wide.data(), wide.size() * 4).wait();
+    k::vit_key_centre(q, n, heads, hd, dc, ds, df, static_cast<int>(3 * qw), dm).wait();
+    q.memcpy(centre.data(), dm, qw * 4).wait();
+    for (const float *use : {static_cast<const float *>(nullptr), static_cast<const float *>(dm)}) {
+      k::vit_rope(q, n, heads, hd, dc, ds, df, static_cast<int>(3 * qw), use, {.data = reinterpret_cast<bf16 *>(dq), .row_words = static_cast<int>(qw)},
+                  {.data = reinterpret_cast<bf16 *>(dkv), .row_words = static_cast<int>(2 * qw)})
+          .wait();
+      q.memcpy(qh.data(), dq, qh.size() * 2);
+      q.memcpy(kvh.data(), dkv, kvh.size() * 2).wait();
+      std::vector<uint16_t> want(wide.size());
+      k::vit_rope_ref(n, heads, hd, cs.data(), sn.data(), wide.data(), use ? centre.data() : nullptr, want.data());
+      size_t off = 0;
+      double worst = 0;  // of the mean of all rotated keys, against the centre (n <= the rows it samples: the same rows)
+      for (size_t j = 0; j < 3 * qw; ++j) {
+        const size_t h = j / hd, i = j % hd, half = static_cast<size_t>(hd) / 2, at = i % half;
+        double sum = 0;
+        for (size_t t = 0; t < static_cast<size_t>(n); ++t) {
+          const float *row = wide.data() + t * 3 * qw + h * hd, c = cs[t * half + at], sine = sn[t * half + at];
+          sum += i < half ? row[i] * c - row[i + half] * sine : row[i] * c + row[i - half] * sine;
+          off += want[t * 3 * qw + j] != (j < qw ? qh[t * qw + j] : kvh[t * 2 * qw + j - qw]);
+        }
+        if (use && j >= qw && j < 2 * qw) worst = std::max(worst, std::abs(sum / n - centre[j - qw]));
+      }
+      CHECK(off == 0, "vit_rope from fp32 rows, %s: %zu words differ", use ? "centred keys" : "no centre", off);
+      CHECK(n > 128 || worst < 1e-4, "vit_key_centre is %.6f off the mean rotated key", worst);
+    }
+    std::vector<uint16_t> levels(256);
+    for (int v = 0; v < 256; ++v) levels[static_cast<size_t>(v)] = k::bf16_bits((static_cast<float>(v) - 127.5f) / 127.5f);
+    q.memcpy(dq, levels.data(), 512).wait();
+    k::vit_pixels(q, 256, reinterpret_cast<bf16 *>(dq)).wait();
+    q.memcpy(levels.data(), dq, 512).wait();
+    int lost = 0;
+    for (int v = 0; v < 256; ++v) lost += k::bf16_value(levels[static_cast<size_t>(v)]) != static_cast<float>(v);
+    CHECK(lost == 0, "vit_pixels: %d of 256 pixel values do not come back", lost);
+    sycl::free(df, q), sycl::free(dm, q);
+  }
   {  // vit_rope in place on one qkv buffer, at a head_dim whose 35 angles take the one-word items (its own generator:
      // the cases below keep their inputs)
     std::mt19937 rng1(1670);
@@ -197,6 +239,18 @@ void layer_norm_cases(sycl::queue &q) {
     for (size_t i = 0; i < words; ++i) bad += want[i] != got[i];
     CHECK(bad == 0, "vit_layer_norm %d x %d, %s: %zu of %zu words differ from the host reference", lc.rows, H, lc.form, bad, words);
     std::printf("  kernels: vit_layer_norm %d x %d, %s: %s\n", lc.rows, H, lc.form, bad ? "DIFFERS" : "bit-exact");
+    std::vector<float> wide(words);  // the same values as fp32 x: the same words
+    for (size_t i = 0; i < words; ++i) wide[i] = k::bf16_value(x[i]);
+    auto *df = sycl::malloc_device<float>(words + off, q);
+    q.memcpy(df + off, wide.data(), words * 4).wait();
+    k::vit_layer_norm(q, lc.rows, H, df + off, dg, db, 1e-6f, reinterpret_cast<bf16 *>(dy + off)).wait();
+    q.memcpy(got.data(), dy + off, words * 2).wait();
+    CHECK(got == want, "vit_layer_norm %d x %d, %s: fp32 x gives other words than bf16 x of the same values", lc.rows, H, lc.form);
+    k::vit_layer_norm(q, lc.rows, H, df + off, dg, db, 1e-6f, df + off).wait();
+    q.memcpy(wide.data(), df + off, words * 4).wait();
+    for (size_t i = 0; i < words; ++i) got[i] = k::bf16_bits(wide[i]);
+    CHECK(got == want, "vit_layer_norm %d x %d, %s: the fp32 output rounds to other words", lc.rows, H, lc.form);
+    sycl::free(df, q);
     for (void *p : {static_cast<void *>(dx), static_cast<void *>(dy), static_cast<void *>(dg), static_cast<void *>(db)}) sycl::free(p, q);
   }
 }
@@ -250,7 +304,7 @@ class AttnRunner {
     q_.memcpy(dout.get(), o.data(), o.size() * 2).wait();
     auto *out = reinterpret_cast<bf16 *>(dout.get());
     const auto attend = [&](k::VitRows<const bf16> qr, k::VitRows<const bf16> kvr) {
-      if (kernel == AttnKernel::sdpa) k::vit_attention(q_, seq, kAttnHeads, kAttnHd, qr, kvr, scale_, out).wait();
+      if (kernel == AttnKernel::sdpa) k::vit_attention(q_, seq, seq, kAttnHeads, kAttnHd, qr, kvr, scale_, out).wait();
       else k::vit_attention_xmx(q_, seq, kAttnHeads, kAttnHd, qr, kvr, out + static_cast<size_t>(row0) * kOutRowWords, row0, rows).wait();
     };
     constexpr int kQkvRow = static_cast<int>(kQkvRowWords), kQRow = static_cast<int>(kOutRowWords), kKvRow = 2 * kQRow;
@@ -473,7 +527,7 @@ constexpr LinearCase kLinearCases[] = {
 };
 
 // m rows of `sh` on random data: run to run the same, row 0 near a double reference (bias, activation, residual).
-void check_linear(sycl::queue &q, int m, const k::VitLinearShape &sh, std::mt19937 &rng) {
+void check_linear(sycl::queue &q, int m, const k::VitLinearShape &sh, std::mt19937 &rng, bool fp32_too) {
   std::normal_distribution<float> nd(0.f, 1.f);
   std::vector<uint16_t> a(static_cast<size_t>(m) * sh.k), w(static_cast<size_t>(sh.n) * sh.k), b(sh.n), r(static_cast<size_t>(m) * sh.n);
   for (auto &v : a) v = k::bf16_bits(nd(rng));
@@ -504,6 +558,20 @@ void check_linear(sycl::queue &q, int m, const k::VitLinearShape &sh, std::mt199
     const double g = k::bf16_value(o1[j]);
     num += (g - acc) * (g - acc), den += acc * acc;
   }
+  if (fp32_too) {  // the fp32 output rounds to the bf16 one (a sum near the middle of two bf16 values may go either way)
+    k::VitLinearShape wide = sh;
+    wide.fp32_out = true;
+    auto *fr = sycl::malloc_device<float>(r.size(), q), *fout = sycl::malloc_device<float>(r.size(), q);
+    std::vector<float> host(r.size());
+    for (size_t i = 0; i < r.size(); ++i) host[i] = k::bf16_value(r[i]);
+    q.memcpy(fr, host.data(), host.size() * 4).wait();
+    k::vit_linear(q, m, wide, reinterpret_cast<bf16 *>(da), reinterpret_cast<bf16 *>(dw), reinterpret_cast<bf16 *>(db), sh.residual ? fr : nullptr, fout).wait();
+    q.memcpy(host.data(), fout, host.size() * 4).wait();
+    size_t bad = 0;
+    for (size_t i = 0; i < r.size(); ++i) bad += k::bf16_bits(host[i]) != o1[i];
+    CHECK(bad * 1000 <= r.size(), "vit_linear %d x %d x %d: %zu of %zu fp32 outputs round to other words than the bf16 output", m, sh.n, sh.k, bad, r.size());
+    sycl::free(fr, q), sycl::free(fout, q);
+  }
   const bool det = o1 == o2;
   CHECK(det, "vit_linear %d x %d x %d: not deterministic run to run", m, sh.n, sh.k);
   CHECK(std::sqrt(num / den) < 0.01, "vit_linear %d x %d x %d: row 0 rel rms %.5f vs double", m, sh.n, sh.k, std::sqrt(num / den));
@@ -515,7 +583,7 @@ void check_linear(sycl::queue &q, int m, const k::VitLinearShape &sh, std::mt199
 void linear_cases(sycl::queue &q) {
   std::mt19937 rng(11);
   for (const int m0 : {308, 936, 4048})
-    for (const LinearCase &c : kLinearCases) check_linear(q, c.merger ? m0 / 4 : m0, c.shape, rng);
+    for (const LinearCase &c : kLinearCases) check_linear(q, c.merger ? m0 / 4 : m0, c.shape, rng, true);
   std::printf("  vit_linear: the tower's 7 shapes at 308 / 936 / 4048 patches checked (row 0 vs double, run to run)\n");
 }
 
@@ -532,7 +600,7 @@ void linear_prepare_cases(sycl::queue &q) {
   const k::VitBuildTotals before = k::vit_build_totals();
   std::mt19937 rng(12);
   for (const int m0 : kNewPatches)
-    for (const LinearCase &c : kLinearCases) check_linear(q, c.merger ? m0 / 4 : m0, c.shape, rng);
+    for (const LinearCase &c : kLinearCases) check_linear(q, c.merger ? m0 / 4 : m0, c.shape, rng, false);
   const k::VitBuildTotals after = k::vit_build_totals();
   const uint64_t builds = after.builds - before.builds;
   const double ms_per_build = (after.ms - before.ms) / static_cast<double>(std::max<uint64_t>(builds, 1));
@@ -836,10 +904,13 @@ void store_cases(const std::string &model_dir) {
   im.w = 160, im.h = 120;
   im.rgb.resize(static_cast<size_t>(im.w) * im.h * 3);
   for (size_t i = 0; i < im.rgb.size(); ++i) im.rgb[i] = static_cast<uint8_t>((i * 7) % 251);
-  m::VisionInput in;
   std::string err;
-  CHECK(m::preprocess(vc, im, static_cast<int64_t>(kMaxPatches) * vc.patch * vc.patch, in, err), "%s", err.c_str());
-  const auto lease = store.add(std::move(in), err);
+  const auto scaled = [&](const xenithium::util::Image &from) {
+    std::vector<xenithium::util::Image> out(1);
+    CHECK(store.tower().resize(from, static_cast<int64_t>(kMaxPatches) * vc.patch * vc.patch, out[0], err), "%s", err.c_str());
+    return out;
+  };
+  const auto lease = store.add(scaled(im), err);
   CHECK(lease != nullptr, "store add: %s", err.c_str());
   if (!lease) return;
   const int n = lease->tokens;
@@ -847,9 +918,7 @@ void store_cases(const std::string &model_dir) {
   for (int i = 0; i < n; ++i) toks[static_cast<size_t>(i)] = static_cast<int32_t>(lease->base + i);
   store.prepare(toks.data(), n, mapped.data());
   {  // the store's counters: one image added and encoded, its hash timed; the same content again is a hit
-    m::VisionInput again;
-    CHECK(m::preprocess(vc, im, static_cast<int64_t>(kMaxPatches) * vc.patch * vc.patch, again, err), "%s", err.c_str());
-    const auto lease2 = store.add(std::move(again), err, {.decode_ms = 2.5});
+    const auto lease2 = store.add(scaled(im), err, {.decode_ms = 2.5});
     const auto s = store.stats();
     CHECK(lease2 && lease2->base == lease->base, "the same image again gets the same ids");
     CHECK(s.images == 2 && s.hits == 1 && s.encoded == 1 && s.encode_ms > 0 && s.host.hash_ms > 0 && s.host.decode_ms == 2.5,
@@ -861,9 +930,7 @@ void store_cases(const std::string &model_dir) {
     auto other_image = [&](int shift) {
       xenithium::util::Image o = im;
       for (size_t i = 0; i < o.rgb.size(); ++i) o.rgb[i] = static_cast<uint8_t>((i * 7 + static_cast<size_t>(shift)) % 251);
-      m::VisionInput oin;
-      CHECK(m::preprocess(vc, o, static_cast<int64_t>(kMaxPatches) * vc.patch * vc.patch, oin, err), "%s", err.c_str());
-      return store.add(std::move(oin), err);
+      return store.add(scaled(o), err);
     };
     auto ids_of = [](const xenithium::arch::VisionStore::Lease &l) {
       std::vector<int32_t> ids(static_cast<size_t>(l.tokens));
@@ -888,6 +955,33 @@ void store_cases(const std::string &model_dir) {
     store.prepare(ids.data(), static_cast<int>(ids.size()), out.data());
     CHECK(store.stats().encoded == encoded0 + 2, "an image whose encode ahead was dropped is encoded by prepare() (%llu encodes)",
           static_cast<unsigned long long>(store.stats().encoded - encoded0));
+
+    // A chat with more images than the pool holds: every image keeps its ids, and one whose rows went to others is
+    // encoded again when a prompt call names it. The ids of its content do not depend on the ids that it got.
+    const xenithium::util::Sha256::Digest file{77}, other_file{78};
+    store.remember(file, ahead->base);
+    std::vector<std::shared_ptr<xenithium::arch::VisionStore::Lease>> many;
+    for (int i = 0; i * n <= 2 * kRows; ++i) many.push_back(other_image(10 + i));
+    const uint64_t encoded1 = store.stats().encoded;
+    for (const auto &l : many) {
+      CHECK(l != nullptr, "more images than the pool holds: %s", err.c_str());
+      if (!l) return;
+      ids = ids_of(*l), out.resize(ids.size());
+      store.prepare(ids.data(), static_cast<int>(ids.size()), out.data());
+    }
+    CHECK(store.stats().encoded == encoded1 + many.size() && store.stats().evicted > 0, "%zu images through a pool of %lld rows", many.size(), static_cast<long long>(kRows));
+    const auto same = store.find(file);
+    CHECK(same && same->base == ahead->base && !store.find(other_file), "an image is found by the hash of its file, with the ids that it had");
+    ids = ids_of(*ahead), out.resize(ids.size());
+    store.prepare(ids.data(), static_cast<int>(ids.size()), out.data());
+    CHECK(store.stats().encoded == encoded1 + many.size() + 1 && out[0] >= vocab, "an image without rows is encoded again");
+    std::vector<int32_t> c0(ids.size()), c1(ids.size());
+    store.content_ids(ids.data(), static_cast<int>(ids.size()), c0.data());
+    ids = ids_of(*dropped);
+    store.content_ids(ids.data(), static_cast<int>(ids.size()), c1.data());
+    CHECK(std::ranges::all_of(c0, [](int32_t v) { return v < -1; }) && c0 != c1 && c0[0] != c0[1], "content ids are negative and differ by image and place");
+    ids = ids_of(*lease);
+    store.prepare(ids.data(), n, mapped.data());
   }
 
   using hb = xenithium::kernels::head_bf16;
@@ -938,17 +1032,19 @@ void concurrent_cases(const std::string &model_dir) {
   }
   xenithium::Fabric fab(loader, ids, false);
   const int cards = static_cast<int>(fab.size());
-  constexpr int kSplitW = 1024, kSplitH = 512;  // 2,048 patches of 16 px: two cards at the default 1,024 patches per card
+  constexpr int kSplitW = 1024, kSplitH = 512;  // 2,048 patches of 16 px: two cards at 1,024 patches per card
   const int max_patches = kSplitW * kSplitH / (vc.patch * vc.patch);
   constexpr int kSplitAt = 2;  // the split image's place in the queue: small ones before and after it
   const int small_images = 2 * cards + 1;
+  std::vector<xenithium::util::Image> scaled(static_cast<size_t>(small_images) + 1);
   std::vector<m::VisionInput> ins;
   std::string err;
   for (int i = 0; i <= small_images; ++i) {
     const bool split = i == kSplitAt;
-    m::VisionInput in;
-    CHECK(m::preprocess(vc, split ? gradient_image(kSplitW, kSplitH, i) : gradient_image(256 + 64 * (i % 3), 192, i), int64_t{1} << 24, in, err), "%s", err.c_str());
-    ins.push_back(std::move(in));
+    auto &im = scaled[static_cast<size_t>(i)];
+    CHECK(m::resize_image(vc, split ? gradient_image(kSplitW, kSplitH, i) : gradient_image(256 + 64 * (i % 3), 192, i), int64_t{1} << 24, im, err), "%s", err.c_str());
+    ins.emplace_back();
+    m::patchify_image(vc, im, ins.back());
   }
   const auto K = ins.size();
   auto rows_bytes = [&](size_t i) { return static_cast<size_t>(ins[i].tokens(vc.merge)) * vc.out_hidden * 2; };
@@ -960,7 +1056,7 @@ void concurrent_cases(const std::string &model_dir) {
     fab.compute(c).memcpy(r.data(), p, bytes).wait();
     return r;
   };
-  xenithium::arch::VisionTower tower(fab, ck, vc, max_patches);
+  xenithium::arch::VisionTower tower(fab, ck, vc, max_patches, {.min_patches_per_card = 1024});
   CHECK(tower.cards_for(ins[kSplitAt].patches_n()) == 2 && tower.cards_for(ins[0].patches_n()) == 1, "the split image takes 2 cards (%d), a small one 1 (%d)",
         tower.cards_for(ins[kSplitAt].patches_n()), tower.cards_for(ins[0].patches_n()));
   std::vector<std::vector<uint16_t>> alone(K);
@@ -1006,12 +1102,11 @@ void concurrent_cases(const std::string &model_dir) {
   int64_t pool_rows = 0;
   for (const auto &in : ins) pool_rows += in.tokens(vc.merge);
   for (const bool ahead : {false, true}) {
-    xenithium::arch::VisionStore store(fab, std::make_unique<xenithium::arch::VisionTower>(fab, ck, vc, max_patches), vc, vocab, pool_rows);
+    xenithium::arch::VisionStore store(fab, std::make_unique<xenithium::arch::VisionTower>(fab, ck, vc, max_patches, xenithium::arch::VisionTowerOptions{.min_patches_per_card = 1024}), vc, vocab, pool_rows);
     std::vector<std::shared_ptr<xenithium::arch::VisionStore::Lease>> leases;
     std::vector<int32_t> prompt;
-    for (const auto &in : ins) {
-      m::VisionInput copy = in;
-      leases.push_back(store.add(std::move(copy), err));
+    for (const auto &im : scaled) {
+      leases.push_back(store.add({im}, err));
       CHECK(leases.back() != nullptr, "store add: %s", err.c_str());
       if (!leases.back()) return;
       for (int t = 0; t < leases.back()->tokens; ++t) prompt.push_back(static_cast<int32_t>(leases.back()->base + t));

@@ -2,6 +2,7 @@
 // Xenithium · Mistral 5 NemoChonk-Nano-95B-A7B-Preview multi-card model (TP=2).
 #include "xenithium/arch/nemochonk/model.hpp"
 #include "xenithium/arch/nemochonk/prefill_kernels.hpp"
+#include "xenithium/arch/nemochonk/vision.hpp"
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -252,12 +253,6 @@ struct Model::CardMem {
   int32_t *d_tokens = nullptr;
   int32_t *d_slots = nullptr;
   int32_t *d_kv_pages = nullptr;
-  struct KvBuf {
-    uint8_t *at;
-    size_t row_bytes;
-    bool mtp;
-  };
-  std::vector<KvBuf> kv_bufs;  // every KV buffer, [kv_pool_tokens] rows each
   uint8_t *kv_stage = nullptr;  // [kKvStage]: a move whose ranges overlap
   int64_t *d_positions = nullptr;
   bf16 *R = nullptr;               // [max_rows, 3, hidden]
@@ -370,8 +365,9 @@ struct Model::Graphs {
   std::map<std::tuple<int, int, int>, Entry> map;
   // Keyed by (n_segs, seg_rows, start_parity, sparse_bucket) for speculative verify_batch.
   std::map<std::tuple<int, int, int, int>, Entry> verify_map;
-  // Keyed by (n_segs, total_kept, max_depth, start_parity, sparse_bucket, use_noise) for accept_batch + chained MTP.
-  std::map<std::tuple<int, int, int, int, int, int>, Entry> accept_map;
+  // Keyed by (n_segs, seg_rows, total_kept, max_depth, start_parity, sparse_bucket, use_noise) for accept_batch + chained MTP. seg_rows is
+  // the stride of the state snapshots: without it a step after a shorter draft commits another sequence's state.
+  std::map<std::tuple<int, int, int, int, int, int, int>, Entry> accept_map;
   int dropped = 0;  // times that all of them went for room
 };
 
@@ -396,7 +392,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &model_dir
       mtp_opt_(opt.mtp && cfg_.has_mtp),
       mtp_depth_(std::clamp(opt.mtp_depth, 1, cfg_.mtp_depth)),
       hot_experts_opt_(opt.hot_experts),
-      reserve_gib_(opt.reserve_gib) {
+      reserve_gib_(opt.reserve_gib),
+      later_bytes_(opt.later_bytes),
+      store_(opt.store) {
   if (nc_ != 2 && nc_ != kMaxCards) throw std::runtime_error("nemochonk: needs two or four cards");
   for (int c = 0; c < nc_; ++c) card_[c] = std::make_unique<CardMem>();
 
@@ -505,6 +503,7 @@ void Model::prof_flush(const char *tag, int rows, int64_t pos, Clock::time_point
 }
 
 void Model::drain() {
+  if (side_copy_) side_copy_->close();
   fab_.drain();
   for (int c = 0; c < nc_; ++c)
     if (card_[c] && card_[c]->side) card_[c]->side->wait();
@@ -515,6 +514,7 @@ Model::~Model() {
   if (prof_) log_launches(nullptr);
   graphs_.reset();
   drain();
+  side_copy_.reset();
   cands_.reset();
   for (int c = 0; c < nc_; ++c) {
     if (card_[c]) {
@@ -692,7 +692,8 @@ void Model::load_weights(const l0::Loader &loader, const std::string &model_dir,
 
   // 1. Embeddings (host pinned)
   const size_t emb_bytes = static_cast<size_t>(cfg_.vocab) * H * sizeof(bf16);
-  embed_host_ = static_cast<bf16 *>(fab_.alloc_host(emb_bytes));
+  // and behind the table a row for each token of a prompt call and the one after it, for the images' cells (ImageStore::map)
+  embed_host_ = static_cast<bf16 *>(fab_.alloc_host(emb_bytes + static_cast<size_t>(chunk_ + 1) * H * sizeof(bf16)));
   fds.read_tensor(ck, "tok_embeddings.weight", embed_host_, emb_bytes);
 
   // 2. Final readout & norm & LM head
@@ -1039,7 +1040,7 @@ void Model::load_weights(const l0::Loader &loader, const std::string &model_dir,
   const size_t lazy_idx_bytes =
       (cap_ > cfg_.dsa_topk) ? (static_cast<size_t>(kIdxScoreBatch) * static_cast<size_t>(cap_) * sizeof(float)) : 0;
   const size_t reserve_bytes =
-      static_cast<size_t>(std::max(0.25, reserve_gib_) * 1073741824.0) + lazy_idx_bytes;
+      static_cast<size_t>(std::max(0.25, reserve_gib_) * 1073741824.0) + later_bytes_ + lazy_idx_bytes;
   alloc_kv(loader, static_cast<size_t>(total_experts) * per_exp_bytes + reserve_bytes);
   for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();
 
@@ -1482,6 +1483,7 @@ void Model::alloc_kv(const l0::Loader &loader, size_t expert_bytes) {
   }
   const int64_t pages = (tokens + KvExtents::kPage - 1) / KvExtents::kPage;
   kv_ = KvExtents(slots_, pages);
+  if (store_) side_copy_ = std::make_unique<SideCopy>(fab_), pins_ = std::make_unique<KvPins>(slots_);
   const size_t rows = static_cast<size_t>(pages * KvExtents::kPage);
   std::fprintf(stderr, "nemochonk: KV pool of %zu tokens (%.2f GiB per card), at most %lld for one request\n", rows,
                static_cast<double>(rows * row) / 1073741824.0, static_cast<long long>(cap_));
@@ -1490,7 +1492,7 @@ void Model::alloc_kv(const l0::Loader &loader, size_t expert_bytes) {
     cm.kv_stage = static_cast<uint8_t *>(cm.alloc(fab_, c, kKvStage));
     const auto buf = [&](size_t row_bytes, bool mtp) {
       auto *at = static_cast<uint8_t *>(cm.alloc(fab_, c, rows * row_bytes));
-      cm.kv_bufs.push_back({at, row_bytes, mtp});
+      kv_bufs_[static_cast<size_t>(c)].push_back({at, row_bytes, mtp});
       return at;
     };
     const auto layer = [&](bool mtp, auto &&i8, auto &&b16) {
@@ -1524,10 +1526,19 @@ bool Model::kv_reserve(int slot, int64_t tokens) {
   const auto moves = kv_.reserve(slot, (std::min(tokens, cap_) + KvExtents::kPage - 1) / KvExtents::kPage);
   if (!moves) return false;
   kv_moves_ += static_cast<int64_t>(moves->size());
-  for (const KvExtents::Move &m : *moves)
+  if (!pins_) return kv_move(*moves), true;
+  pins_->follow(kv_, *moves, [&] {
+    kv_move(*moves);
+    return side_copy_->fence();
+  });
+  return true;
+}
+
+void Model::kv_move(const std::vector<KvExtents::Move> &moves) {
+  for (const KvExtents::Move &m : moves)
     for (int c = 0; c < nc_; ++c) {
       auto &q = fab_.compute(static_cast<size_t>(c));  // in order: after the steps that wrote the rows, before the next one
-      for (const CardMem::KvBuf &b : card_[c]->kv_bufs) {
+      for (const KvBuf &b : kv_bufs_[static_cast<size_t>(c)]) {
         const size_t page = static_cast<size_t>(KvExtents::kPage) * b.row_bytes, bytes = static_cast<size_t>(m.pages) * page;
         const size_t gap = static_cast<size_t>(std::abs(m.to - m.from)) * page;
         uint8_t *src = b.at + static_cast<size_t>(m.from) * page, *dst = b.at + static_cast<size_t>(m.to) * page;
@@ -1540,7 +1551,6 @@ bool Model::kv_reserve(int slot, int64_t tokens) {
         }
       }
     }
-  return true;
 }
 
 // Each card's wires, once every card's buffers exist: a null peer inbox would fault the device.
@@ -2417,6 +2427,16 @@ void Model::prefill(int slot, const int32_t *tokens, int n, int32_t next_tok) {
   if (pos0 + n > kv_held_tokens(slot)) throw std::runtime_error("nemochonk: a prompt call past the slot's KV");
 
   const auto t0 = Clock::now();
+  std::vector<int32_t> mapped;
+  if (images_) {
+    std::vector<int32_t> ids(tokens, tokens + n);
+    if (next_tok >= 0) ids.push_back(next_tok);
+    mapped.resize(ids.size());
+    if (images_->map(ids.data(), static_cast<int>(ids.size()), mapped.data(), reinterpret_cast<uint16_t *>(embed_host_ + static_cast<size_t>(cfg_.vocab) * cfg_.hidden))) {
+      tokens = mapped.data();
+      if (next_tok >= 0) next_tok = mapped.back();
+    }
+  }
   if (mtp_loaded_ && mtp_needs_prev_[static_cast<size_t>(slot)]) {
     mtp_needs_prev_[static_cast<size_t>(slot)] = false;
     if (pos0 > 0) run_mtp_prefill_kv(slot, pos0 - 1, 1, tokens, /*from_last_h=*/true);
@@ -2923,7 +2943,7 @@ std::vector<std::vector<int32_t>> Model::accept_batch(const std::vector<AcceptSe
     namespace sx = sycl::ext::oneapi::experimental;
     if (!graphs_) graphs_ = std::make_unique<Graphs>();
     const int start_p = (wire_parity_ << 1) | rows_wire_parity_;
-    const auto key = std::make_tuple(n_segs, total_kept, max_depth, start_p, sparse_bucket, use_noise ? 1 : 0);
+    const auto key = std::make_tuple(n_segs, verify_seg_rows_, total_kept, max_depth, start_p, sparse_bucket, use_noise ? 1 : 0);
     auto it = graphs_->accept_map.find(key);
     if (it == graphs_->accept_map.end()) {
       graph_room();
@@ -3014,21 +3034,22 @@ std::vector<std::vector<int32_t>> Model::accept_batch(const std::vector<AcceptSe
   return out;
 }
 
+int Model::snap_slot() {
+  for (int i = 0; i < snap_cap_; ++i) {
+    SnapEntry &sn = snaps_[static_cast<size_t>(i)];
+    if (sn.used || sn.lease.use_count() > 1) continue;
+    for (int c = 0; c < nc_; ++c)
+      if (!sn.host_buf[c]) sn.host_buf[c] = static_cast<uint8_t *>(fab_.alloc_host(snap_card_bytes_));
+    return i;
+  }
+  return -1;
+}
+
 int Model::snap_save(int slot) {
   if (snap_cap_ <= 0 || slot < 0 || slot >= slots_ || pos_[static_cast<size_t>(slot)] <= 0) return -1;
-  int id = -1;
-  for (int i = 0; i < snap_cap_; ++i) {
-    if (!snaps_[static_cast<size_t>(i)].used) {
-      id = i;
-      break;
-    }
-  }
+  const int id = snap_slot();
   if (id < 0) return -1;
-
   auto &sn = snaps_[static_cast<size_t>(id)];
-  for (int c = 0; c < nc_; ++c) {
-    if (!sn.host_buf[c]) sn.host_buf[c] = static_cast<uint8_t *>(fab_.alloc_host(snap_card_bytes_));
-  }
 
   const int H = cfg_.hidden;
   const int local_gdp_heads = cfg_.gdp_qk_heads / nc_;
@@ -3100,7 +3121,7 @@ void Model::snap_fork(int dst, int src, int id) {
   const size_t m_toks = n_toks > 1 ? (n_toks - 1) : 0;
   if (kv_held_tokens(dst) < static_cast<int64_t>(n_toks)) throw std::logic_error("nemochonk: snap_fork without the KV of its rows");
   for (int c = 0; c < nc_; ++c)
-    for (const CardMem::KvBuf &b : card_[c]->kv_bufs)
+    for (const KvBuf &b : kv_bufs_[static_cast<size_t>(c)])
       if (const size_t rows = b.mtp ? m_toks : n_toks)
         fab_.compute(static_cast<size_t>(c)).memcpy(b.at + kv_base(dst) * b.row_bytes, b.at + kv_base(src) * b.row_bytes, rows * b.row_bytes);
   for (int c = 0; c < nc_; ++c) fab_.compute(static_cast<size_t>(c)).wait();

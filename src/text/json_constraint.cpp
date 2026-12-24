@@ -1,3 +1,4 @@
+// Changed by khr0za.
 #include "xenithium/text/json_constraint.hpp"
 
 #include <algorithm>
@@ -6,6 +7,7 @@
 #include <map>
 #include <mutex>
 #include <unordered_map>
+#include <utility>
 
 namespace xenithium::text {
 
@@ -33,6 +35,7 @@ struct Node {
   // object
   std::vector<Prop> props;
   int additional = -1;  // node of additional property values; -1 = none allowed
+  bool any_order = false;  // the properties in any order, each at most once (else in the schema's order)
   // array
   int items = -1;
   int64_t min_items = 0, max_items = -1;
@@ -48,7 +51,7 @@ bool is_ws(uint8_t b) { return b == ' ' || b == '\n' || b == '\t' || b == '\r'; 
 
 class Compiler {
  public:
-  explicit Compiler(const json::Value &root) : root_(root) {
+  explicit Compiler(const json::Value &root, bool any_order = false) : root_(root), any_order_(any_order) {
     // fixed nodes: 0 any, 1 any object, 2 any array, 3 any string, 4 any number, 5 true/false/null
     nodes_.resize(6);
     nodes_[1].k = K::object;
@@ -126,6 +129,7 @@ class Compiler {
 
  private:
   const json::Value &root_;
+  const bool any_order_;
   std::map<std::string, int> refs_;
 
   int fail(const std::string &m) {
@@ -162,6 +166,7 @@ class Compiler {
     Node n;
     if (type == "object") {
       n.k = K::object;
+      n.any_order = any_order_;
       const json::Value *props = s.get_object("properties");
       std::vector<std::string> req;
       if (const json::Value *r = s.get_array("required"))
@@ -247,7 +252,7 @@ struct Frame {
   uint16_t b = 0;  // obj: next property index (ordered); str: 1 = a key string of the object below
   uint16_t pad = 0;
   uint32_t pad2 = 0;  // no implicit padding: frames are compared and hashed as bytes
-  uint64_t m = 0;  // lit / key: candidate mask
+  uint64_t m = 0;  // lit / key: candidate mask; obj with any_order: the properties that it has
 };
 static_assert(sizeof(Frame) == 24, "Frame has no padding bytes");
 
@@ -346,18 +351,19 @@ struct Grammar {
     add(out, c);
   }
 
-  // Candidate properties for the next key: index >= next, none required skipped.
-  static uint64_t key_candidates(const Node &n, int next) {
+  // Candidate properties for the next key of object frame p: index >= next, none required skipped; any_order: all that it does not have.
+  static uint64_t key_candidates(const Node &n, const Frame &p) {
+    if (n.any_order) return (n.props.size() >= 64 ? ~0ull : (1ull << n.props.size()) - 1) & ~p.m;
     uint64_t m = 0;
-    for (size_t i = static_cast<size_t>(next); i < n.props.size(); ++i) {
+    for (size_t i = p.b; i < n.props.size(); ++i) {
       m |= 1ull << i;
       if (n.props[i].required) break;
     }
     return m;
   }
-  static bool required_left(const Node &n, int next) {
-    for (size_t i = static_cast<size_t>(next); i < n.props.size(); ++i)
-      if (n.props[i].required) return true;
+  static bool required_left(const Node &n, const Frame &p) {
+    for (size_t i = n.any_order ? 0 : p.b; i < n.props.size(); ++i)
+      if (n.props[i].required && !((n.any_order ? p.m : 0) >> i & 1)) return true;
     return false;
   }
 
@@ -365,7 +371,7 @@ struct Grammar {
   void start_key(Config c, std::vector<Config> &out) const {
     const Frame p = c.top();
     const Node &n = nodes[p.node];
-    const uint64_t cand = key_candidates(n, p.b);
+    const uint64_t cand = key_candidates(n, p);
     c.ws = 0;
     if (cand) {  // a declared property
       Config k = c;
@@ -433,7 +439,7 @@ struct Grammar {
               if (ws_ok(c)) add(out, c);
             } else if (b == '"') {
               start_key(c, out);
-            } else if (b == '}' && f.ph == O_OPEN && !required_left(n, f.b)) {
+            } else if (b == '}' && f.ph == O_OPEN && !required_left(n, f)) {
               complete(c, out);
             }
             return;
@@ -455,12 +461,12 @@ struct Grammar {
             if (is_ws(b)) {
               if (ws_ok(c)) add(out, c);
             } else if (b == ',') {
-              if (key_candidates(n, f.b) || n.additional >= 0) {
+              if (key_candidates(n, f) || n.additional >= 0) {
                 f.ph = O_COMMA;
                 c.ws = 0;
                 add(out, c);
               }
-            } else if (b == '}' && !required_left(n, f.b)) {
+            } else if (b == '}' && !required_left(n, f)) {
               complete(c, out);
             }
             return;
@@ -631,7 +637,8 @@ struct Grammar {
               Frame &p = c.top();
               p.ph = O_KEY_DONE;
               p.a = static_cast<uint16_t>(i);
-              p.b = static_cast<uint16_t>(i + 1);
+              if (n.any_order) p.m |= 1ull << i;
+              else p.b = static_cast<uint16_t>(i + 1);
               c.ws = 0;
               add(out, c);
               return;
@@ -772,7 +779,7 @@ class Spec;
 
 class Constraint final : public core::TokenConstraint {
  public:
-  Constraint(const Spec &s, int32_t start_after);
+  Constraint(const Spec &s, int32_t start_after, int32_t opener);
   const uint64_t *allowed() override;
   void accept(int32_t token) override;
   bool failed() const { return failed_; }
@@ -781,16 +788,20 @@ class Constraint final : public core::TokenConstraint {
 
  private:
   const Spec &s_;
+  const int32_t start_after_, opener_;
+  bool first_;  // the next token is the first one and may be opener_
   int32_t wait_;
   bool failed_ = false;
   std::vector<Config> set_;
   std::shared_ptr<const std::vector<uint64_t>> mask_;  // keeps the cached mask alive
+  std::vector<uint64_t> first_mask_;
 };
 
 class Spec final : public core::ConstraintSpec {
  public:
-  Spec(Grammar g, std::shared_ptr<const ConstraintVocab> v, int32_t start_after) : g_(std::move(g)), v_(std::move(v)), start_after_(start_after) {}
-  std::unique_ptr<core::TokenConstraint> start() const override { return std::make_unique<Constraint>(*this, start_after_); }
+  Spec(Grammar g, std::shared_ptr<const ConstraintVocab> v, int32_t start_after, int32_t opener)
+      : g_(std::move(g)), v_(std::move(v)), start_after_(start_after), opener_(opener) {}
+  std::unique_ptr<core::TokenConstraint> start() const override { return std::make_unique<Constraint>(*this, start_after_, opener_); }
   const Grammar &grammar() const { return g_; }
   const ConstraintVocab::Impl &vocab() const { return v_->impl(); }
 
@@ -880,24 +891,34 @@ class Spec final : public core::ConstraintSpec {
 
   Grammar g_;
   std::shared_ptr<const ConstraintVocab> v_;
-  int32_t start_after_;
+  int32_t start_after_, opener_;
   mutable std::mutex mu_;
   mutable std::unordered_map<std::string, std::shared_ptr<const std::vector<uint64_t>>> cache_;
 };
 
-Constraint::Constraint(const Spec &s, int32_t start_after) : s_(s), wait_(start_after) { set_.push_back(s.grammar().initial()); }
+Constraint::Constraint(const Spec &s, int32_t start_after, int32_t opener)
+    : s_(s), start_after_(start_after), opener_(opener), first_(opener >= 0), wait_(first_ ? -1 : start_after) {
+  set_.push_back(s.grammar().initial());
+}
 
 const uint64_t *Constraint::allowed() {
   if (wait_ >= 0 || failed_) return nullptr;
   bool computed = false;
   mask_ = s_.mask(set_, computed);
   if (computed) ++this->computed;
-  return mask_->data();
+  if (!first_) return mask_->data();
+  first_mask_ = *mask_;
+  first_mask_[static_cast<size_t>(opener_) >> 6] |= 1ull << (opener_ & 63);
+  return first_mask_.data();
 }
 
 bool Constraint::complete() const { return wait_ < 0 && !failed_ && s_.can_end(set_); }
 
 void Constraint::accept(int32_t token) {
+  if (std::exchange(first_, false) && token == opener_) {
+    wait_ = start_after_;
+    return;
+  }
   if (wait_ >= 0) {
     if (token == wait_) wait_ = -1;
     return;
@@ -920,11 +941,68 @@ void Constraint::accept(int32_t token) {
   }
 }
 
+class ToolCallsSpec final : public core::ConstraintSpec {
+ public:
+  ToolCallsSpec(ToolArgs tools, std::shared_ptr<const core::ConstraintSpec> other, std::shared_ptr<const ConstraintVocab> v, int32_t call, int32_t args)
+      : tools(std::move(tools)), other(std::move(other)), vocab(std::move(v)), call(call), args(args) {}
+  std::unique_ptr<core::TokenConstraint> start() const override;
+  const ToolArgs tools;
+  const std::shared_ptr<const core::ConstraintSpec> other;
+  const std::shared_ptr<const ConstraintVocab> vocab;
+  const int32_t call, args;
+};
+
+class ToolCalls final : public core::TokenConstraint {
+ public:
+  explicit ToolCalls(const ToolCallsSpec &s) : s_(s) {}
+
+  const uint64_t *allowed() override {
+    if (!args_) return nullptr;
+    const uint64_t *m = args_->allowed();
+    if (!m || !static_cast<const Constraint &>(*args_).complete()) return m;
+    mask_.assign(m, m + (s_.vocab->vocab() + 63) / 64);  // the arguments are whole: the end or the next call
+    mask_[static_cast<size_t>(s_.call) >> 6] |= 1ull << (s_.call & 63);
+    return mask_.data();
+  }
+
+  void accept(int32_t token) override {
+    if (token == s_.call) {
+      args_.reset();
+      name_.clear();
+      at_ = At::name;
+    } else if (at_ != At::text && token == s_.args) {
+      at_ = At::text;
+      const auto it = s_.tools.find(name_.substr(0, name_.find_last_not_of(" \n") + 1));
+      args_ = (it == s_.tools.end() ? s_.other : it->second)->start();
+    } else if (at_ == At::name) {
+      const auto &bytes = s_.vocab->impl().bytes;
+      if (token < 0 || static_cast<size_t>(token) >= bytes.size() || bytes[static_cast<size_t>(token)].empty()) at_ = At::id;
+      else name_ += bytes[static_cast<size_t>(token)];
+    } else if (args_) {
+      args_->accept(token);
+    }
+  }
+
+ private:
+  const ToolCallsSpec &s_;
+  enum class At : uint8_t { text, name, id } at_ = At::text;
+  std::string name_;
+  std::unique_ptr<core::TokenConstraint> args_;
+  std::vector<uint64_t> mask_;
+};
+
+std::unique_ptr<core::TokenConstraint> ToolCallsSpec::start() const { return std::make_unique<ToolCalls>(*this); }
+
 }  // namespace
+
+std::shared_ptr<const core::ConstraintSpec> tool_calls_constraint(ToolArgs tools, std::shared_ptr<const core::ConstraintSpec> other,
+                                                                  std::shared_ptr<const ConstraintVocab> vocab, int32_t call, int32_t args) {
+  return std::make_shared<ToolCallsSpec>(std::move(tools), std::move(other), std::move(vocab), call, args);
+}
 
 std::shared_ptr<const core::ConstraintSpec> compile_json_constraint(const json::Value &schema, bool raw_choice,
                                                                     std::shared_ptr<const ConstraintVocab> vocab, int32_t start_after,
-                                                                    std::string &err) {
+                                                                    std::string &err, bool any_order, int32_t opener) {
   Grammar g;
   if (raw_choice) {
     if (!schema.is_array() || schema.arr.empty()) {
@@ -949,7 +1027,7 @@ std::shared_ptr<const core::ConstraintSpec> compile_json_constraint(const json::
     g.nodes.push_back(std::move(n));
     g.root = static_cast<int>(g.nodes.size()) - 1;
   } else {
-    Compiler c(schema);
+    Compiler c(schema, any_order);
     const int root = c.compile(schema, 0);
     if (!c.err.empty()) {
       err = c.err;
@@ -958,7 +1036,7 @@ std::shared_ptr<const core::ConstraintSpec> compile_json_constraint(const json::
     g.nodes = std::move(c.nodes_);
     g.root = root;
   }
-  return std::make_shared<Spec>(std::move(g), std::move(vocab), start_after);
+  return std::make_shared<Spec>(std::move(g), std::move(vocab), start_after, opener);
 }
 
 WalkResult walk_constraint(const core::ConstraintSpec &spec, const std::vector<int32_t> &ids) {

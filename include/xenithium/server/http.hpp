@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // HTTP/1.1 for the server: an incremental request parser and response framing.
 // The parser is fed the connection's input buffer as bytes arrive; it keeps its
 // position so a large body arriving in many reads is scanned once. Supports
@@ -32,7 +33,7 @@ struct Request {
 
 struct Limits {
   size_t max_header_bytes = 64 * 1024;
-  size_t max_body_bytes = 64ull * 1024 * 1024;
+  size_t max_body_bytes = 256ull * 1024 * 1024;  // an agent sends all its screenshots again in each step: 100 of 1.8 MB fit
 };
 
 class RequestParser {

@@ -5085,9 +5085,11 @@ MoeEvents moe_decode(sycl::queue &q, const MoeShape &s, int rows, const bf16 *x,
                                               : "moe_decode: router must be bf16 [experts][hidden] (MoeShape::shared_gate false)");
   check_route(s, w.route_bias, w.router.n, "moe_decode");
   if (!(s.act_clamp >= 0.f) || std::isinf(s.act_clamp)) throw std::invalid_argument("moe_decode: act_clamp must be finite and >= 0 (0 = off)");
-  if (w.shared_gu.kind != DenseKind::i8 || w.shared_gu.n != 2 * s.shared_w() || w.shared_gu.k != s.hidden ||
-      w.shared_down.kind != DenseKind::i8 || w.shared_down.n != s.hidden || w.shared_down.k != s.shared_w())
-    throw std::invalid_argument("moe_decode: shared expert must be int8 gate|up [2 si][hidden] and down [hidden][si] (si = MoeShape::shared_w())");
+  // The shared slot's own launches read int8 rows; the 8-bit experts' fused launches (w8_rows.hpp) bf16 too.
+  const auto shared_kind = [&](const DenseWeights &d) { return d.kind == DenseKind::i8 || (d.kind == DenseKind::bf16 && s.w8() && s.w8_fused); };
+  if (!shared_kind(w.shared_gu) || w.shared_gu.n != 2 * s.shared_w() || w.shared_gu.k != s.hidden || !shared_kind(w.shared_down) ||
+      w.shared_down.n != s.hidden || w.shared_down.k != s.shared_w())
+    throw std::invalid_argument("moe_decode: shared expert must be int8 (or bf16 in the 8-bit experts' fused launches) gate|up [2 si][hidden] and down [hidden][si] (si = MoeShape::shared_w())");
   if (s.shared_split && s.shared_w() % 32) throw std::invalid_argument("moe_decode: shared_split needs 32-column cards (shared_inter / cards)");
   if ((s.cards > 1) != (wire != nullptr)) throw std::invalid_argument("moe_decode: a wire is needed exactly with more than one card");
   if (wire && (wire->quad.on() != (s.cards == kWireCardsMax || s.cards == kWireOctMax) || (wire->quad.on() && !wire->quad.complete())))

@@ -1,3 +1,4 @@
+// Changed by khr0za.
 #include "xenithium/arch/muse_glimmer/arch.hpp"
 
 #include <algorithm>
@@ -186,7 +187,7 @@ class MuseGlimmer final : public model::Arch {
     }
     if (other > 8) bad.push_back("... " + std::to_string(other - 8) + " more unclassified");
     if (warnings) {
-      if (vision) warnings->push_back(std::to_string(vision) + " vision tensors present (text only: not loaded)");
+      if (vision) warnings->push_back(std::to_string(vision) + " vision tensors present (loaded with XEN_VISION=1)");
       if (record) warnings->push_back(std::to_string(record) + " tensors of an abliteration's record present (the shards hold the edited weights: not loaded)");
     }
     return bad;

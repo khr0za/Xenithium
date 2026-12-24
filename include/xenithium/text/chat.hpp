@@ -67,10 +67,16 @@ class OutputParser {
   virtual ~OutputParser() = default;
   virtual void feed(std::string_view text, std::vector<Delta> &out) = 0;
   virtual void finish(std::vector<Delta> &out) = 0;  // end of generation: release everything held back
+  virtual void cut() {}  // before finish: the reply stopped at its token limit, not at an end the model chose
   virtual int tool_calls() const = 0;  // tool calls emitted so far
   // Tool-call markup was seen (a call, possibly dropped: no tools, a malformed call); a
   // non-streaming result strips the content then (finish_content).
   virtual bool tool_markup() const { return tool_calls() > 0; }
+  // Marks by token. tokens: the markup that is one token each in this vocabulary. A parser that returns true gets each of those
+  // tokens in mark(), and feed() reads text only: the same letters in ordinary tokens (a file about this format) are then text,
+  // they end no call and are not dropped. false: the markup comes as text in feed(), as before.
+  virtual bool by_tokens(std::span<const std::string> tokens) { (void)tokens; return false; }
+  virtual void mark(std::string_view literal, std::vector<Delta> &out) { feed(literal, out); }
 };
 
 class ChatFormat {
@@ -116,6 +122,9 @@ class ChatFormat {
     (void)kwargs;
     return thinking_with_effort(enable_thinking, reasoning_effort);
   }
+  // Does the model write the opening token of its reasoning itself (thinking_of is false: the prompt does not open it)? Then a
+  // constrained answer may begin with the reasoning.
+  virtual bool opens_thinking() const { return false; }
   virtual std::unique_ptr<OutputParser> parser(bool thinking, bool tools) const = 0;
   // Same, given the request's `tools` array (nullptr = the request has none). Prefer this one:
   // each parsed argument is coerced to the type its parameter schema declares
@@ -134,6 +143,11 @@ class ChatFormat {
   // parser still drops calls).
   virtual bool exclude_tools_on_none() const { return false; }
 };
+
+// The order in which a prompt with images shows `messages`: each run of tool results in the order of the calls before it
+// (a run with a result of no such call keeps its order). A client can send the results of two calls in the order in which
+// they ended; the server then puts each image into its own result.
+std::vector<size_t> prompt_order(const json::Value &messages);
 
 // The chat format of a key (model:Arch:chat_format: the arch id, or a checkpoint family's such as qwen4); nullptr when
 // there is none. Its renderer is the built-in one (the checkpoint's template rendered by hand).

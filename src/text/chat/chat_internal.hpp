@@ -4,8 +4,10 @@
 // Not installed: the public surface is xenithium/text/chat_formats.hpp.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <charconv>
 #include <cmath>
 #include <cstdio>
@@ -46,6 +48,7 @@ struct Message {
   const Value *reasoning = nullptr;
   std::vector<ToolCall> calls;
   const Value *tool_call_id = nullptr;  // a tool message's tool_call_id, as sent
+  size_t at = 0;  // its place in the request's messages
 
   // What the template's render_content prints: the parts with no separator.
   std::string content() const {
@@ -113,12 +116,16 @@ bool render_template_glm53(const std::vector<Message> &msgs, const std::vector<V
 enum Lit : int8_t {
   kText = -1, kThinkStart, kThinkEnd, kToolStart, kToolEnd, kFuncPrefix, kFuncEnd,
   kParamStart, kParamEnd, kCloseAngle, kSpecial,
-  kArgKeyStart, kArgKeyEnd, kArgValStart, kArgValEnd  // the Flint (GLM-4.7-style) tool-call tags
+  kArgKeyStart, kArgKeyEnd, kArgValStart, kArgValEnd,  // the Flint (GLM-4.7-style) tool-call tags
+  kToolStartText, kToolEndText  // <tool_call> / </tool_call> in ordinary tokens (OutputParser::by_tokens): text, or a quoted call's
 };
 struct Literal {
   std::string_view text;
   Lit kind;
 };
+// Text that is no mark although it has a mark's letters stands with this for its '<' inside a parser: U+FDD0, not a character,
+// no text holds it.
+inline constexpr std::string_view kMasked = "\xEF\xB7\x90";
 inline constexpr Literal kLiterals[] = {
     {"<think>", kThinkStart},     {"</think>", kThinkEnd},        {"<tool_call>", kToolStart},
     {"</tool_call>", kToolEnd},   {"<function=", kFuncPrefix},    {"</function>", kFuncEnd},
@@ -126,6 +133,7 @@ inline constexpr Literal kLiterals[] = {
     {"<|im_end|>", kSpecial},     {"<|endoftext|>", kSpecial},    {"<|audio_start|>", kSpecial},
     {"<|audio_end|>", kSpecial},  {"<|audio_pad|>", kSpecial},    {"<|image_pad|>", kSpecial},
     {"<|video_pad|>", kSpecial},  {"<|vision_start|>", kSpecial}, {"<|vision_end|>", kSpecial},
+    {"\xEF\xB7\x90tool_call>", kToolStartText}, {"\xEF\xB7\x90/tool_call>", kToolEndText},
 };
 
 // Flint's grammar: think / tool-call / argument tags; the tokenizer's special tokens never reach the parser (the
@@ -159,7 +167,7 @@ class Lexer {
     const std::string_view b = buf_;
     size_t from = 0, i = 0;
     while (i < b.size()) {
-      if (b[i] != '<' && b[i] != '>') {
+      if (b[i] != '<' && b[i] != '>' && b[i] != kMasked[0]) {
         ++i;
         continue;
       }
@@ -193,6 +201,10 @@ class Lexer {
   const Literal *lits_ = kLiterals;
   size_t n_ = std::size(kLiterals);
 };
+
+inline bool has_all(std::span<const std::string> tokens, std::initializer_list<std::string_view> marks) {
+  return std::ranges::all_of(marks, [&](std::string_view m) { return std::ranges::find(tokens, m) != tokens.end(); });
+}
 
 // ---- tool-call arguments (parse_args.cpp) --------------------------------------------------------------
 
