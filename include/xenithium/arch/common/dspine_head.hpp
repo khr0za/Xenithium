@@ -1,7 +1,7 @@
 // Xenithium · host-side read of a target lm_head as bf16 rows for DSpine's TG build.
 // DSpine uses the target's lm_head only at load: each draft-vocab row is RMS-scaled and
 // multiplied by W_last to fill card 0's TG table; the bf16 head is not kept afterwards.
-// This reads lm_head.weight when it is bf16 [vocab][hidden], or dequantises GPTQ
+// This reads lm_head.weight when it is bf16 [vocab][hidden], FP8 or NVFP4 (linear_form.hpp), or dequantises GPTQ
 // lm_head.qweight / .scales / .qzeros (symmetric zero 8, scale x (code - 8)) a few
 // columns at a time so a 2.4 GiB dense copy is not required.
 #pragma once

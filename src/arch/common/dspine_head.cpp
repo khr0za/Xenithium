@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "xenithium/model/dtype.hpp"
+#include "xenithium/model/linear_form.hpp"
 
 namespace xenithium::arch::dflash {
 namespace {
@@ -90,6 +91,22 @@ void read_lm_head_rows_bf16(const model::Checkpoint &ck, int64_t vocab, int hidd
   if (w && w->dtype == model::DType::bf16 && w->shape == std::vector<int64_t>{vocab, hidden}) {
     pread_exact(ck, *w, static_cast<uint64_t>(token0) * static_cast<uint64_t>(hidden),
                 static_cast<uint64_t>(rows) * static_cast<uint64_t>(hidden), 2, dst);
+    return;
+  }
+  if (const model::LinearForm form = model::linear_form(ck, "lm_head.weight"); form != model::LinearForm::dense) {
+    if (const std::string p = model::linear_problem(ck, "lm_head.weight", vocab, hidden); !p.empty()) throw std::runtime_error("dflash (DSpine): " + p);
+    const auto read = [&](const model::TensorInfo &t, bool all) {  // the rows' bytes (or the tensor's)
+      const uint64_t row = all ? t.bytes : t.bytes / static_cast<uint64_t>(vocab);
+      std::vector<uint8_t> b(all ? row : row * static_cast<uint64_t>(rows));
+      pread_exact(ck, t, all ? 0 : static_cast<uint64_t>(token0) * row, b.size(), 1, b.data());
+      return b;
+    };
+    const model::TensorInfo &scale = model::linear_part(ck, "lm_head.weight", "weight_scale");
+    const std::vector<uint8_t> codes = read(*w, false), scales = read(scale, scale.numel() == 1);
+    const std::vector<uint8_t> scale2 = form == model::LinearForm::nvfp4 ? read(model::linear_part(ck, "lm_head.weight", "weight_scale_2"), true) : std::vector<uint8_t>();
+    const model::Bf16Rows src(*w, form, codes.data(), scales.data(), scale.numel(), scale2.data());
+    std::vector<uint16_t> tmp;
+    for (int r = 0; r < rows; ++r) std::memcpy(dst + static_cast<size_t>(r) * static_cast<size_t>(hidden), src.row(r, 0, hidden, tmp), static_cast<size_t>(hidden) * 2);
     return;
   }
   const auto *qw = ck.find("lm_head.qweight");

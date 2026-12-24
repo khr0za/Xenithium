@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "xenithium/model/arch.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/nvfp4.hpp"
 
@@ -24,6 +25,12 @@ const TensorInfo &linear_part(const Checkpoint &ck, const std::string &name, con
 int64_t linear_k(const TensorInfo &t, LinearForm form);  // the input columns
 // Empty when `name` is an [n][k] Linear in one of the forms, else what is wrong with it.
 std::string linear_problem(const Checkpoint &ck, const std::string &name, int64_t n, int64_t k);
+
+// How the cards hold Linear `name`. dense_bytes 1: NVFP4 as stored, FP8 as int8 with a scale per 32 weights, a BF16 one as
+// `bf16_as`. dense_bytes 2: the bf16 values of its weights, whatever the form.
+DenseSpec::Store linear_store(const Checkpoint &ck, const std::string &name, DenseSpec::Store bf16_as, int dense_bytes);
+// Bytes per weight there: 4-bit codes + a scale byte per 16, int8 + a bf16 scale per 32, or bf16.
+double linear_store_bytes(DenseSpec::Store store);
 
 // The rows of one stored Linear as bf16 bits. The pointers are the tensors' bytes (scale, scale2: null where the form has
 // none). A bf16 row is returned in place, any other is written to `tmp`.

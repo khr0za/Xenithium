@@ -63,6 +63,19 @@ std::string linear_problem(const Checkpoint &ck, const std::string &name, int64_
   }
 }
 
+DenseSpec::Store linear_store(const Checkpoint &ck, const std::string &name, DenseSpec::Store bf16_as, int dense_bytes) {
+  if (dense_bytes == 2) return DenseSpec::Store::bf16;
+  switch (linear_form(ck, name)) {
+    case LinearForm::nvfp4: return DenseSpec::Store::nvfp4;
+    case LinearForm::fp8: return DenseSpec::Store::i8g32;
+    default: return bf16_as;
+  }
+}
+
+double linear_store_bytes(DenseSpec::Store store) {
+  return store == DenseSpec::Store::nvfp4 ? 0.5 + 1.0 / kNvfp4Group : store == DenseSpec::Store::i8g32 ? 1.0 + 2.0 / kernels::kI8G32 : 2.0;
+}
+
 Bf16Rows::Bf16Rows(const TensorInfo &t, LinearForm form, const uint8_t *data, const uint8_t *scale, int64_t scales, const uint8_t *scale2)
     : form_(form), f16_(t.dtype == DType::f16), k_(linear_k(t, form)), scales_(scales), data_(data), scale_(scale) {
   if (form == LinearForm::nvfp4) {

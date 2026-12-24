@@ -589,6 +589,7 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec> 
         if (dt.store == DenseSpec::Store::nvfp4) {
           dt.scale = reinterpret_cast<const float *>(dt.ptr + it.zero_off);
           dt.scale8 = dt.ptr + it.scale_off;
+          stats_.nvfp4_weights += static_cast<uint64_t>(it.rows * it.cols);
         }
         dt.scale16 = dt.store == DenseSpec::Store::w4 || dt.store == DenseSpec::Store::i8g32 ? reinterpret_cast<const uint16_t *>(dt.ptr + it.scale_off) : nullptr;
         if (sp.store == DenseSpec::Store::w4 && sp.w4_layout == W4L::ct_zp) {

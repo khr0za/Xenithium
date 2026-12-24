@@ -55,7 +55,8 @@ struct DeviceTensor {
 struct DenseStoreStats {
   double total_s = 0, read_wait_s = 0, pack_s = 0, h2d_wait_s = 0;
   uint64_t read_bytes = 0, host_bytes = 0;
-  uint64_t nvfp4_zero_scales = 0;  // NVFP4 group scales under 2^-6, which the kernels read as 0
+  uint64_t nvfp4_weights = 0;  // weights held as NVFP4, all cards
+  uint64_t nvfp4_zero_scales = 0;  // their group scales under 2^-6, which the kernels read as 0
   std::vector<std::map<model::Component, uint64_t>> card_bytes;  // [card][component] VRAM payload
   std::vector<uint64_t> card_alloc;  // [card] VRAM allocated (aligned)
 };

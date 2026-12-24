@@ -171,7 +171,7 @@ void place_rows(const model::Checkpoint &ck, const DenseSpec &sp, int64_t d0, in
     const int64_t a_n = w4 || w4d ? w4_n(a, layout) : a.dim(0);
     const model::LinearForm a_form = w4 || w4d ? model::LinearForm::dense : model::linear_form(ck, an);
     if (a.dtype != t.dtype || a_form != it.form || ((w4 || w4d) ? w4_k(a, layout) : model::linear_k(a, a_form)) != cols_all)
-      throw std::runtime_error("dense store: " + an + " does not match " + sp.name + "'s columns and dtype");
+      throw std::runtime_error("dense store: " + an + " does not match " + sp.name + "'s columns and stored form (one device matrix holds both)");
     if (it.form != model::LinearForm::dense) it.src_s.push_back(&model::linear_part(ck, an, "weight_scale"));
     if (it.form == model::LinearForm::nvfp4) it.src_z.push_back(&model::linear_part(ck, an, "weight_scale_2"));
     if (w4 || w4d) {

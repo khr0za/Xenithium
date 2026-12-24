@@ -602,6 +602,7 @@ class Model {
   double vram_free_before_kv() const { return vram_free_before_kv_; }  // GiB, the tighter card (ModelOptions::loader set; else -1)
   double load_seconds() const { return load_s_; }
   size_t card_bytes(int c) const;  // dense weights loaded on card c
+  const load::DenseStoreStats &dense_stats() const { return dense_->stats(); }
 
   // ---- the prefix cache (ModelOptions:snap_gib) ----
   // A snapshot is what a slot's sequence state holds outside its KV pages, at its position: every GDN layer's committed S
