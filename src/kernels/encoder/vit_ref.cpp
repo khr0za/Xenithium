@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · host references of the vision encoder's own kernels (xenithium/kernels/encoder/vit.hpp), bf16 as bits.
 #include <algorithm>
 #include <cmath>

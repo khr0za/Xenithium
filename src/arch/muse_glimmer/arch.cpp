@@ -1,3 +1,4 @@
+// Changed by khr0za.
 #include "xenithium/arch/muse_glimmer/arch.hpp"
 
 #include <algorithm>

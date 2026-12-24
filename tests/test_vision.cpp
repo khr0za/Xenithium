@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Gate for the vision tower on the cards: the encoder's own kernels bit-exact against their host
 // references (kernels/encoder/vit.hpp: position-grid sampling, 2-D rope), the attention kernels (bounded against a
 // double attention; the matrix-unit one exact on one-hot and uniform p, its query-row ranges, its refusals), then the
