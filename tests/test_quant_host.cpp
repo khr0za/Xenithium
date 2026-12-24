@@ -2,6 +2,8 @@
 // rounding, the quantiser, RTN == a zero-step tune, the CPU AutoRound reference beating RTN on
 // held-out rows, the calibration file round trip, and the parquet reader on a real dataset file
 // when ~/ai/datasets is present.
+#include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -13,6 +15,8 @@
 
 #include "xenithium/quant/autoround.hpp"
 #include "xenithium/quant/calib.hpp"
+#include "xenithium/quant/nvfp4.hpp"
+#include "xenithium/model/nvfp4.hpp"
 #include "xenithium/quant/parquet.hpp"
 #include "xenithium/util/json.hpp"
 #include "quant_synth.hpp"
@@ -169,9 +173,60 @@ void test_parquet_real() {
   }
 }
 
+// NVFP4: the values read back through model/nvfp4.hpp (the reader of the published files) are the quantiser's, every one exact in
+// bf16; the search never loses to amax / 6, follows the input weights, and the zero and the largest rows stay finite.
+void test_nvfp4() {
+  constexpr int kK = 512, kRows = 64;
+  std::mt19937 rng(11);
+  std::normal_distribution<float> n(0.f, .02f);
+  std::vector<uint16_t> w(kRows * kK);
+  float amax = 0.f;
+  for (int r = 0; r < kRows; ++r)
+    for (int i = 0; i < kK; ++i) {
+      const float v = r == 0 ? 0.f : n(rng) * (r == 1 ? 40.f : r == 2 ? 1e-4f : 1.f);
+      w[static_cast<size_t>(r * kK + i)] = xenithium::kernels::bf16_bits(v), amax = std::max(amax, std::fabs(v));
+    }
+  const float ms = q::nvfp4_matrix_scale(amax);
+  const auto table = xenithium::model::nvfp4_table(ms);
+  std::vector<uint8_t> c(kK / 2), s(kK / 16);
+  std::vector<uint16_t> bits(kK);
+  std::vector<float> v(kK), iw(kK, 1.f);
+  bool same = true, better = true, sum_ok = true;
+  double e_amax = 0, e_lsq = 0, ref = 0;
+  for (int r = 0; r < kRows; ++r) {
+    const uint16_t *row = w.data() + r * kK;
+    const auto a = q::nvfp4_quantize_row(row, kK, ms, c.data(), s.data(), nullptr, q::Nvfp4Rule::amax);
+    const auto l = q::nvfp4_quantize_row(row, kK, ms, c.data(), s.data());
+    better &= l.err2 <= a.err2 * (1 + 1e-6);
+    q::nvfp4_row_values(c.data(), s.data(), kK, ms, v.data());
+    xenithium::model::nvfp4_row(table, c.data(), s.data(), kK, bits.data());
+    double e = 0;
+    for (int i = 0; i < kK; ++i) {
+      const auto f = [](uint16_t b) { return std::bit_cast<float>(static_cast<uint32_t>(b) << 16); };
+      same &= f(bits[static_cast<size_t>(i)]) == v[static_cast<size_t>(i)];
+      e += std::pow(double(f(row[i])) - v[static_cast<size_t>(i)], 2);
+    }
+    sum_ok &= std::fabs(e - l.err2) <= 1e-5 * (e + 1e-30);
+    if (r > 2) e_amax += a.err2, e_lsq += l.err2, ref += l.ref2;
+  }
+  std::printf("  relative error: amax %.4f, lsq %.4f\n", std::sqrt(e_amax / ref), std::sqrt(e_lsq / ref));
+  expect(same, "nvfp4: the reader's bf16 values are the quantiser's fp32 values");
+  expect(better && e_lsq < .85 * e_amax && std::sqrt(e_lsq / ref) < .1, "nvfp4: the scale search beats amax / 6");
+  expect(sum_ok, "nvfp4: the returned error is the error of the values");
+  // one input counts 1,000 times: its error falls
+  const uint16_t *row = w.data() + 9 * kK;
+  const auto err0 = [&] { q::nvfp4_row_values(c.data(), s.data(), kK, ms, v.data()); double e = 0; for (int g = 0; g < kK; g += 16) e += std::pow(double(std::bit_cast<float>(static_cast<uint32_t>(row[g]) << 16)) - v[static_cast<size_t>(g)], 2); return e; };
+  q::nvfp4_quantize_row(row, kK, ms, c.data(), s.data());
+  const double plain = err0();
+  for (int g = 0; g < kK; g += 16) iw[static_cast<size_t>(g)] = 1000.f;
+  q::nvfp4_quantize_row(row, kK, ms, c.data(), s.data(), iw.data());
+  expect(err0() < .5 * plain, "nvfp4: the search follows the input weights");
+}
+
 }  // namespace
 
 int main() {
+  test_nvfp4();
   test_snappy();
   test_pylit();
   test_half();

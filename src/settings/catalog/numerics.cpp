@@ -106,7 +106,7 @@ constexpr Setting kEntries[] = {
          "\n"
          "`row`  one scale per matrix row (the default)\n"
          "`group32`  one scale per 32 weights, as on muse_glimmer and the BF16 Qwen3.8-27B; the hyper-connections, and beside 8-bit experts the "
-         "shared expert, load in bf16; prompts then read with one activation scale per 128 columns unless `--prefill-dense` is set\n"
+         "shared expert, load in bf16; prompts then read with one activation scale per 128 columns, or bf16 activations with `--prefill-dense w8a16`\n"
          "\n"
          "Gives (`group32`): + quality close to `--dense-bytes 2`, most on pictures, for less VRAM and with more speed.\n"
          "Takes (`group32`): - VRAM: 0.5 GiB per card of two on Qwen4-35B-A3B, where `--dense-bytes 2` takes 1.2. - decode speed against `row`.\n"

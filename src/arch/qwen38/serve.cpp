@@ -210,10 +210,9 @@ ModelOptions model_options_at(const serve::Options &o, const model::ModelConfig 
         throw std::invalid_argument("qwen38: --bf16-tensors " + part + " (beside int4 experts the shared expert is int8 only)");
       mo.bf16_tensors.push_back(part);
     }
-  // The default's one activation scale per row is for the int8 rows: beside a scale per 32 weights it becomes one per 128 k.
-  const bool a8_default = mo.dense_group32 && !setting_named("XEN_PREFILL_DENSE", "--prefill-dense");
+  // One activation scale per row is for the int8 rows only: beside a scale per 32 weights, w8a8-row is one per 128 k too.
   mo.prefill_dense_a8 = o.prefill_dense == "w8a8" || o.prefill_dense == "w8a8-row";
-  mo.prefill_dense_a8_row = o.prefill_dense == "w8a8-row" && !a8_default;
+  mo.prefill_dense_a8_row = o.prefill_dense == "w8a8-row" && !mo.dense_group32;
   mo.prefill_wire_bf16 = o.prefill_wire == "bf16";  // auto = fp32 (a numerics change: opt-in)
   // --wire: Qwen4 only (settings.cpp), bf16 by default as qwen35. Flash-Next keeps its fp32 decode sums
   mo.decode_wire_bf16 = o.wire == "bf16" && Config::parse(cfg).family == Config::Family::qwen4;

@@ -5,7 +5,7 @@
 // Builds the calibration mix (calib.hpp) and writes it as an XCB1 token file.
 // blueshift-bake synth --src BF16_DIR [...] (synth.cpp)
 // AutoRound on one real layer's experts with synthetic inputs: RTN vs tuned.
-// blueshift-bake rtn --src BF16_DIR --out DIR [--layers A-B] [--bits 4|8] [--group 32] (experts.cpp)
+// blueshift-bake rtn --src BF16_DIR --out DIR [--layers A-B] [--bits 4|8] [--group 32] [--format nvfp4] (experts.cpp)
 // The RTN baseline bake of the routed experts, in the export layout (--bits 8: int8 rows, format w8r1; with --group 32
 // one scale per 32 inputs of a row, format w8g32).
 // blueshift-bake check-layout --src BF16_DIR --ref W4A16_DIR (experts.cpp)
