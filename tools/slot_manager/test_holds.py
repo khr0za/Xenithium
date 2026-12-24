@@ -726,7 +726,7 @@ class HoldsTest(unittest.TestCase):
                          ("held", {"kind": "hold", "name": "render", "purpose": "render", "who": "core4 x", "hold_id": a["id"], "pids": []}, a["ends_at_ms"]))
         self.assertEqual((state["cards"][7]["state"], state["cards"][7]["used_by"]["kind"], state["cards"][2]["state"], state["cards"][2]["used_by"]), ("quiet", "model", "free", None))
         self.assertEqual([h["state"] for h in state["holds"]], ["active", "queued"])
-        self.assertEqual(listed["rules"], {k: RULES[k] for k in ("minutes", "chat_s", "back_minutes", "asker_minutes")})
+        self.assertEqual(listed["rules"], {**{k: RULES[k] for k in ("minutes", "chat_s", "back_minutes", "asker_minutes")}, "on": True, "take_back": True})
         # A hold that waits is no reason for a test to stop, and it is not in the queue of the chats.
         shutil.copy(os.path.join(test_slot_manager.HERE, "api_waits.sh"), self.tmp)
         pathlib.Path(self.tmp, "api.key").write_text(test_slot_manager.KEY)

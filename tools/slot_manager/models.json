@@ -250,7 +250,7 @@
     },
     "qwen38-27b": {
       "name": "Qwen3.8-27B",
-      "tools": true,
+      "tools": false,
       "abliterated": false,
       "slots": 1,
       "streams": 4,
