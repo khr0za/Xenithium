@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · SHA-256 (FIPS 180-4) over bytes fed in pieces: a model's weights id (config.json, the safetensors
 // headers and the file sizes), the console's token and API-key hashes, the images' content. Host only, no library.
 #pragma once

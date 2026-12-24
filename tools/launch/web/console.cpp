@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the web console's context (console.hpp).
 #include "console.hpp"
 

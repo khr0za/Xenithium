@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · SHA-256 as FIPS 180-4 section 6.2 states it: 64-byte blocks, big-endian words, the 64-round
 // compression with the first 32 bits of the cube roots of the first 64 primes as round constants.
 #include "xenithium/util/sha256.hpp"

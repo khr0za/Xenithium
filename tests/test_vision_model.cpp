@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · image input on the dense 27B (arch qwen35), model level. Needs both cards and the checkpoint
 // (~/models/swift15-w4a16-autoround or argv[1]; skipped when absent).
 // The interleaved M-RoPE has two paths in the model: a prefill call composes each row's rope row on the host (image rows

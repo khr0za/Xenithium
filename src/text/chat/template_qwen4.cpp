@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · Qwen4's chat encoder (the checkpoint's encoding_qwen4.py, Qwen4ChatEncoder.encode) rendered by hand:
 // the prompt is a list of segments, protocol scaffolding (special tokens matched) and message data (plain text, so a
 // "<think>" a user types is its BPE pieces, never the control token). Each segment is tokenized on its own, so the
