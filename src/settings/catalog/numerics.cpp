@@ -91,7 +91,7 @@ constexpr Setting kEntries[] = {
      .brief = "qwen38, muse_glimmer and the BF16 Qwen3.8-27B: precision of the dense weights in VRAM.\n"
          "\n"
          "`1`  int8 converted at load (the default): one scale per row, on muse_glimmer and the BF16 Qwen3.8-27B one per 32 weights "
-         "(their `lm_head` stays bf16)\n"
+         "(their `lm_head` stays bf16). The matrices that an NVFP4 folder of these two models holds in 4 bits stay NVFP4\n"
          "`2`  bf16 dense trunk and `lm_head` while the shared expert stays int8 and the routed experts keep their checkpoint format; on muse_glimmer every matrix, "
          "its drafter's too; on the BF16 Qwen3.8-27B every matrix of the model\n"
          "\n"
