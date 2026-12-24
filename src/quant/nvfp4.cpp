@@ -34,10 +34,9 @@ inline void nearest(const float *a, float inv, int32_t *code) {
   }
 }
 
-// Eight floats; the compiler splits them where the host has only 128-bit registers. Masks select by "and": a loop with ?: stays scalar in GCC.
-using V = float __attribute__((vector_size(32)));
-using M = int32_t __attribute__((vector_size(32)));
-static_assert(kG == 16);
+// Four floats in the vector type of GCC and Clang: the same loop on arrays stays scalar in GCC (160 ns a group and scale, not 20).
+using V = float __attribute__((vector_size(16)));
+using M = int32_t __attribute__((vector_size(16)));
 
 inline V load(const float *p) {
   V v;
@@ -51,10 +50,13 @@ inline V rounded(V x) {  // the kMag value nearest to x >= 0
 }
 
 // The weighted squared error of a[] at scale s, without the codes.
-inline float error_at(V a0, V a1, V w0, V w1, float s, float inv) {
-  const V d0 = a0 - rounded(a0 * inv) * s, d1 = a1 - rounded(a1 * inv) * s;
-  const V e = w0 * d0 * d0 + w1 * d1 * d1;
-  return ((e[0] + e[4]) + (e[1] + e[5])) + ((e[2] + e[6]) + (e[3] + e[7]));
+inline float error_at(const float *a, const float *iw, float s, float inv) {
+  V e{};
+  for (int i = 0; i < kG; i += 4) {
+    const V x = load(a + i), d = x - rounded(x * inv) * s;
+    e += load(iw + i) * d * d;
+  }
+  return (e[0] + e[1]) + (e[2] + e[3]);
 }
 
 }  // namespace
@@ -82,10 +84,9 @@ Nvfp4Error nvfp4_quantize_row(const float *w, int k, float matrix_scale, uint8_t
     const auto scale = [&](int c) { return e4[static_cast<size_t>(c)] * matrix_scale; };
     if (rule == Nvfp4Rule::lsq && amax > 0.f) {
       const int lo = std::max(1, best - 8), hi = std::min(kTop, best + 16);
-      const V a0 = load(a), a1 = load(a + 8), w0 = load(iw), w1 = load(iw + 8);
       float least = INFINITY;
       for (int c = lo; c <= hi; ++c)
-        if (const float s = scale(c), e = error_at(a0, a1, w0, w1, s, 1.f / s); e < least) least = e, best = c;
+        if (const float s = scale(c), e = error_at(a, iw, s, 1.f / s); e < least) least = e, best = c;
     }
     const float s = scale(best);
     int32_t code[kG];
