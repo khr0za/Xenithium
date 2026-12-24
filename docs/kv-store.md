@@ -62,7 +62,8 @@ whose runtime does not give these names (`StepModel::content_ids`) stores only t
 
 A **layout** is the text of everything that the bytes depend on: weights id, arch, cards, KV format, drafter, YaRN
 tiers, buffer sizes, every setting that changes numbers and is not at its default, and `kKvStoreVersion`. Its hash names
-the folder, so a cache of another layout is never opened. An engine that adds a setting keeps the stored chats. Raise
+the folder, so a cache of another layout is never opened. Image input on or off is one layout, because the bytes of a text
+are the same. An engine that adds a setting keeps the stored chats. Raise
 `kKvStoreVersion` when the code changes the KV layout, or when a default changes that the bytes depend on.
 `blueshift-settings snapshot --write` refuses such a default until the version is raised.
 

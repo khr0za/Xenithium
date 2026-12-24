@@ -341,6 +341,41 @@ void images_after_restart() {
   CHECK(other.tokens != answer && other.cached <= 1500);
 }
 
+// Image input on and off have one layout: a text chat goes from one to the other, a chat with an image does not.
+void image_input_off_and_on() {
+  Dir d;
+  const Setup s;
+  Setup fresh = s;
+  fresh.store = false;
+  const int32_t x = kVocab + 5000;
+  const auto chat = [](int32_t first_id, int32_t step) {
+    std::vector<int32_t> p = text(21, 1500);
+    for (int32_t i = 0; i < kImageTokens; ++i) p.push_back(first_id + i * step);
+    const auto more = text(22, 3000);
+    p.insert(p.end(), more.begin(), more.end());
+    return p;
+  };
+  const std::vector<int32_t> pads = chat(7, 0);  // the same chat with the image's pad token in its place, as text
+  {
+    Server on(d.path, s);
+    on.model.pictures = {{x, 1}};
+    on.ask("picture", chat(x, 1), 20);
+    on.ask("text", text(31, 5000), 20);
+  }
+  const auto expected = Server(d.path, fresh).ask("", pads, 20).tokens;
+  {
+    Server off(d.path, s);
+    const auto a = off.ask("text", text(31, 5000), 20);
+    CHECK(a.source == core::CacheSource::disk && a.cached > 4000);
+    const auto b = off.ask("picture", pads, 20);
+    CHECK(b.tokens == expected && b.cached <= 1500);
+    off.ask("text 2", text(32, 5000), 20);
+  }
+  Server on(d.path, s);
+  const auto c = on.ask("text 2", text(32, 5000), 20);
+  CHECK(c.source == core::CacheSource::disk && c.cached > 4000);
+}
+
 void restart_continues(bool share) {
   Dir d;
   Setup s;
@@ -600,6 +635,8 @@ int main() {
   restart_continues(true);
   agent_class();
   another_cut_of_the_prompt();
+  images_after_restart();
+  image_input_off_and_on();
   shared_blocks_deleted_meanwhile();
   idle_chat_leaves_to_ram();
   preempted_stream_comes_back();
