@@ -221,6 +221,26 @@ void quantize_i8g32_rows(const uint16_t *w, int n, int k, int8_t *codes, uint16_
 void pack_i8g32_scales(const uint16_t *scale, int n, int k, uint16_t *out);
 // y[m][n] = sum over the 32-k groups in order of (sum_{k in group} x codes) x scale, in double; unpacked codes and scales.
 void dense_ref_i8g32(const float *x, const int8_t *codes, const uint16_t *scale, int m, int n, int k, double *y);
+// ---- NVFP4: 4-bit floats with one E4M3 scale per (output row, 16 consecutive k): DenseKind::nvfp4 -------------------
+// weight = e2m1(code) x e4m3(scale) x mul[row]; code x scale has at most 6 significant bits, so it is exact in bf16.
+// On the card: 1024-byte blocks [128-k group g][16-column tile t], each 8 calls of 16 k x 16 columns (one scale group per
+// call and column). A call is two vectors of 32 uint16; lane l * 2 + (k & 1) of vector c holds in nibble p the code of
+// column l at k = 2 (4 c + p) + (k & 1) of the call: the bf16 VNNI order of the pair rows. The scales are one E4M3 byte
+// each, [g][t][call (8)][lane (16)]. 0.5 + 1 / 16 bytes per weight. n % 16 == 0, k % 128 == 0.
+inline constexpr int kFp4Group = 16;
+inline constexpr int kFp4BlockBytes = kW4Group * kW4Width / 2, kFp4CallBytes = kFp4BlockBytes / 8;
+inline constexpr int kFp4BlockScales = kW4Group / kFp4Group * kW4Width;  // 128 bytes
+inline size_t fp4_code_bytes(int n, int k) { return static_cast<size_t>(n) * k / 2; }
+inline size_t fp4_scale_bytes(int n, int k) { return static_cast<size_t>(n) * k / kFp4Group; }
+float e2m1_value(uint8_t code);
+// codes [n][k / 2] as ModelOpt writes them (element 2 j in the low nibble of byte j) -> blocks, for the output rows
+// [r0, r1) only (multiples of 16: whole tiles, so a matrix packs on threads).
+void pack_nvfp4_rows(const uint8_t *codes, int n, int k, int r0, int r1, uint8_t *out);
+// scale [n][k / 16] E4M3 -> the card's order. The kernels hold a scale as an fp16 normal: a subnormal code (1..7, below
+// 2^-6 where the largest code is 448) becomes 0. Returns how many did; throws on a negative or NaN code.
+size_t pack_nvfp4_scales(const uint8_t *scale, int n, int k, uint8_t *out);
+// y[m][n] = x[m][k] . W^T in double, from the unpacked tensors; a subnormal scale code reads as 0, as on the card.
+void dense_ref_nvfp4(const float *x, const uint8_t *codes, const uint8_t *scale, const float *mul, int m, int n, int k, double *y);
 // W8A8 prefill: y[m][n] = (sum over the 128-k groups g in order of float(sum_{k in g} aq[r][k] *
 // codes[c][k]) * as[g][r]) * scale[c]; aq [m][k] int8 activations, as their group scales, group-major
 // [gpr][lds] (gpr = ceil(k / 128), a short last group; dense.hpp's PfA8 layout). The device sums each group in

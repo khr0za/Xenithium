@@ -25,7 +25,9 @@ namespace xenithium::kernels {
 // byte e / 4); scales [k / 128][n]. k % 128 == 0.
 // i8g32: the int8 layout's codes with one bf16 scale per (row, 32 consecutive k) in scale16 (pack.hpp: pack_i8g32_scales).
 // k % 32 == 0. dense_gemm / dense_gemm_m4 / pf_dense take it (w8g32.hpp); every other GEMM entry throws.
-enum class DenseKind : uint8_t { bf16, i8, i2, i8g32 };
+// nvfp4: E2M1 codes with one E4M3 scale per (row, 16 consecutive k) in scale8 and one fp32 multiplier per row in `scale`
+// (pack.hpp: pack_nvfp4_rows, pack_nvfp4_scales). k % 128 == 0. The entries that take i8g32 take it (nvfp4.hpp).
+enum class DenseKind : uint8_t { bf16, i8, i2, i8g32, nvfp4 };
 
 // How dense_gemm's 1-8-row calls (the decode steps of one or two streams) load the weights. keep: through L2 (L1 and L2
 // cached). stream: past L2 (L1 cached, L2 uncached), for a matrix a decode step reads once among far more bytes of other
@@ -37,17 +39,19 @@ enum class DenseL2 : uint8_t { keep, stream };
 
 struct DenseWeights {
   const void *w = nullptr;        // packed tiles
-  const float *scale = nullptr;   // int8: one fp32 per output row; i2: [k / 128][n]; bf16, i8g32: null
+  const float *scale = nullptr;   // int8, nvfp4: one fp32 per output row; i2: [k / 128][n]; bf16, i8g32: null
   DenseKind kind = DenseKind::bf16;
   int n = 0, k = 0;
   DenseL2 l2 = DenseL2::keep;
   const sycl::ext::oneapi::bfloat16 *scale16 = nullptr;  // i8g32: n * (k / 32) group scales; else null
+  const uint8_t *scale8 = nullptr;  // nvfp4: n * (k / 16) E4M3 group scales; else null
   bool valid() const {
     if (!w || n <= 0 || k <= 0 || n % 16 || k % 16) return false;
     switch (kind) {
       case DenseKind::i8: return scale;
       case DenseKind::i2: return scale && k % 128 == 0;
       case DenseKind::i8g32: return scale16 && k % kI8G32 == 0;
+      case DenseKind::nvfp4: return scale && scale8 && k % kW4Group == 0;
       default: return true;
     }
   }
@@ -57,6 +61,7 @@ struct DenseWeights {
       case DenseKind::i8: return nk + n * 4ull;
       case DenseKind::i2: return nk / 4 + static_cast<size_t>(n) * (k / 128) * 4;
       case DenseKind::i8g32: return nk + i8g32_scales(n, k) * 2;
+      case DenseKind::nvfp4: return fp4_code_bytes(n, k) + fp4_scale_bytes(n, k) + n * 4ull;
       default: return nk * 2;
     }
   }

@@ -1,7 +1,7 @@
 // Changed by khr0za.
 // Xenithium · the non-expert weights on the cards, from an arch module's dense plan.
 // Model-agnostic: the arch declares every tensor's split (replicate / rows by sections /
-// cols / host) and storage (int8 per-row, bf16 tiles, raw bytes); this store slices,
+// cols / host) and storage (int8 per-row, bf16 tiles, NVFP4, raw bytes); this store slices,
 // quantises, packs and uploads it. Pipeline as the expert store: the next layer's tensors are
 // read (O_DIRECT, pooled buffers) while the current one is sliced / packed into pinned staging
 // on threads and copied to each card (one VRAM block per (card, layer group)).
@@ -40,20 +40,22 @@ struct W4Weights {
 struct DeviceTensor {
   model::DenseSpec::Store store = model::DenseSpec::Store::raw;
   const uint8_t *ptr = nullptr;  // device (or pinned host for Split:host)
-  const float *scale = nullptr;  // int8: per row of the slice (device)
+  const float *scale = nullptr;  // int8, nvfp4: per row of the slice (device)
   const uint16_t *scale16 = nullptr;  // w4: fp16 group scales [k/group][n_pad]; i8g32: the bf16 scales of pack_i8g32_scales (device)
+  const uint8_t *scale8 = nullptr;  // nvfp4: the E4M3 group scales of pack_nvfp4_scales (device)
   const uint8_t *zeros = nullptr;  // w4 ct_zp: zero points [k/64][n_pad] (device)
   const uint16_t *biases = nullptr;  // w4 affine: bf16 group biases [k/64][n_pad] (device); scale16 then holds bf16 scales
   int group = 128;  // w4: k per scale
   int64_t rows = 0, cols = 0;  // this card's slice as a 2-D matrix (w4: cols = k)
   size_t bytes = 0;  // payload incl. scales
-  kernels::DenseWeights dense() const;  // for i8 / bf16 matrices
+  kernels::DenseWeights dense() const;  // for i8, i8g32, nvfp4 and bf16 matrices
   W4Weights w4() const;  // for w4 matrices
 };
 
 struct DenseStoreStats {
   double total_s = 0, read_wait_s = 0, pack_s = 0, h2d_wait_s = 0;
   uint64_t read_bytes = 0, host_bytes = 0;
+  uint64_t nvfp4_zero_scales = 0;  // NVFP4 group scales under 2^-6, which the kernels read as 0
   std::vector<std::map<model::Component, uint64_t>> card_bytes;  // [card][component] VRAM payload
   std::vector<uint64_t> card_alloc;  // [card] VRAM allocated (aligned)
 };

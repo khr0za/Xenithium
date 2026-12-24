@@ -382,6 +382,67 @@ void dense_ref_i8g32(const float *x, const int8_t *codes, const uint16_t *scale,
     }
 }
 
+// ---- NVFP4 ------------------------------------------------------------------------------
+float e2m1_value(uint8_t code) {
+  constexpr float kMag[8] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+  return (code & 8) != 0 ? -kMag[code & 7] : kMag[code & 7];
+}
+
+void pack_nvfp4_rows(const uint8_t *codes, int n, int k, int r0, int r1, uint8_t *out) {
+  if (n % kW4Width || k % kW4Group || r0 % kW4Width || r1 % kW4Width) throw std::invalid_argument("pack_nvfp4_rows: n % 16, k % 128, whole tiles");
+  const int tiles = n / kW4Width, groups = k / kW4Group, calls = kW4Group / kFp4Group;
+  for (int t = r0 / kW4Width; t < r1 / kW4Width; ++t)
+    for (int lane = 0; lane < kW4Width; ++lane) {
+      const uint8_t *row = codes + static_cast<size_t>(t * kW4Width + lane) * (k / 2);
+      for (int g = 0; g < groups; ++g)
+        for (int j = 0; j < calls; ++j) {
+          // the call's 16 codes of this column are 8 bytes, byte i = k 2 i (low nibble) and 2 i + 1
+          const uint8_t *b = row + static_cast<size_t>(g) * (kW4Group / 2) + j * (kFp4Group / 2);
+          uint8_t *call = out + (static_cast<size_t>(g) * tiles + t) * kFp4BlockBytes + j * kFp4CallBytes;
+          for (int c = 0; c < 2; ++c) {
+            uint32_t even = 0, odd = 0;
+            for (int p = 0; p < 4; ++p) {
+              const uint8_t v = b[4 * c + p];
+              even |= static_cast<uint32_t>(v & 15) << (4 * p);
+              odd |= static_cast<uint32_t>(v >> 4) << (4 * p);
+            }
+            const uint32_t w = even | odd << 16;  // lanes 2 l and 2 l + 1
+            std::memcpy(call + c * 64 + lane * 4, &w, 4);
+          }
+        }
+    }
+}
+
+size_t pack_nvfp4_scales(const uint8_t *scale, int n, int k, uint8_t *out) {
+  if (n % kW4Width || k % kW4Group) throw std::invalid_argument("pack_nvfp4_scales: n % 16, k % 128");
+  const int tiles = n / kW4Width, per_row = k / kFp4Group;
+  size_t lost = 0;
+  for (int r = 0; r < n; ++r)
+    for (int i = 0; i < per_row; ++i) {
+      uint8_t s = scale[static_cast<size_t>(r) * per_row + i];
+      if (s > 0x7E) throw std::invalid_argument("pack_nvfp4_scales: a negative or NaN scale at row " + std::to_string(r));
+      if (s > 0 && s < 8) s = 0, ++lost;
+      out[(static_cast<size_t>(i / 8) * tiles + r / kW4Width) * kFp4BlockScales + (i % 8) * kW4Width + r % kW4Width] = s;
+    }
+  return lost;
+}
+
+void dense_ref_nvfp4(const float *x, const uint8_t *codes, const uint8_t *scale, const float *mul, int m, int n, int k, double *y) {
+  const int per_row = k / kFp4Group;
+  for (int c = 0; c < n; ++c)
+    for (int r = 0; r < m; ++r) {
+      double acc = 0;
+      for (int g = 0; g < per_row; ++g) {
+        const uint8_t s = scale[static_cast<size_t>(c) * per_row + g];
+        double sum = 0;
+        for (int i = g * kFp4Group; i < (g + 1) * kFp4Group; ++i)
+          sum += static_cast<double>(x[static_cast<size_t>(r) * k + i]) * e2m1_value((codes[static_cast<size_t>(c) * (k / 2) + i / 2] >> (4 * (i & 1))) & 15);
+        acc += sum * (s < 8 ? 0.f : e4m3_value(s));
+      }
+      y[static_cast<size_t>(r) * n + c] = acc * mul[c];
+    }
+}
+
 void dense_ref_a8(const int8_t *aq, const float *as, int lds, const int8_t *codes, const float *scale, int m, int n, int k, double *y) {
   const int gpr = (k + 127) / 128;
   for (int r = 0; r < m; ++r)

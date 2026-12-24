@@ -117,7 +117,9 @@ struct DenseSpec {
   // dequantised at load (value = scale x (code - 8)) to the dense precision `dense_bytes, stored as that matrix.
   // i8g32: a BF16 Linear [n][k] quantised at load to int8 codes with one bf16 scale per (row, 32 consecutive k):
   // DenseKind::i8g32. A cols split needs slices of whole 32-k groups, so a card's codes and scales are the whole matrix's.
-  enum class Store : uint8_t { i8, bf16, raw, w4, w4r, w4d, i8g32 };
+  // nvfp4: an NVFP4 Linear (model/linear_form.hpp) with its own codes and scales: DenseKind::nvfp4. A cols split in whole 128-k
+  // groups. The i8, bf16, i8g32 and raw stores also take an NVFP4 or FP8 source, as the bf16 values of its weights.
+  enum class Store : uint8_t { i8, bf16, raw, w4, w4r, w4d, i8g32, nvfp4 };
   // w4 orientation: ct = compressed-tensors `weight_packed` [n][k/8] + `weight_scale` [n][k/128];
   // gptq = AutoRound / GPTQ `qweight` [k/8][n] + `scales` [k/128][n] + `qzeros` [k/128][n/8] (must be the
   // symmetric 0x77777777 words). Both land in the same W4 block layout on the card.
