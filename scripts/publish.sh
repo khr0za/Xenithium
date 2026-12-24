@@ -15,7 +15,7 @@
 #
 # The check reads the new lines, the file names and the message. Its patterns hold private names, so they are in the private repo
 # khr0za/blueshift-draft: private-patterns.txt, one Perl pattern on each line. Add a pattern there when a new private name comes up.
-set -euo pipefail
+set -euo pipefail; export LC_ALL=C.UTF-8
 cd "$(dirname "$(readlink -f "$0")")/.."
 msg=$(readlink -f "$1"); repo=git@github.com:khr0za/blueshift.git; self=scripts/publish.sh
 [ -z "$(git status --porcelain)" ] || { echo "commit your work first"; exit 1; }
