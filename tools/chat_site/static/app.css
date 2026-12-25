@@ -173,7 +173,7 @@ details.thinking div { border-left: 3px solid var(--line); padding-left: 16px; w
 #pictures figure { margin: 0 0 8px; }
 #pictures img { height: 80px; }
 #send, #stop { margin-left: auto; }
-#blind { margin: 0 0 8px; }
+#blind, #unsent { margin: 0 0 8px; }
 #composer.drop .box { outline: 3px dashed var(--ready); }
 
 /* Models */

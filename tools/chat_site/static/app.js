@@ -86,6 +86,7 @@ async function manage(c) {
   if (remove) {
     if (!await ask('Delete this chat?', el('p', {}, `“${c.title}” and its images go away. You cannot undo this.`), 'Delete', { bad: true })) return;
     await call(`chats/${c.id}/delete`, {});
+      localStorage.removeItem('unsent ' + c.id);
     if (chat?.id === c.id) location.hash = '';
   } else if (title) {
     const changed = await call('chats/' + c.id, { title });
@@ -99,6 +100,8 @@ async function open(id) {
   editing = null;
   if (!id && chat) draft = { model: chat.model, options: { ...state.defaults } };
   chat = id ? await call('chats/' + id) : null;
+  $('text').value = localStorage.getItem(unsent()) || '';
+  setTimeout(() => grow($('text')));
   document.title = chat ? chat.title : 'Local chat';
   $('title').textContent = chat ? chat.title : 'New chat';
   showLog();
@@ -305,6 +308,7 @@ async function sameModel(model) {
 }
 
 async function send(text, images, parent) {
+  if (!state.ok) throw new Error('Not sent. ' + state.message);
   if (!text.trim() && !images.length) return false;
   const model = chosen();
   if (!model) throw new Error(state.message || 'No model is available now. See Models.');
@@ -318,6 +322,7 @@ async function send(text, images, parent) {
 
 /** Another version of an answer. `how`: `less` thinking, or `go_on` from its thoughts. */
 async function again(m, how = {}) {
+  if (!state.ok) throw new Error(state.message);
   const model = chosen();
   if (!model) throw new Error('No model is available now. See Models.');
   if (!await sameModel(model) || !await mayLoad(model)) return;
@@ -333,6 +338,10 @@ function grow(area) {
 }
 
 function showSendButton() {
+  const off = !state.ok || lost;
+  $('send').disabled = off;
+  $('unsent').hidden = !off;
+  $('unsent').textContent = !off ? '' : `${lost ? 'The site' : state.computer} does not answer, so you cannot send now. ` + ($('text').value.trim() ? 'Your text is not sent. It stays here on this device.' : 'A text that you write stays here on this device.');
   $('stop').hidden = !chat?.busy;
   $('send').hidden = !!chat?.busy;
 }
@@ -360,16 +369,23 @@ async function addPictures(files) {
 
 $('composer').onsubmit = e => {
   e.preventDefault();
-  if (chat?.busy) return;
+  if (chat?.busy || $('send').disabled) return;
   act(async () => {
+    const place = unsent();
     if (!await send($('text').value, pictures, chat?.messages.at(-1)?.id ?? null)) return;
+    localStorage.removeItem(place);
     $('text').value = '';
     pictures = [];
     showPictures();
     grow($('text'));
   });
 };
-$('text').oninput = () => grow($('text'));
+const unsent = () => 'unsent ' + (chat?.id || 'new');  // Where the browser keeps the text that is not sent, for each chat.
+$('text').oninput = () => {
+  grow($('text'));
+  if ($('text').value) localStorage.setItem(unsent(), $('text').value); else localStorage.removeItem(unsent());
+  if (!state.ok || lost) showSendButton();
+};
 $('text').onkeydown = e => {  // On a phone, Enter makes a new line.
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && matchMedia('(hover: hover)').matches) {
     e.preventDefault();
@@ -440,9 +456,9 @@ let lost = false;
 function summary(brief = false) {
   if (lost) return state.answered ? `Picture of ${clock(state.answered)}` : '';
   const c = state.machine;
-  if (brief && !state.ok) return state.answered ? `Last answer ${clock(state.answered)}` : 'No answer yet';
+  if (brief && !state.ok) return state.answered ? `Last answer ${clock(state.answered)}` : 'No answer now';
   if (brief && c?.queue.length) return `${c.running} now, ${c.queue.length} wait`;
-  if (!state.ok) return state.answered ? `No answer since ${day(state.answered)}, ${clock(state.answered)}` : 'No answer yet';
+  if (!state.ok) return state.answered ? `No answer since ${day(state.answered)}, ${clock(state.answered)}` : 'No answer now';
   if (!c) return '';
   const parts = [c.running ? `${c.running} ${c.running === 1 ? 'answer' : 'answers'} now` : 'No answers now'];
   if (c.queue.length) parts.push(`${c.queue.length} in the queue`);
@@ -706,6 +722,7 @@ function lose(now) {
   lost = now;
   document.body.classList.toggle('lost', lost);
   showComputer();
+  showSendButton();
 }
 
 /** Reads the state each 2 seconds, as soon as the server can have a new one. */
@@ -724,6 +741,7 @@ async function poll() {
     if (now !== last && !pressed) {
       last = now;
       showComputer();
+      showSendButton();
       if (first) draft.options = { ...state.defaults };
       if (!$('models').hidden) showModels();
       if (document.activeElement !== $('model') && !$('options').contains(document.activeElement)) showSettings();

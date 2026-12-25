@@ -175,6 +175,11 @@ class SiteTest(unittest.TestCase):
             time.sleep(0.05)
         self.fail("the page does not see that the computer is back")
 
+    def test_a_restart_keeps_the_time_of_the_last_answer(self):
+        self.assertAlmostEqual(self.json("state")["answered"], time.time(), delta=5)
+        os.utime(self.config["data"] + "/last-answer", (1000, 1000))
+        self.assertEqual(server.make(self.config)[0].RequestHandlerClass.api.answered, 1000)
+
     def test_the_owner_key_goes_only_with_take_back(self):
         api = self.site.RequestHandlerClass.api
         self.assertFalse(api.can_take_back({"holds": [{}]}))  # This site has no owner key.

@@ -2,6 +2,7 @@
 import base64
 import http.client
 import json
+import os
 import re
 import socket
 import threading
@@ -153,7 +154,7 @@ class ChatStream:
 
 
 class Api:
-    def __init__(self, urls, key, owner_key=None, computer="The computer"):
+    def __init__(self, urls, key, owner_key=None, computer="The computer", seen=None):
         self.down = DOWN % computer
         self.failed, self.trying = None, False  # The time of the last call without an answer.
         self.addresses = [urllib.parse.urlsplit(url) for url in urls]  # The one that answered last is the first.
@@ -161,7 +162,8 @@ class Api:
         self.owner_key = owner_key  # Only for `take_back`: it shows that the call comes from the site and not from an agent.
         self.names = {}  # The name of each model id, for the messages.
         self.lock, self.kept = threading.Lock(), {}
-        self.answered = None  # The time of the last state that the API gave.
+        self.seen = seen  # An empty file: its time is `answered` after a restart of the site.
+        self.answered = os.path.getmtime(seen) if seen and os.path.exists(seen) else None  # The time of the last state that the API gave.
 
     def connect(self, timeout):
         """An open connection to the first address that answers."""
@@ -225,6 +227,8 @@ class Api:
         self.failed, self.kept[path] = None, (time.monotonic(), data)
         if path == "/manager/state":
             self.answered = time.time()
+            if self.seen:
+                open(self.seen, "w").close()
         return data
 
     def try_again(self):
