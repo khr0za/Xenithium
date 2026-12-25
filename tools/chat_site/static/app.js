@@ -413,7 +413,7 @@ function showReady() {
   const m = chosen();
   if (!$('ready')) return;
   const block = state.machine?.blocks.find(b => b.model === m?.id);
-  $('ready').textContent = !state.ok ? '' : !m ? 'No model is available now.' : m.state === 'ready' && block ? `${m.title} is ready on ${cardsText(block.cards)}.`
+  $('ready').textContent = !state.ok || !last ? '' : !m ? 'No model is available now.' : m.state === 'ready' && block ? `${m.title} is ready on ${cardsText(block.cards)}.`
     : m.state === 'loading' ? `${m.title} loads now.` : `${m.title} is not loaded. ` + (state.machine?.blocks.some(b => b.kind === 'model' || b.kind === 'free' && b.cards.length > 1) ? 'It loads when you send the first message.' : 'All cards are in other use now, so your first message waits for them.');
 }
 
@@ -449,7 +449,7 @@ function summary(brief = false) {
   return parts.join(', ');
 }
 
-const online = () => el('span', { class: 'online' + (state.ok && !lost ? '' : ' off') }, lost ? 'Not connected' : state.ok ? 'Online' : 'Offline');
+const online = () => el('span', { class: 'online' + (state.ok && !lost && last ? '' : ' off') }, !last && !lost ? 'Connecting' : lost ? 'Not connected' : state.ok ? 'Online' : 'Offline');
 const computer = () => el('div', { class: 'computer' },
   el('div', { class: 'who' }, el('h2', {}, state.computer), online(), el('p', {}, summary())),
   board(state.machine, state.ok), state.ok && state.machine ? activity(state.machine) : null);
@@ -786,5 +786,4 @@ $('options-open').onclick = () => { $('options').hidden = !$('options').hidden; 
 $('ask').onclick = e => { if (e.target === $('ask')) $('ask').close(); };
 window.onhashchange = () => act(route);
 
-await act(poll);
-await act(route);
+await Promise.all([act(route), act(poll)]);  // The chats do not wait for the computer.

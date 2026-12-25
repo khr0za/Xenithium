@@ -150,6 +150,31 @@ class SiteTest(unittest.TestCase):
         self.events(chat)
         self.assertEqual(FakeApi.seen[0]["priority"], "agent")
 
+    def test_a_computer_that_is_off_does_not_hold_the_page(self):
+        api = self.site.RequestHandlerClass.api
+        right, api.addresses, tried = api.addresses, [], []
+        def no_answer(timeout):
+            tried.append(1)
+            time.sleep(0.3)
+            raise OSError
+        api.connect = no_answer
+        api.kept.clear()
+        self.assertIn("does not answer now", self.json("state")["message"])
+        began = time.monotonic()
+        for _ in range(20):
+            self.assertFalse(self.json("state")["ok"])
+            self.json("chats")
+        self.assertEqual(len(tried), 1)
+        self.assertLess(time.monotonic() - began, 2)
+        del api.connect
+        api.addresses, api.failed = right, time.monotonic() - 4
+        self.json("state")  # It starts the next try.
+        for _ in range(50):
+            if self.json("state")["ok"]:
+                return
+            time.sleep(0.05)
+        self.fail("the page does not see that the computer is back")
+
     def test_the_owner_key_goes_only_with_take_back(self):
         api = self.site.RequestHandlerClass.api
         self.assertFalse(api.can_take_back({"holds": [{}]}))  # This site has no owner key.

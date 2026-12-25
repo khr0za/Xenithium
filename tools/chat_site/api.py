@@ -10,7 +10,7 @@ import urllib.parse
 
 from machine import machine
 
-DOWN = "The model server is not running now. Your chats are safe here, and the page connects when the server runs again."
+DOWN = "%s does not answer now: it is off, or its model server does not run. Your chats are safe here, and the page connects by itself when it is back."
 MESSAGES = {  # The API's own message follows where it helps.
     "authentication_error": "The site's API key is wrong. Put the correct key in the site's key file.",
     "queue_full": "Too many requests wait for this model. Try again in a minute.",
@@ -145,7 +145,7 @@ class ChatStream:
                         yield "text", delta["content"]
             raise ApiError("The connection to the model stopped before the end of the answer.")
         except (OSError, http.client.HTTPException) as e:
-            raise ApiError(DOWN, "down") from e
+            raise ApiError(self.api.down, "down") from e
         finally:
             if self.conn:
                 self.conn.close()
@@ -153,7 +153,9 @@ class ChatStream:
 
 
 class Api:
-    def __init__(self, urls, key, owner_key=None):
+    def __init__(self, urls, key, owner_key=None, computer="The computer"):
+        self.down = DOWN % computer
+        self.failed, self.trying = None, False  # The time of the last call without an answer.
         self.addresses = [urllib.parse.urlsplit(url) for url in urls]  # The one that answered last is the first.
         self.headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
         self.owner_key = owner_key  # Only for `take_back`: it shows that the call comes from the site and not from an agent.
@@ -164,7 +166,7 @@ class Api:
     def connect(self, timeout):
         """An open connection to the first address that answers."""
         for address in list(self.addresses):
-            conn = http.client.HTTPConnection(address.hostname, address.port or 80, timeout=3)
+            conn = http.client.HTTPConnection(address.hostname, address.port or 80, timeout=2)
             try:
                 conn.connect()
             except OSError as e:
@@ -192,7 +194,7 @@ class Api:
             answer = conn.getresponse()
             data = self.read_json(answer)
         except (OSError, http.client.HTTPException) as e:
-            raise ApiError(DOWN, "down") from e
+            raise ApiError(self.down, "down") from e
         finally:
             if conn:
                 conn.close()
@@ -205,11 +207,33 @@ class Api:
         with self.lock:
             at, data = self.kept.get(path, (0, None))
             if data is None or time.monotonic() - at > seconds:
-                data = self.call("GET", path)
-                self.kept[path] = (time.monotonic(), data)
-                if path == "/manager/state":
-                    self.answered = time.time()
+                since = time.monotonic() - self.failed if self.failed else 60
+                if since < 30:  # A computer that is off answers nothing for seconds, so no page waits for it: one thread tries again.
+                    if since > 3 and not self.trying:
+                        self.trying = True
+                        threading.Thread(target=self.try_again, daemon=True).start()
+                    raise ApiError(self.down, "down")
+                data = self.read(path)
             return data
+
+    def read(self, path):
+        try:
+            data = self.call("GET", path)
+        except ApiError as e:
+            self.failed = time.monotonic() if e.kind == "down" else None
+            raise
+        self.failed, self.kept[path] = None, (time.monotonic(), data)
+        if path == "/manager/state":
+            self.answered = time.time()
+        return data
+
+    def try_again(self):
+        try:
+            self.read("/manager/state")
+        except ApiError:
+            pass
+        finally:
+            self.trying = False
 
     # ---- for the page
 
@@ -217,7 +241,7 @@ class Api:
         try:
             state = self.fresh("/manager/state", 2)
         except ApiError as e:  # `not_found`: a model server without these calls runs on the port.
-            return {"ok": False, "message": DOWN if e.kind in ("error", "not_found") else str(e), "models": [], "machine": None, "answered": self.answered}
+            return {"ok": False, "message": self.down if e.kind in ("error", "not_found") else str(e), "models": [], "machine": None, "answered": self.answered}
         slots = state["slots"]
         self.names = {m["id"]: f"{m['name']} {m['weight_quant']} {m['kv_format']}" for m in state["models"]}
         models = [self.model(m, [s for s in slots if s["model"] == m["id"]], self.names) for m in state["models"]]
