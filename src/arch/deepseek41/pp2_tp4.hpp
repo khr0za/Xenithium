@@ -2,7 +2,11 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <iterator>
 #include <cstdint>
@@ -156,10 +160,15 @@ inline size_t csa_kv_row_bytes(const Config &cfg, int split_layer) {
   return cross.kv_sources.size() * static_cast<size_t>(kernels::kCsaLat + kernels::kCsaIdxDim) * sizeof(uint16_t);
 }
 
-inline void select_stage(Config &cfg, int stage, int split_layer = split) {
-  if ((stage != 0 && stage != 1) || cfg.layers != layers || cfg.hc != kernels::kMhcStreams || !cfg.hc_lag_pre ||
-      cfg.cand_src != split || cfg.engram.layers != std::vector<int>{1, 14})
+inline void check_target(const Config &cfg) {
+  if (cfg.layers != layers || cfg.hc != kernels::kMhcStreams || !cfg.hc_lag_pre || cfg.cand_src != split ||
+      cfg.engram.layers != std::vector<int>{1, 14})
     throw std::invalid_argument("deepseek41 PP2 requires the 40-layer lagged target with CSA candidates at layer 20");
+}
+
+inline void select_stage(Config &cfg, int stage, int split_layer = split) {
+  if (stage != 0 && stage != 1) throw std::invalid_argument("deepseek41 PP2 has the stages 0 and 1");
+  check_target(cfg);
   if (split_layer < min_split || split_layer > max_split)
     throw std::invalid_argument("deepseek41 PP2 split layer out of range [20, 37]");
   const auto shape = cfg.csa_shape();
@@ -173,6 +182,93 @@ inline void select_stage(Config &cfg, int stage, int split_layer = split) {
   cfg.first_layer = stage == 0 ? 0 : split_layer;
   cfg.end_layer = stage == 0 ? split_layer : layers;
 }
+
+// ---- The A, B, A layout: two handoffs (XEN_DS41_PP2_LAYERS) --------------------------------------------------------------
+// Group B (cards 0-3) runs the layers [first, end). Group A (cards 4-7) runs the layers before and after them, and holds
+// the embedding, the head and the drafter. end 0: the layout is off, and the stages split at one layer (select_stage).
+struct Layout {
+  int first = 0, end = 0;
+  bool on() const { return end > 0; }
+  bool operator==(const Layout &) const = default;
+};
+
+// The layout that the next group B model takes (as pending_split_slot).
+inline Layout &pending_layout() {
+  static thread_local Layout value;
+  return value;
+}
+
+enum class Group : int { a, b };
+
+// Unset, empty, "0" or "off": the old layout. "auto": plan_layout takes the boundaries from the layer times. "first,end"
+// fixes them by hand. Another text throws: a typing error must not run a test on the other layout.
+struct LayoutSetting {
+  bool on = false;
+  std::optional<Layout> fixed;  // empty with on: auto
+};
+
+inline LayoutSetting parse_layout(std::optional<std::string_view> text) {
+  if (!text || text->empty() || *text == "0" || *text == "off") return {};
+  if (*text == "auto") return {true, std::nullopt};
+  Layout l;
+  const char *at = text->data(), *stop = at + text->size();
+  const auto a = std::from_chars(at, stop, l.first);
+  if (a.ec == std::errc{} && a.ptr != stop && *a.ptr == ',') {
+    const auto b = std::from_chars(a.ptr + 1, stop, l.end);
+    if (b.ec == std::errc{} && b.ptr == stop && l.end > 0) return {true, l};
+  }
+  throw std::invalid_argument("XEN_DS41_PP2_LAYERS=" + std::string(*text) + ": use off, auto or first,end (example: 10,28)");
+}
+
+inline void select_group(Config &cfg, Group group, const Layout &layout) {
+  check_target(cfg);
+  if (layout.first < 1 || layout.end <= layout.first || layout.end > max_split)
+    throw std::invalid_argument("deepseek41 PP2 layout: group B needs 1 <= first < end <= 37");
+  // Group A keeps the tokens of its first part for the n-gram rows. Its second part runs at an older position.
+  if (layout.end <= cfg.engram.layers.back())
+    throw std::invalid_argument("deepseek41 PP2 layout: the n-gram layers 1 and 14 must come before group A's second part");
+  const auto shape = cfg.csa_shape();
+  for (int l = layout.end; l < layers; ++l) {
+    const auto &role = shape.layers[static_cast<size_t>(l)];
+    if (role.ratio <= 0) continue;
+    // Group A's two parts share the selection buffers, so the second part cannot read a selection of the first.
+    if (role.topk_src < layout.first || (role.topk_src > cfg.cand_src && cfg.cand_src < layout.first))
+      throw std::invalid_argument("deepseek41 PP2 layout: layer " + std::to_string(l) + " reads a CSA selection of group A's first part");
+  }
+  const bool b = group == Group::b;
+  cfg.first_layer = b ? layout.first : 0;
+  cfg.end_layer = b ? layout.end : layers;
+  cfg.gap_first = b ? 0 : layout.first;
+  cfg.gap_end = b ? 0 : layout.end;
+}
+
+// The CSA state that group `to` reads from layers of group `from`.
+inline CrossStageCsa cross_csa(const Config &from, const Config &to) {
+  CrossStageCsa out;
+  auto crosses = [&](int l) { return from.owns(l) && !to.owns(l); };
+  for (const int l : from.kv_sources)
+    if (crosses(l) && to.needs_kv_cache(l)) out.kv_sources.push_back(l);
+  for (const int l : from.index_sources)
+    if (crosses(l) && to.needs_index_sel(l)) out.sel_sources.push_back(l);
+  if (from.cand_src >= 0 && crosses(from.cand_src) && to.needs_index_sel(from.cand_src)) out.cand_src = from.cand_src;
+  return out;
+}
+
+// The compressed rows that positions [pos0, pos0 + rows) close at a KV source of this ratio. An open row stays with the
+// source's group: no layer reads it before its last token.
+struct KvRows {
+  int64_t row0 = 0;
+  int count = 0;
+};
+inline constexpr KvRows closed_rows(int64_t pos0, int64_t rows, int ratio) {
+  return {pos0 / ratio, static_cast<int>((pos0 + rows) / ratio - pos0 / ratio)};
+}
+
+// The time of each layer in our profile of a 16,216-token prompt (ms; eight cards on each layer, 3-bit file, two runs).
+// Only the shares count. Layers 21..39 run only the rows that the prompt's last token needs.
+inline constexpr std::array<int, layers> kPromptLayerMs{167, 152, 168, 131, 130, 133, 132, 131, 150, 138, 142, 141, 138, 133,
+                                                        183, 135, 135, 129, 130, 131, 30,  22,  21,  19,  19,  18,  17,  15,
+                                                        16,  14,  13,  11,  11,  9,   8,   6,   6,   4,   4,   1};
 
 // GPU DSpark TP4 per-card VRAM on Socket 1 (calibrated to dspark_gpu.cpp: 1.949 GiB @ 5 slots, 1.980 GiB @ 16 slots).
 inline constexpr uint64_t kDsparkTp4BaseBytes = 2078000000ull;
@@ -228,20 +324,20 @@ struct SplitPlan {
   CrossStageCsa cross{};
 };
 
-inline StageBudget evaluate_stage(const Config &cfg, const SplitInput &in, int stage, int split_layer) {
-  Config local = cfg;
-  select_stage(local, stage, split_layer);
+// stage 1 has the head and the drafter. cross_sel_bytes: its buffers for the selections that it receives.
+inline StageBudget stage_budget(const Config &local, const SplitInput &in, int stage, size_t cross_sel_bytes) {
   StageBudget b;
   b.first_layer = local.first_layer;
   b.end_layer = local.layer_end();
   for (int l = b.first_layer; l < b.end_layer; ++l) {
+    if (!local.owns(l)) continue;
     b.dense_bytes += in.layer_dense[static_cast<size_t>(l)];
     b.expert_bytes += in.layer_experts[static_cast<size_t>(l)];
   }
   if (stage == 1) {
     b.dense_bytes += in.lm_head_bytes + in.dspark_embed_bytes;
     b.dspark_bytes = in.dspark_runtime_bytes;
-    b.extra_bytes = in.stage1_extra_bytes + 2u * csa_sel_bytes(cfg, split_layer, 64);
+    b.extra_bytes = in.stage1_extra_bytes + cross_sel_bytes;
   }
   const int64_t aligned_ctx = std::max<int64_t>(kSlotPage, (in.context + kSlotPage - 1) / kSlotPage * kSlotPage);
   b.slot_bytes = static_cast<uint64_t>(slot_state_bytes(local, aligned_ctx));
@@ -255,13 +351,71 @@ inline StageBudget evaluate_stage(const Config &cfg, const SplitInput &in, int s
   const uint64_t budget = stage == 0 ? in.stage0_vram_budget : in.stage1_vram_budget;
   if (budget > 0 && b.total_bytes > budget) {
     b.overflow_bytes = b.total_bytes - budget;
-    const int64_t stage_experts = static_cast<int64_t>(b.end_layer - b.first_layer) * cfg.experts;
+    const int64_t stage_experts = static_cast<int64_t>(local.owned_layers()) * local.experts;
     if (stage_experts > 0 && b.expert_bytes > 0) {
       const uint64_t avg = b.expert_bytes / static_cast<uint64_t>(stage_experts);
       b.est_cold_experts = std::min<int64_t>(stage_experts, static_cast<int64_t>((b.overflow_bytes + avg - 1) / std::max<uint64_t>(1, avg)));
     }
   }
   return b;
+}
+
+inline StageBudget evaluate_stage(const Config &cfg, const SplitInput &in, int stage, int split_layer) {
+  Config local = cfg;
+  select_stage(local, stage, split_layer);
+  return stage_budget(local, in, stage, 2u * csa_sel_bytes(cfg, split_layer, 64));
+}
+
+struct LayoutPlan {
+  Layout layout;
+  double share_a = 0;  // group A's part of the prompt time (kPromptLayerMs)
+  StageBudget a, b;
+  CrossStageCsa a_to_b, b_to_a;
+};
+
+inline LayoutPlan evaluate_layout(const Config &cfg, const SplitInput &in, const Layout &layout) {
+  LayoutPlan p;
+  p.layout = layout;
+  Config a = cfg, b = cfg;
+  select_group(a, Group::a, layout);
+  select_group(b, Group::b, layout);
+  p.a_to_b = cross_csa(a, b), p.b_to_a = cross_csa(b, a);
+  int ms_a = 0, ms = 0;
+  for (int l = 0; l < layers; ++l) ms += kPromptLayerMs[static_cast<size_t>(l)], ms_a += a.owns(l) ? kPromptLayerMs[static_cast<size_t>(l)] : 0;
+  p.share_a = static_cast<double>(ms_a) / ms;
+  const size_t sel = 64u * (static_cast<size_t>(cfg.idx_topk) + 1u + static_cast<size_t>(cfg.cand_blocks) + 1u) * sizeof(int32_t);
+  p.a = stage_budget(a, in, 1, 2u * sel * p.b_to_a.sel_sources.size());
+  p.b = stage_budget(b, in, 0, 0);
+  return p;
+}
+
+// The boundaries from the layer times. The slower group sets the speed of a long prompt. Among the layouts within two
+// points of the best one, the fewest bytes past the VRAM win: an expert in system RAM costs more than two points.
+// Group A's second part starts at an index source, so that only layer 20's candidates cross back.
+inline LayoutPlan plan_layout(const Config &cfg, const SplitInput &in) {
+  if (static_cast<int>(in.layer_dense.size()) != layers || static_cast<int>(in.layer_experts.size()) != layers)
+    throw std::invalid_argument("deepseek41 PP2 layout planner requires 40 per-layer dense and expert sizes");
+  std::vector<LayoutPlan> plans;
+  auto slower = [](const LayoutPlan &p) { return std::max(p.share_a, 1 - p.share_a); };
+  auto overflow = [](const LayoutPlan &p) { return std::max(p.a.overflow_bytes, p.b.overflow_bytes); };
+  double best = 1;
+  for (const int end : {20, 24, 28, 32, 36})
+    for (int first = 1; first <= split; ++first) {
+      if (first >= end) continue;
+      try {
+        plans.push_back(evaluate_layout(cfg, in, {first, end}));
+      } catch (const std::invalid_argument &) {
+        continue;  // a layer of the second part reads a selection of the first one
+      }
+      best = std::min(best, slower(plans.back()));
+    }
+  const LayoutPlan *take = nullptr;
+  for (const auto &p : plans) {
+    if (slower(p) > best + 0.02) continue;
+    if (!take || overflow(p) < overflow(*take) || (overflow(p) == overflow(*take) && slower(p) < slower(*take))) take = &p;
+  }
+  if (!take) throw std::logic_error("deepseek41 PP2 layout planner found no layout");
+  return *take;
 }
 
 // Stage 1 runs DSpark in each cycle too. Wave 5 (UD-Q4_K_XL, 16 slots, depth 2): 6 ms, the time that about 1.5 GiB more

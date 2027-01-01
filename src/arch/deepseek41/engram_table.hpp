@@ -125,11 +125,13 @@ namespace xenithium::arch::common {
 // Each layer has one stride. A prefix by reads per byte therefore keeps the most
 // frequent experts in each layer. The cold readers reuse the same scores.
 inline std::vector<size_t> iq_ranked_hot(const std::vector<size_t> &blob_bytes, int experts, int cards, uint64_t cap,
-                                         const std::vector<double> &rank, int first, int end, std::vector<double> &scores) {
+                                         const std::vector<double> &rank, int first, int end, std::vector<double> &scores,
+                                         int gap_first = 0, int gap_end = 0) {
   scores.assign(rank.size(), 0);
   std::vector<size_t> order;
   order.reserve(static_cast<size_t>(end - first) * experts);
   for (size_t i = static_cast<size_t>(first) * experts; i < static_cast<size_t>(end) * experts; ++i) {
+    if (const int m = static_cast<int>(i / experts); gap_first <= m && m < gap_end) continue;
     const double score = rank[i] / (static_cast<double>(cards) * blob_bytes[i / experts]);
     scores[i] = score == score ? score : -std::numeric_limits<double>::infinity();
     order.push_back(i);

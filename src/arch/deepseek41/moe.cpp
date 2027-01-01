@@ -33,6 +33,7 @@ MoeSet MoeSet::from(const load::DenseStore &dense, const Config &cfg, int cards)
   m.w.assign(static_cast<size_t>(cards), std::vector<k::MoeWeights>(static_cast<size_t>(cfg.moe_layers())));
   for (int c = 0; c < cards; ++c)
     for (int l = cfg.first_layer; l < cfg.layer_end(); ++l) {
+      if (!cfg.owns(l)) continue;
       auto &w = m.w[static_cast<size_t>(c)][static_cast<size_t>(cfg.moe_slot(l))];
       w.router = dense.at(c, block_name(l, "ffn_gate_inp.weight")).dense();
       const auto &bias = dense.at(c, block_name(l, "exp_probs_b.bias"));

@@ -368,6 +368,30 @@ class Model {
   struct PartRun;
   struct StepGraph;
   std::unique_ptr<StepGraph> graph_;
+  // The A, B, A layout (pp2::Layout). aba_: this model is one of its two groups. Group A (the model with pp_) runs its
+  // layers in two parts, which are two stages to run_step, run_window and run_group: a Turn gives them the layers, the
+  // positions, the recorded graphs and the residual rows of one part. Between two calls both parts have the same position.
+  enum class Part : uint8_t { all, front, back };
+  struct Turn;
+  Part part_ = Part::all;
+  bool aba_ = false;
+  bool group_skip_ = true;  // run_group may leave out rows that no later layer reads: both groups can, or neither does
+  int64_t front_pos_[kMaxSlots] = {};
+  std::unique_ptr<StepGraph> front_graph_;
+  void aba_step(const int32_t *tokens, int n, const int *slots, int seg_rows, bool prompt, bool all_heads,
+                const std::function<void(int, int)> &each, const BatchWindow *win);
+  void aba_groups(const int32_t *tokens, int n, bool all_heads, const std::function<void(int, int)> &each, int slot);
+  int64_t group_end_ = -1;      // >= 0: the prompt end that run_group uses (group_target of group A)
+  int group_row0_ = 0;          // the first row that the last run_group handed to the next stage
+  bool feeds_drafter_ = false;  // group B with a drafter on group A: the skip keeps the drafter's rows
+  struct GroupMode {
+    bool fast_hw = false, resident = false, cold_fast = false, parallel = false, drain_b = false, batch_csa = false;
+    int chk = 0;
+  };
+  GroupMode group_mode(int n) const;
+  int64_t group_target(int slot, int64_t pos0, int n, bool project) const;
+  bool embeds() const { return cfg_.owns(0); }
+  EngramTable *step_table() const;  // the n-gram table, null on a stage or a part without an n-gram layer
   std::unique_ptr<DSpark> dspark_;
   bool recorded_ = false;
   float *features_ = nullptr;

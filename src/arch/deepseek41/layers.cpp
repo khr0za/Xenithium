@@ -1,5 +1,6 @@
 #include "layers.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -57,6 +58,7 @@ MhcSet MhcSet::from(const load::DenseStore &dense, const Config &cfg, int cards)
   for (auto *v : {&m.attn_norm, &m.ffn_norm}) v->assign(static_cast<size_t>(cards), std::vector<const float *>(static_cast<size_t>(cfg.layers)));
   for (int c = 0; c < cards; ++c)
     for (int l = cfg.first_layer; l < cfg.layer_end(); ++l) {
+      if (!cfg.owns(l)) continue;
       auto weights = [&](const std::string &p) {
         k::MhcWeights w;
         w.fn = as<k::mhc_bf16>(raw(dense, c, block_name(l, p + "fn.weight"), fn_bytes));
@@ -104,6 +106,7 @@ CsaSet CsaSet::from(Fabric &fab, const load::DenseStore &dense, const Config &cf
   s.iw.assign(static_cast<size_t>(cards), std::vector<k::CsaIndexWeights>(static_cast<size_t>(cfg.layers)));
   for (int c = 0; c < cards; ++c)
     for (int l = cfg.first_layer; l < cfg.layer_end(); ++l) {
+      if (!cfg.owns(l)) continue;
       auto B = [&](const char *rest) { return block_name(l, rest); };
       const int ratio = s.shape.layers[static_cast<size_t>(l)].ratio;
       k::CsaWeights &w = s.w[static_cast<size_t>(c)][static_cast<size_t>(l)];
@@ -197,12 +200,13 @@ EngramSet EngramSet::from(const load::DenseStore &dense, const Config &cfg, int 
   e.shape.streams = cfg.hc;
   e.shape.emb = cfg.engram.width();
   e.shape.eps = static_cast<float>(cfg.rms_eps);
-  for (int l : cfg.engram.layers)
-    if (cfg.owns_engram(l)) e.layers.push_back(l);
+  // A stage with one of the table's layers keeps both entries: the index is also the layer's place in the table's rows.
+  if (std::ranges::any_of(cfg.engram.layers, [&](int l) { return cfg.owns_engram(l); })) e.layers = cfg.engram.layers;
   e.w.assign(static_cast<size_t>(cards), std::vector<k::EngramWeights>(e.layers.size()));
   for (int c = 0; c < cards; ++c)
     for (size_t i = 0; i < e.layers.size(); ++i) {
       const int l = e.layers[i];
+      if (!cfg.owns_engram(l)) continue;
       k::EngramWeights &w = e.w[static_cast<size_t>(c)][i];
       w.kv = mat(dense, c, block_name(l, "engram_kv.weight"), e.shape.kv_n(), e.shape.emb);
       w.gate = f32(dense, c, block_name(l, "engram_gate.weight"), static_cast<size_t>(e.shape.width()));

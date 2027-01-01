@@ -127,6 +127,7 @@ struct Model::PrefixCache {
       Card &K = *cards[static_cast<size_t>(c)];
       size_t off = 0;
       for (int l = cfg.first_layer; l < cfg.layer_end(); ++l) {
+        if (!cfg.owns(l)) continue;
         const auto &w = K.win[static_cast<size_t>(l)];
         if (kv_fmt == k::CsaKvFmt::bf16) {
           q.memcpy(w.rows + static_cast<size_t>(slot) * win_bf_elems, src + off, win_data_bytes);
@@ -222,8 +223,7 @@ namespace {
 
 size_t stage_state_bytes(const Config &cfg, int ring_rows, k::CsaKvFmt fmt) {
   const size_t win_bytes = k::csa_win_bytes(ring_rows, fmt) + k::csa_win_scale_elems(ring_rows, fmt) * 2;
-  size_t total = 0;
-  for (int l = cfg.first_layer; l < cfg.layer_end(); ++l) total += win_bytes;
+  size_t total = static_cast<size_t>(cfg.owned_layers()) * win_bytes;
   for (int l : cfg.kv_sources)
     if (cfg.owns(l) && cfg.ratios[static_cast<size_t>(l)] > 1)
       total += static_cast<size_t>(k::kCsaOpen) * 2 * k::kCsaLat * 4;
@@ -362,6 +362,7 @@ void Model::prefix_copy_stage_state(int slot, std::vector<uint8_t> &buf, bool sa
     const Card &K = *cards_[0];
     size_t off = 0;
     for (int l = cfg_.first_layer; l < cfg_.layer_end(); ++l) {
+      if (!cfg_.owns(l)) continue;
       const auto &w = K.win[static_cast<size_t>(l)];
       if (kv_fmt_ == k::CsaKvFmt::bf16) {
         q.memcpy(buf.data() + off, w.rows + static_cast<size_t>(slot) * win_bf_elems, win_data_bytes);

@@ -79,11 +79,15 @@ struct Config {
 
   int dense_layers = 0;  // no dense-FFN layer: the GLM-shaped code (probe, server) reads it
   // Keep global layer numbers for CSA sources and MoE slots. A zero end selects the whole remaining trunk.
+  // Group A of the A, B, A layout (pp2::Layout) has layers on both sides of group B's [gap_first, gap_end).
   int first_layer = 0, end_layer = 0;
+  int gap_first = 0, gap_end = 0;
   int layer_end() const { return end_layer ? end_layer : layers; }
-  bool owns(int l) const { return first_layer <= l && l < layer_end(); }
+  int owned_layers() const { return layer_end() - first_layer - (gap_end - gap_first); }
+  bool in_gap(int l) const { return gap_first <= l && l < gap_end; }
+  bool owns(int l) const { return first_layer <= l && l < layer_end() && !in_gap(l); }
   // Truncated test packs still need the complete table. Only a pipeline boundary can split its weights.
-  bool owns_engram(int l) const { return first_layer <= l && (!end_layer || l < end_layer); }
+  bool owns_engram(int l) const { return first_layer <= l && (!end_layer || l < end_layer) && !in_gap(l); }
   int moe_slot(int layer) const { return layer >= 0 && layer < layers ? layer : -1; }
   int moe_layers() const { return layers; }
   int shared_inter() const { return shared_experts * moe_inter; }

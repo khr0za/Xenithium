@@ -82,6 +82,7 @@ ExpertExchange::ExpertExchange(Fabric &fab, IqExpertStore &store, const Exchange
   std::vector<uint8_t> hot(n, 0);
   // Slots of another stage have no blob here: they stay cold, get no reads and are never chosen.
   for (int m = t_.first; m < t_.end; ++m) {
+    if (!t_.mine(m)) continue;
     max_stride_ = std::max(max_stride_, store.layout(m).stride);
     for (int e = 0; e < E_; ++e) hot[idx(m, e)] = store.hot(m, e) ? 1 : 0;
   }
@@ -90,7 +91,8 @@ ExpertExchange::ExpertExchange(Fabric &fab, IqExpertStore &store, const Exchange
   wide_ = o.limit;
   if (o.limit > 0 && !o.sync && o.test_random == 0) {
     int spares = 2 * kMaxBatch;
-    for (int m = t_.first; m < t_.end; ++m) spares = std::min(spares, store.spares_free(static_cast<int64_t>(store.layout(m).stride)));
+    for (int m = t_.first; m < t_.end; ++m)
+      if (t_.mine(m)) spares = std::min(spares, store.spares_free(static_cast<int64_t>(store.layout(m).stride)));
     wide_ = std::max(o.limit, spares / 2);
   }
   std::vector<uint32_t> seen(n);
@@ -277,7 +279,7 @@ void ExpertExchange::choose() {
     return;
   }
   // The result has the largest gains first. The ones over the batch size of this step go back to the policy.
-  const auto most = static_cast<size_t>(admit(o_.limit, wide_, st_.picks - picks0, st_.steps - steps0, t_.end - t_.first, t_.topk));
+  const auto most = static_cast<size_t>(admit(o_.limit, wide_, st_.picks - picks0, st_.steps - steps0, t_.owned(), t_.topk));
   for (; chosen_.size() > most; chosen_.pop_back(), ++st_.held) score_->reject(chosen_.back());
   Batch *b = &batch_[0] == copy_ ? &batch_[1] : &batch_[0];
   b->moves.clear();
@@ -552,7 +554,7 @@ std::string ExpertExchange::setup_line() const {
 std::string ExpertExchange::stats_line() const {
   char b[1024];
   const auto &s = st_;
-  const double slot_steps = s.steps ? static_cast<double>(s.steps) * (t_.end - t_.first) : 1.0;
+  const double slot_steps = s.steps ? static_cast<double>(s.steps) * t_.owned() : 1.0;
   std::snprintf(b, sizeof b,
                 "hit rate %.4f (%llu of %llu picks hot, %lld decode steps; per slot and step %.2f unique experts, %.2f cold); %lld exchanges in %lld batches, %lld over the batch size, %lld dropped (%lld: pages not in the cache "
                 "in %d ms); late: worker %lld, copies %lld, counters %lld boundaries; page drops %lld; host %.3f ms per step, worker %.2f ms per batch (wait for "
@@ -580,7 +582,7 @@ int64_t ExpertExchange::check_tables() {
     q.memcpy(tab.data(), t_.tab[static_cast<size_t>(c)], n * sizeof(void *));
     q.memcpy(cold.data(), t_.cold[static_cast<size_t>(c)], n).wait();
     for (int m = t_.first; m < t_.end; ++m)
-      for (int e = 0; e < E_; ++e) {
+      for (int e = 0; e < E_ && t_.mine(m); ++e) {
         const size_t i = idx(m, e);
         const bool ok = store_.hot(m, e) ? tab[i] == store_.card_blob(m, e, c) && cold[i] == 0
                                          : tab[i] == reinterpret_cast<const uint8_t *>(IqExpertStore::handle(m, e)) && cold[i] == kColdFlag;

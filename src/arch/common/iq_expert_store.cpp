@@ -325,7 +325,8 @@ bool IqAdviseWorker::post(const uint64_t *handles, int n) {
 }
 
 static std::vector<size_t> hot_order(const std::vector<size_t> &blob_bytes, int experts, int cards, int64_t budget,
-                                     const std::vector<double> *rank, int first, int end, std::vector<double> &scores) {
+                                     const std::vector<double> *rank, int first, int end, std::vector<double> &scores,
+                                     int gap_first = 0, int gap_end = 0) {
   const int L = static_cast<int>(blob_bytes.size());
   if (!end) end = L;
   if (first < 0 || first > end || end > L) fail("bad MoE slot range");
@@ -333,12 +334,13 @@ static std::vector<size_t> hot_order(const std::vector<size_t> &blob_bytes, int 
   if (rank) {
     if (rank->size() != blob_bytes.size() * experts)
       fail("route counts must be [" + std::to_string(L) + "][" + std::to_string(experts) + "]");
-    return iq_ranked_hot(blob_bytes, experts, cards, cap, *rank, first, end, scores);
+    return iq_ranked_hot(blob_bytes, experts, cards, cap, *rank, first, end, scores, gap_first, gap_end);
   }
   // Without a profile split the budget evenly, lowest expert IDs first.
   std::vector<size_t> order;
   for (int e = 0; e < experts; ++e)
     for (int m = first; m < end; ++m) {
+      if (gap_first <= m && m < gap_end) continue;
       const size_t bytes = blob_bytes[static_cast<size_t>(m)];
       if (bytes > cap) return order;
       cap -= bytes;
@@ -534,8 +536,9 @@ void IqExpertStore::open_shards() {
 
 bool IqExpertStore::native_mx_stage() const {
   return (cards_ == 8 || cards_ == 4) && cfg_.hidden == 5120 && cfg_.inter == 2304 &&
-         std::all_of(slots_.begin() + first_, slots_.begin() + end_, [](const Slot &s) {
-           return s.lay.gu == kernels::IqType::mxfp4 && s.lay.dn == kernels::IqType::mxfp4 && !s.lay.h_pad;
+         std::all_of(own_.begin(), own_.end(), [&](int m) {
+           const auto &lay = slots_[static_cast<size_t>(m)].lay;
+           return lay.gu == kernels::IqType::mxfp4 && lay.dn == kernels::IqType::mxfp4 && !lay.h_pad;
          });
 }
 
@@ -546,15 +549,20 @@ void IqExpertStore::load(const IqStoreOptions &opt) {
   const int L = cfg_.layers, E = cfg_.experts;
   first_ = opt.first_layer;
   end_ = opt.end_layer ? opt.end_layer : L;
+  gap_first_ = opt.gap_first, gap_end_ = opt.gap_end;
   if (first_ < 0 || first_ >= end_ || end_ > L) fail("bad MoE slot range");
+  if (gap_first_ != gap_end_ && (gap_first_ <= first_ || gap_end_ <= gap_first_ || gap_end_ >= end_)) fail("bad MoE slot gap");
+  for (int m = first_; m < end_; ++m)
+    if (m < gap_first_ || m >= gap_end_) own_.push_back(m);
   read_manifest(opt.model_dir + "/native/XIQ.json");
   open_shards();
   std::vector<size_t> mx_saved(static_cast<size_t>(L));
   // Placement and live exchange use a common stride per layer. Include
   // every possible incoming expert, including groups that need raw scales.
   if (cfg_.hidden == 5120 && cfg_.inter == 2304 && (cards_ == 4 || cards_ == 8)) {
-    parallel_for(end_ - first_, std::min(opt.threads, 8), [&](int64_t i) {
-      Slot &s = slots_[static_cast<size_t>(first_ + i)];
+    parallel_for(static_cast<int64_t>(own_.size()), std::min(opt.threads, 8), [&](int64_t i) {
+      const size_t slot = static_cast<size_t>(own_[static_cast<size_t>(i)]);
+      Slot &s = slots_[slot];
       auto &l = s.lay;
       const auto measure = [&](const Part &part, bool down) {
         const Shard &sh = shards_[static_cast<size_t>(part.shard)];
@@ -578,7 +586,7 @@ void IqExpertStore::load(const IqStoreOptions &opt) {
       const size_t max_gu = gu ? std::max(measure(s.gate, false), measure(s.up, false)) : 0;
       const size_t original = l.stride;
       mxgpu::configure(l, max_gu, dn ? measure(s.down, true) : 0);
-      mx_saved[static_cast<size_t>(first_ + i)] = (original - l.stride) * cards_;
+      mx_saved[slot] = (original - l.stride) * cards_;
     });
   }
   advised_ms_ = std::make_unique<std::atomic<uint64_t>[]>(static_cast<size_t>(L) * E);
@@ -587,14 +595,15 @@ void IqExpertStore::load(const IqStoreOptions &opt) {
   std::vector<size_t> bb(static_cast<size_t>(L));
   for (int m = 0; m < L; ++m) bb[static_cast<size_t>(m)] = slots_[static_cast<size_t>(m)].lay.stride;
   // live exchange: `spares` free blobs of each distinct blob size, out of the hot budget
-  std::vector<size_t> sizes(bb.begin() + first_, bb.begin() + end_);
+  std::vector<size_t> sizes;
+  for (const int m : own_) sizes.push_back(bb[static_cast<size_t>(m)]);
   std::sort(sizes.begin(), sizes.end());
   sizes.erase(std::unique(sizes.begin(), sizes.end()), sizes.end());
   if (opt.spares < 0) fail("spares < 0");
   int64_t budget = opt.hot_bytes_per_card;
   // Every expert fits: no exchange can run, and spares could push experts off the cards.
   int64_t all_bytes = 0;
-  for (int m = first_; m < end_; ++m) all_bytes += static_cast<int64_t>(E) * static_cast<int64_t>(bb[static_cast<size_t>(m)]);
+  for (const int m : own_) all_bytes += static_cast<int64_t>(E) * static_cast<int64_t>(bb[static_cast<size_t>(m)]);
   const int spares = budget >= 0 && all_bytes <= budget ? 0 : opt.spares;
   if (spares > 0) {
     int64_t spare_bytes = 0;
@@ -615,12 +624,12 @@ void IqExpertStore::load(const IqStoreOptions &opt) {
     room -= bb[i / E];
   };
   if (!place_late_cold(bb, budget, opt.rank, place))
-    for (size_t i : hot_order(bb, E, cards_, budget, opt.rank, first_, end_, order_key_)) place(i);
+    for (size_t i : hot_order(bb, E, cards_, budget, opt.rank, first_, end_, order_key_, gap_first_, gap_end_)) place(i);
   // A raw-scale layer can stop the prefix while a smaller palette blob
   // still fits. Spend only this stage's remainder, after exchange spares.
   if (opt.rank && budget >= 0 && sizes.size() > 1 && native_mx_stage()) {
     while (room >= sizes.front()) {
-      const size_t i = iq_best_cold(bb, E, first_, end_, room, order_key_, is_hot_);
+      const size_t i = iq_best_cold(bb, E, first_, end_, room, order_key_, is_hot_, gap_first_, gap_end_);
       if (i == is_hot_.size()) break;
       place(i);
     }
@@ -670,7 +679,7 @@ void IqExpertStore::load(const IqStoreOptions &opt) {
   const auto t_g = clk::now();
   gather_hot(opt);
   stats_.gather_s = secs(t_g);
-  for (int m = first_; m < end_; ++m) {
+  for (const int m : own_) {
     const Slot &s = slots_[static_cast<size_t>(m)];
     stats_.cold_bytes += static_cast<uint64_t>(E - hot_[static_cast<size_t>(m)]) * (2 * s.gu_expert + s.dn_expert);
     stats_.mx_hot_saved_bytes += mx_saved[m] * hot_[m];
@@ -695,7 +704,7 @@ void IqExpertStore::load(const IqStoreOptions &opt) {
   if (dfull_ && !needs_pin() && advise_cold_max() > 0) {
     cold_seed_.assign(L, -1);
     if (opt.rank) {
-      for (int m = first_; m < end_; ++m) {
+      for (const int m : own_) {
         const size_t i = iq_best_cold(bb, E, m, m + 1, bb[m], order_key_, is_hot_);
         if (i < is_hot_.size() && order_key_[i] > 0) cold_seed_[m] = static_cast<int>(i % E);
       }
@@ -721,8 +730,9 @@ void IqExpertStore::load(const IqStoreOptions &opt) {
 
 std::vector<size_t> IqExpertStore::cold_keys() const {
   std::vector<size_t> cold;
-  for (size_t i = key(first_, 0); i < key(end_, 0); ++i)
-    if (!is_hot_[i]) cold.push_back(i);
+  for (const int m : own_)
+    for (size_t i = key(m, 0); i < key(m + 1, 0); ++i)
+      if (!is_hot_[i]) cold.push_back(i);
   if (!order_key_.empty())
     std::stable_sort(cold.begin(), cold.end(), [&](size_t a, size_t b) { return order_key_[a] > order_key_[b]; });
   return cold;
@@ -927,7 +937,7 @@ void IqExpertStore::gather_hot(const IqStoreOptions &opt) {
   size_t fill = 0, stage_bytes = 0;
   // Stage in VRAM order so adjacent blobs still merge into one copy.
   std::vector<int> by_slot(static_cast<size_t>(E));
-  for (int m = first_; m < end_; ++m) {
+  for (const int m : own_) {
     for (int e = 0; e < E; ++e) {
       const int slot = slot_[key(m, e)];
       if (slot >= 0) by_slot[static_cast<size_t>(slot)] = e;
@@ -1166,17 +1176,18 @@ bool IqExpertStore::place_late_cold(const std::vector<size_t> &blob_bytes, int64
   if (layer <= 0) return false;
   const int split = static_cast<int>(std::clamp<long long>(layer - cfg_.first_layer, first_, end_));
   uint64_t early = 0;
-  for (int m = first_; m < split; ++m) early += static_cast<uint64_t>(cfg_.experts) * blob_bytes[static_cast<size_t>(m)];
+  for (int m = first_; m < split; ++m)
+    if (m < gap_first_ || m >= gap_end_) early += static_cast<uint64_t>(cfg_.experts) * blob_bytes[static_cast<size_t>(m)];
   const bool fits = budget < 0 || early <= static_cast<uint64_t>(budget);
   if (split == first_ || split == end_ || !fits) {
     std::fprintf(stderr, "iq store: XEN_COLD_LAYER_MIN=%lld not used in slots [%d,%d): %s\n", layer, first_, end_,
                  fits ? "the stage has no slot on one side of it" : "the slots below it do not fit the hot budget");
     return false;
   }
-  for (size_t i : hot_order(blob_bytes, cfg_.experts, cards_, budget, rank, first_, split, order_key_)) place(i);
+  for (size_t i : hot_order(blob_bytes, cfg_.experts, cards_, budget, rank, first_, split, order_key_, gap_first_, gap_end_)) place(i);
   const std::vector<double> early_key = order_key_;
   const int64_t rest = budget < 0 ? budget : budget - static_cast<int64_t>(early);
-  for (size_t i : hot_order(blob_bytes, cfg_.experts, cards_, rest, rank, split, end_, order_key_)) place(i);
+  for (size_t i : hot_order(blob_bytes, cfg_.experts, cards_, rest, rank, split, end_, order_key_, gap_first_, gap_end_)) place(i);
   if (rank) std::copy(early_key.begin() + key(first_, 0), early_key.begin() + key(split, 0), order_key_.begin() + key(first_, 0));
   std::fprintf(stderr, "iq store: XEN_COLD_LAYER_MIN=%lld: slots [%d,%d) have every expert on the cards, cold experts only in [%d,%d)\n",
                layer, first_, split, split, end_);
@@ -1203,7 +1214,7 @@ int64_t IqExpertStore::hot_bytes(int card) const {
 int IqExpertStore::max_cold(int *mp) const {
   check(0, 0, 0);
   int most = -1, at = 0;
-  for (int m = first_; m < end_; ++m)
+  for (const int m : own_)
     if (cfg_.experts - hot_[static_cast<size_t>(m)] > most) most = cfg_.experts - hot_[static_cast<size_t>(m)], at = m;
   if (mp != nullptr) *mp = at;
   return most;
@@ -1265,7 +1276,8 @@ void IqExpertStore::direct_setup(const IqStoreOptions &opt) {
   if (on == "0") return;
   const bool force = on == "1";
   uint64_t slot = 0, cold = 0;
-  for (size_t m = static_cast<size_t>(first_); m < static_cast<size_t>(end_); ++m) {
+  for (const int own : own_) {
+    const auto m = static_cast<size_t>(own);
     // a range that starts off a 4 KiB border takes one page more than its bytes
     const auto pages = [](uint64_t n) { return ((n + kPage - 1) & ~(kPage - 1)) + kPage; };
     slot = std::max(slot, 2 * pages(slots_[m].gu_expert) + pages(slots_[m].dn_expert));
@@ -1318,25 +1330,26 @@ bool IqExpertStore::full_setup(const IqStoreOptions &opt, uint64_t bound, uint64
   // takes 9,400,320 bytes per expert on TP8, a multiple of the page size.
   const bool shard = pack && native_mx_stage();
   dclass_.assign(static_cast<size_t>(L), 0);
-  for (int m = first_; m < end_; ++m)
+  for (const int m : own_)
     for (int e = 0; e < E; ++e) {
       const DirectParts p = direct_parts(m, e);
       dclass_[static_cast<size_t>(m)] = std::max<size_t>(dclass_[static_cast<size_t>(m)], p.len[0] + p.len[1] + p.len[2]);
     }
   // File reads still need the leading and trailing bytes of aligned pages.
   // Reserve that space once per reader, outside the resident weight data.
-  const size_t read_bytes = *std::max_element(dclass_.begin() + first_, dclass_.begin() + end_);
+  const size_t read_bytes = *std::max_element(dclass_.begin() + first_, dclass_.begin() + end_);  // a gap's slots hold 0
   if (shard)
-    for (int m = first_; m < end_; ++m) {
+    for (const int m : own_) {
       const Slot &s = slots_[static_cast<size_t>(m)];
       dclass_[static_cast<size_t>(m)] = 2 * s.gu_expert + s.dn_expert;
     }
-  std::vector<size_t> sizes(dclass_.begin() + first_, dclass_.begin() + end_);
+  std::vector<size_t> sizes;
+  for (const int m : own_) sizes.push_back(dclass_[static_cast<size_t>(m)]);
   std::sort(sizes.begin(), sizes.end());
   sizes.erase(std::unique(sizes.begin(), sizes.end()), sizes.end());
   uint64_t need = 0, all_bytes = 0;
   int cold = 0;
-  for (int m = first_; m < end_; ++m) {
+  for (const int m : own_) {
     need += static_cast<uint64_t>(E - hot_[static_cast<size_t>(m)]) * dclass_[static_cast<size_t>(m)];
     all_bytes += static_cast<uint64_t>(E) * dclass_[static_cast<size_t>(m)];
     cold += E - hot_[static_cast<size_t>(m)];
@@ -1344,7 +1357,7 @@ bool IqExpertStore::full_setup(const IqStoreOptions &opt, uint64_t bound, uint64
   dmirror_ = false;
   if (util::env_is_one("XEN_DIRECT_MIRROR")) {
     dmirror_ = opt.spares > 0 && all_bytes <= bound;
-    if (dmirror_) need = all_bytes, cold = (end_ - first_) * E;
+    if (dmirror_) need = all_bytes, cold = static_cast<int>(own_.size()) * E;
     else
       std::fprintf(stderr, "iq store: XEN_DIRECT_MIRROR=1 not used: %s (every expert takes %.2f GiB, the cache's size is %.2f GiB)\n",
                    opt.spares > 0 ? "the mirror does not fit" : "live exchange is off, so no expert leaves the cards",
@@ -1397,7 +1410,7 @@ bool IqExpertStore::full_setup(const IqStoreOptions &opt, uint64_t bound, uint64
   size_t at = 0;
   int s = 0;
   std::vector<int> order;
-  for (int m = first_; m < end_; ++m)
+  for (const int m : own_)
     for (int e = 0; e < E; ++e) {
       if (is_hot_[key(m, e)] && !dmirror_) continue;
       dext_off_[static_cast<size_t>(s)] = at, dext_bytes_[static_cast<size_t>(s)] = dclass_[static_cast<size_t>(m)];
@@ -1912,7 +1925,7 @@ void IqExpertStore::advise_resident(void *ctx, const uint64_t *handles, int n) {
 
 int IqExpertStore::advise_cold(int layer, const int *expert_ids, int count, int card) {
   if (card < 0 || size_t(card) >= cold_lanes_.size() || layer < first_ || layer >= end_) return 0;
-  const int next = layer + 1;
+  const int next = layer + 1 == gap_first_ && gap_end_ > gap_first_ ? end_ : layer + 1;  // the next slot can be another stage's
   const int e = cold_lanes_[card].predictor.predict(layer, expert_ids, count, dslot_of_, next < end_ ? cold_seed_[next] : -1);
   if (e < 0) return 0;
 #if defined(__x86_64__)

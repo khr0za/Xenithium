@@ -2261,6 +2261,7 @@ void Model::setup_group(const l0::Loader &loader) {
   const PromptStreamEnv pse = prompt_stream_env();
   bool any_mxfp4 = false;
   for (int m = cfg_.first_layer; m < cfg_.layer_end(); ++m) {
+    if (!cfg_.owns(m)) continue;
     const auto &ly = experts_->layout(m);
     if (ly.gu == k::IqType::mxfp4 || ly.dn == k::IqType::mxfp4) any_mxfp4 = true;
   }
@@ -2388,7 +2389,7 @@ void Model::setup_group(const l0::Loader &loader) {
   auto da8_bytes = [&](size_t rows, int pass) { return da8_q_bytes(rows, pass) + da8_s_bytes(rows, pass); };
   const int default_want = opt_.pp2_tp4 ? 1024 : (resident ? 8192 : 4096);
   const int want = std::max(cap, env_int("XEN_DS_PROMPT_GROUP_ROWS", default_want)) / cap * cap;
-  const bool stage_eng = !pp_ && (resident || cold_stream_want) && table_ != nullptr;
+  const bool stage_eng = (resident || cold_stream_want) && table_ != nullptr;
   const bool raw_eng_stage = stage_eng && table_->prewarmed();
   const size_t eng_stage_row_bytes =
       raw_eng_stage ? static_cast<size_t>(kEngramLayers) * kEngramCols * table_->row_bytes()
@@ -2406,7 +2407,7 @@ void Model::setup_group(const l0::Loader &loader) {
   bspec.idx_dim = k::kCsaIdxDim;
   bspec.eng_kv_n = sets_->eng.shape.kv_n();
   bspec.eng_emb = sets_->eng.shape.emb;
-  bspec.has_engram = !pp_ && !sets_->eng.layers.empty();
+  bspec.has_engram = !sets_->eng.layers.empty();
   bspec.staged_engram = stage_eng;
   const bool wire_eligible = (resident || cold_stream_want) && cap == k::row_shape(cap) && cap >= k::kStepRows32 &&
                              !profiling_ && !part_prof_ &&
@@ -2420,7 +2421,9 @@ void Model::setup_group(const l0::Loader &loader) {
                     : 0;
   // S0 and TP8 stage both Engram tables (raw MXFP8/quantized bytes when prewarmed: -46.9 MiB at 4K, -93.8 MiB at 8K).
   // S1 receives the next residual and lagged mix while the current group uses the first pair.
-  const size_t extra = pp_ ? W * 2 + sizeof(k::MhcMix) : (stage_eng ? eng_stage_row_bytes : 0);
+  // In the A, B, A layout both groups receive, and group A also keeps the rows of its second part.
+  const size_t pairs = aba_ ? (pp_ ? 2 : 1) : pp_ ? 1 : 0;
+  const size_t extra = pairs * (W * 2 + sizeof(k::MhcMix)) + (stage_eng ? eng_stage_row_bytes : 0);
   auto group_bytes = [&](size_t rows) {
     return (rows + Rcap) * (per_row + extra) + bytes32(rows / cap * k::kSegRec) + rows / cap * sel_bytes +
            (cpu_on_ ? size_t{4096} : size_t{0});
@@ -2437,7 +2440,7 @@ void Model::setup_group(const l0::Loader &loader) {
   } else {
     size_t max_stride = 0;
     for (int m = cfg_.first_layer; m < cfg_.layer_end(); ++m)
-      max_stride = std::max(max_stride, experts_->layout(m).stride);
+      if (cfg_.owns(m)) max_stride = std::max(max_stride, experts_->layout(m).stride);
     const size_t tables = static_cast<size_t>(E) * 8 * ((E + 3) / 4);
     auto cold_stream_min = [&](size_t rows) {
       const int pr = std::min<int>(static_cast<int>(rows), pse.pass_rows);
@@ -2506,10 +2509,15 @@ void Model::setup_group(const l0::Loader &loader) {
     P.x = static_cast<bf16 *>(dev(Rd * H * 2));
     P.y = static_cast<bf16 *>(dev(Rd * H * 2));
     P.mix = static_cast<k::MhcMix *>(dev(Rd * sizeof(k::MhcMix)));
-    if (pp_) {
+    if (pairs > 0) {
       P.next_res = static_cast<bf16 *>(dev(Rd * W * 2));
       P.next_mix = static_cast<k::MhcMix *>(dev(Rd * sizeof(k::MhcMix)));
-    } else if (stage_eng) {
+    }
+    if (pairs > 1) {
+      P.back_res = static_cast<bf16 *>(dev(Rd * W * 2));
+      P.back_mix = static_cast<k::MhcMix *>(dev(Rd * sizeof(k::MhcMix)));
+    }
+    if (stage_eng) {
       P.eng = static_cast<bf16 *>(dev(Rd * eng_stage_row_bytes));
       const auto family = l0::query_queue_families(fab_.ze_device(static_cast<size_t>(c)));
       if (!profiling_ && !part_prof_ && family.copy >= 0 && family.copy != family.compute) {
@@ -2618,6 +2626,7 @@ void Model::setup_group(const l0::Loader &loader) {
                t == k::IqType::q3_k || t == k::IqType::q4_k || t == k::IqType::q6_k || t == k::IqType::mxfp4;
       };
       for (int m = cfg_.first_layer; m < cfg_.layer_end(); ++m) {
+        if (!cfg_.owns(m)) continue;
         const auto &layout = experts_->layout(m);
         supported &= has_gu_dpas(layout.gu) && has_dn_dpas(layout.dn);
       }
@@ -2628,11 +2637,11 @@ void Model::setup_group(const l0::Loader &loader) {
       stream_note = "; stream off (the live expert exchange is on; XEN_DS_PROMPT_STREAM_XCHG=1 keeps it on)";
     } else if (sbudget > 0) {
       for (int m = cfg_.first_layer; m < cfg_.layer_end(); ++m)
-        grp->stride = std::max(grp->stride, experts_->layout(m).stride);
+        if (cfg_.owns(m)) grp->stride = std::max(grp->stride, experts_->layout(m).stride);
       bool any_resident = resident;
       if (!any_resident && experts_)
         for (int l = cfg_.first_layer; l < cfg_.layer_end(); ++l)
-          any_resident |= experts_->layer_all_resident(l);
+          any_resident |= cfg_.owns(l) && experts_->layer_all_resident(l);
       const size_t router = any_resident ? Rg * E * 4 : 0;
       const int PR = resident ? plan.pass : std::min(G, pse.pass_rows);
       grp->ratio = resident ? pse.ratio : pse.ratio_for(cold_mxfp4);
@@ -2647,7 +2656,7 @@ void Model::setup_group(const l0::Loader &loader) {
       int max_cold_layer = 0;
       if (!resident) {
         for (int m = cfg_.first_layer; m < cfg_.layer_end(); ++m)
-          max_cold_layer = std::max(max_cold_layer, E - experts_->hot_count(m));
+          if (cfg_.owns(m)) max_cold_layer = std::max(max_cold_layer, E - experts_->hot_count(m));
       }
       const ColdStreamPlan cplan =
           !resident ? plan_cold_stream_partition(G, cap, k::kPairRows, grp->stride, max_cold_layer, cs.top_k,
@@ -2721,7 +2730,7 @@ void Model::setup_group(const l0::Loader &loader) {
           }
           std::vector<const uint8_t *> hot(static_cast<size_t>(M) * E, nullptr);
           for (int m = cfg_.first_layer; m < cfg_.layer_end(); ++m)
-            for (int e = 0; e < E; ++e)
+            for (int e = 0; e < E && cfg_.owns(m); ++e)
               if (experts_->hot(m, e)) hot[static_cast<size_t>(m) * E + e] = experts_->card_blob(m, e, c);
           T.hot = static_cast<const uint8_t **>(dev(hot.size() * 8));
           q.memcpy(T.hot, hot.data(), hot.size() * 8).wait();
@@ -2839,7 +2848,7 @@ void Model::setup_group(const l0::Loader &loader) {
     release_group();
     return;
   }
-  if (!pp_) {
+  if (embeds() || table_) {
     grp->ids = static_cast<int32_t *>(fab_.alloc_host(Rg * sizeof(int32_t)));
     pin_bytes += Rg * sizeof(int32_t);
     const size_t eng_bytes = Rg * eng_stage_row_bytes;
@@ -3118,6 +3127,7 @@ void Model::prompt(const int32_t *tokens, int n, bool all_heads, const std::func
   const int64_t noted = prompt_end_[slot] > pos_[slot] ? prompt_end_[slot] : 0;
   const int64_t scope_end = prompt_skip_target(pos_[slot], n, noted, group_rows_, snap_capacity(), kPrefixAlign, true);
   PromptScope pscope(this, scope_end);
+  if (aba_ && group_rows_) return aba_groups(tokens, n, all_heads, each, slot);
   if (pp_ && group_rows_) return pipeline_groups(tokens, n, all_heads, each, slot);
   if (pp_) return pipeline_step(tokens, n, &slot, false, true, all_heads, each);
   if (group_) {
@@ -3146,9 +3156,37 @@ void Model::prefill_group(const int32_t *tokens, int n, bool all_heads, const st
   PromptScope pscope(this, scope_end);
   if (pp_) {
     if (n < 1 || n > group_rows_) throw std::invalid_argument("deepseek41 PP2: invalid group length");
-    return pipeline_groups(tokens, n, all_heads, each, slot);
+    return aba_ ? aba_groups(tokens, n, all_heads, each, slot) : pipeline_groups(tokens, n, all_heads, each, slot);
   }
   run_group(tokens, n, all_heads, each, slot, true);
+}
+
+// The passes of run_group for n rows. batch_csa: the parallel pass also batches the attention, so it can leave out rows.
+Model::GroupMode Model::group_mode(int n) const {
+  const Group &G = *group_;
+  const int cap = step_cap_, NC = (n + cap - 1) / cap;
+  GroupMode g;
+  // Both resident packs and cold streaming packs (with G.stream + T.yf + T.hsc) use batched CSA,
+  // batched Engram, PromptSkipPlan, and folded wire reductions; keep conservative checks for probe profiling.
+  g.fast_hw = (opt_.pp2_tp4 || (nc_ == 8 && cards_[0]->pw.quad.dma.on())) && !profiling_ && !part_prof_;
+  g.resident = !cpu_on_ && g.fast_hw;
+  g.cold_fast = cpu_on_ && g.fast_hw && G.stream && G.st[0].yf != nullptr && G.st[0].hsc.count != nullptr;
+  g.chk = env_int("XEN_DS_GROUP_CHECK", (g.resident || g.cold_fast) ? 0 : nc_ >= 4 ? 2 : 1);
+  g.drain_b = g.chk > 1 || env_int("XEN_DS_PASSB_DRAIN", !(g.resident || g.cold_fast) && nc_ >= 4 ? 1 : 0) != 0;
+  g.parallel = (g.resident || g.cold_fast) && NC > 1 && g.chk == 0 && !g.drain_b && cap == k::row_shape(cap) &&
+               cap >= k::kStepRows32 && !(kv_tier_ && kv_tier_->has_cold_pages());
+  std::lock_guard<std::mutex> lk(g_batch_mu);
+  const auto it = g_batch_state.find(&G);
+  g.batch_csa = g.parallel && kv_fmt_ == k::CsaKvFmt::bf16 && it != g_batch_state.end() && it->second.slab[0] &&
+                it->second.layout.csa_rows >= cap;
+  return g;
+}
+
+// The prompt end of run_group's PromptSkipPlan for a call of n rows at pos0. Both groups of the A, B, A layout take this
+// model's answer: they must leave out the same rows.
+int64_t Model::group_target(int slot, int64_t pos0, int n, bool project) const {
+  const int64_t noted = prompt_end_[slot] > pos0 ? prompt_end_[slot] : 0;
+  return active_prompt_end(this, prompt_skip_target(pos0, n, noted, group_rows_, snap_capacity(), kPrefixAlign, project));
 }
 
 void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::function<void(int, int)> &each,
@@ -3171,7 +3209,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
     const int E = cfg_.experts, M = cfg_.moe_layers();
     std::vector<const uint8_t *> hot(static_cast<size_t>(M) * E, nullptr);
     for (int c = 0; c < nc_; ++c) {
-      for (int m = cfg_.first_layer; m < cfg_.layer_end(); ++m)
+      for (int m = cfg_.first_layer; m < cfg_.layer_end(); ++m)  // one part of group A: the other part does the same
         for (int e = 0; e < E; ++e) hot[static_cast<size_t>(m) * E + e] = experts_->hot(m, e) ? experts_->card_blob(m, e, c) : nullptr;
       sycl::event ev = fab_.compute(static_cast<size_t>(c)).memcpy(G.st[c].hot, hot.data(), hot.size() * 8);
       const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(kGroupWaitMs);
@@ -3256,7 +3294,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
   if (pf_prof) G.st[0].rsc.mark = &pf_moe_part;
   // One pinned source per group, valid until the final head wait. The gather
   // writes directly to each card's residual while the host reads Engram rows.
-  if (!pp_) std::memcpy(G.ids, tokens, static_cast<size_t>(n) * sizeof(int32_t));
+  if (embeds()) std::memcpy(G.ids, tokens, static_cast<size_t>(n) * sizeof(int32_t));
   for (int ch = 0; ch < NC; ++ch) {
     G.seg_host[static_cast<size_t>(ch) * k::kSegRec + k::kSegPos] = static_cast<int32_t>(pos0 + ch * cap);
     G.seg_host[static_cast<size_t>(ch) * k::kSegRec + k::kSegSlot] = slot;
@@ -3264,8 +3302,8 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
   pf_mark(-1);
   for (int c = 0; c < nc_; ++c) {
     fab_.compute(c).memcpy(G.card[c].seg, G.seg_host, static_cast<size_t>(NC) * k::kSegRec * 4);
-    if (!pp_) head_->embed_group(c, G.ids, n, G.card[c].res);
-    if (c == 0 && !pp_) pf_mark(kPfHead);
+    if (embeds()) head_->embed_group(c, G.ids, n, G.card[c].res);
+    if (c == 0 && embeds()) pf_mark(kPfHead);
     if (cpu_on_) G.pool[c].chunks = NC, G.pool[c].mail = G.card[c].mail, G.pool[c].x = reinterpret_cast<const uint16_t *>(G.card[c].xh);
   }
   // Taps use absolute positions without segment records, including on PP2 stage 1.
@@ -3275,7 +3313,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
   // Engram layer ei uploads behind the routed experts of this layer, where the wire is idle.
   const int upload_first = S.eng.layers.empty() ? -1 : S.eng.layers[0] - 1;
   auto upload_layer = [upload_first](int ei) { return upload_first + ei; };
-  const bool raw_gpu = !pp_ && G.card[0].eng != nullptr && table_ && table_->prewarmed();
+  const bool raw_gpu = G.card[0].eng != nullptr && step_table() && table_->prewarmed();
   const bool async_eng = n >= 16 || NC > 1;
   auto prepare_raw_layer = [&](int ei) {
     if (!cfg_.owns(S.eng.layers[ei])) return;
@@ -3359,7 +3397,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
       eng_ids_.resize(static_cast<size_t>(n) * kEngramRowsPerToken);
       table_ids(tokens, n, pos0, slot, 0);
     }
-  } else if (!pp_) {
+  } else if (step_table()) {
     // Fallback for non-prewarmed or unstaged tables: gather BF16 via table_rows.
     gather_l1 = std::async(NC > 1 ? std::launch::async : std::launch::deferred, [&] {
       auto upload = [&](int ei, int first, int count) {
@@ -3383,23 +3421,13 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
   }
   uint64_t cold_pairs = 0;
   double ta = 0, tp = 0, tb = 0;
-  // Both resident packs and cold streaming packs (with G.stream + T.yf + T.hsc) use batched CSA,
-  // batched Engram, PromptSkipPlan, and folded wire reductions; keep conservative checks for probe profiling.
-  const bool fast_hw = (opt_.pp2_tp4 || (nc_ == 8 && cards_[0]->pw.quad.dma.on())) &&
-                       !profiling_ && !part_prof_;
-  const bool resident = !cpu_on_ && fast_hw;
+  const auto [fast_hw, resident, cold_fast, parallel, drain_b, batch_csa, chk] = group_mode(n);
   std::vector<uint8_t> resident_layer(static_cast<size_t>(L), 0u);
   for (int l = cfg_.first_layer; l < L; ++l) {
     const bool all_res = !cpu_on_ || (G.stream && G.st[0].rsc.logits != nullptr && experts_ &&
                                       experts_->layer_all_resident(l));
     resident_layer[static_cast<size_t>(l)] = (fast_hw && all_res) ? 1u : 0u;
   }
-  const bool cold_fast = cpu_on_ && fast_hw && G.stream && G.st[0].yf != nullptr && G.st[0].hsc.count != nullptr;
-  const int chk = env_int("XEN_DS_GROUP_CHECK", (resident || cold_fast) ? 0 : nc_ >= 4 ? 2 : 1);
-  const bool drain_b = chk > 1 || env_int("XEN_DS_PASSB_DRAIN", !(resident || cold_fast) && nc_ >= 4 ? 1 : 0) != 0;
-  const bool parallel = (resident || cold_fast) && NC > 1 && chk == 0 && !drain_b &&
-                        cap == k::row_shape(cap) && cap >= k::kStepRows32 &&
-                        !(kv_tier_ && kv_tier_->has_cold_pages());
   bool serve_armed = false;
   GroupBatchState *bstate = nullptr;
   {
@@ -3421,10 +3449,11 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
   for (int eng_l : cfg_.engram.layers) last_state_layer = std::max(last_state_layer, eng_l);
   const int64_t noted_end = prompt_end_[slot] > pos0 ? prompt_end_[slot] : 0;
   const int64_t fallback_end = prompt_skip_target(pos0, n, noted_end, G.rows, snap_capacity(), kPrefixAlign, project);
-  const int64_t prompt_end = active_prompt_end(this, fallback_end);
-  const int spark_tail = (head_->spark || dspark_) ? DSpark::feature_rows : 0;
+  const int64_t prompt_end = group_end_ >= 0 ? group_end_ : active_prompt_end(this, fallback_end);
+  const int spark_tail = (head_->spark || dspark_ || feeds_drafter_) ? DSpark::feature_rows : 0;
   const PromptSkipPlan skip = PromptSkipPlan::make(
-      cfg_.layers, last_state_layer, cfg_.window, prompt_end, all_heads, cfg_.owns(cfg_.layers - 1), spark_tail);
+      cfg_.layers, last_state_layer, cfg_.window, prompt_end, all_heads,
+      group_skip_ && (cfg_.owns(cfg_.layers - 1) || (aba_ && cfg_.owns(last_state_layer))), spark_tail);
   bool skip_used_parallel = false;
   // Each card writes its own entries. each_card joins before the next layer.
   bool input_ready[kMaxCards]{};
@@ -3504,7 +3533,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
       k::MhcMix *mix = G.card[c].mix + static_cast<size_t>(r0);
       const k::MhcMix *prev = l == 0 ? nullptr : mix;
       if (ei >= 0) {
-        if (l > 0) {
+        if (l > cfg_.first_layer) {  // the sender ran the post of the layer before the first one
           k::mhc_post(q, hs, rows, res, y, mix);
           if (c == 0) pf_mark(kPfMhc);
         }
@@ -4118,7 +4147,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
       }
     };
     if (parallel) {
-      const bool can_batch_csa = kv_fmt_ == k::CsaKvFmt::bf16 && bstate && bstate->slab[0] && bstate->layout.csa_rows >= cap;
+      const bool can_batch_csa = batch_csa;
       const bool use_skip = skip.active && can_batch_csa;
       const int prep0 = use_skip ? skip.prep_row0(l, pos0, n) : 0;
       const int win0 = use_skip ? skip.win_prep_row0(l, pos0, n) : 0;
@@ -4670,9 +4699,13 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
   if (!cfg_.owns(cfg_.layers - 1)) {
     // Stage 0 hands off every row after F19. Its queued peer copies
     // fence these writes before the next group reuses the pinned inputs.
+    // Group B of the A, B, A layout hands off only the rows that the layers after it read.
     hs.rows_cap = n;
-    for (int c = 0; c < nc_; ++c)
-      k::mhc_post(fab_.compute(c), hs, n, res_of(c, 0), y_of(c, 0), mix_of(c, 0));
+    const int row0 = skip_used_parallel ? skip.prep_row0(L, pos0, n) : 0;
+    for (int c = 0; c < nc_ && row0 < n; ++c)
+      k::mhc_post(fab_.compute(c), hs, n - row0, G.card[c].res + static_cast<size_t>(row0) * W,
+                  G.card[c].y + static_cast<size_t>(row0) * H, G.card[c].mix + row0);
+    group_row0_ = row0;
     pf_mark(kPfMhc);
     if (serve_armed) {
       if (check_queues(false)) wire_check("stage 0 prompt group");
@@ -4734,7 +4767,9 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
   const bool was_skipped = prompt_skipped_[slot];
   const int64_t prev_skip_target = get_skip_target(this, slot);
   pos_[slot] += n;
-  if (skip_used_parallel && pos_[slot] < prompt_end) {
+  if (part_ == Part::front) {
+    // The slot's prompt state belongs to the second part, which runs these rows later.
+  } else if (skip_used_parallel && pos_[slot] < prompt_end) {
     prompt_skipped_[slot] = true;
     set_skip_target(this, slot, prompt_end);
   } else if (pos_[slot] >= prompt_end) {
@@ -4748,7 +4783,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
       set_skip_target(this, slot, 0);
     }
   }
-  if (prompt_end_[slot] > 0 && pos_[slot] >= prompt_end_[slot]) {
+  if (part_ != Part::front && prompt_end_[slot] > 0 && pos_[slot] >= prompt_end_[slot]) {
     prompt_end_[slot] = 0;
     prompt_skipped_[slot] = false;
     set_skip_target(this, slot, 0);
@@ -4797,7 +4832,9 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
     const double dense_ms = ms[kPfDense] + ms[kPfHead];
     const double gpu_sum = dense_ms + ms[kPfCsaIdx] + ms[kPfCsaAttn] + ms[kPfEngram] + ms[kPfMoe] + ms[kPfWire] + ms[kPfMhc];
     const double host_other = std::max(0.0, wall_ms - gpu_sum);
-    const std::string stage = opt_.pp2_tp4 ? (cfg_.owns(cfg_.layers - 1) ? "PP2-S1" : "PP2-S0") : ("TP" + std::to_string(nc_));
+    const std::string stage = aba_            ? (!pp_ ? "PP2-B" : part_ == Part::front ? "PP2-A1" : "PP2-A2")
+                              : opt_.pp2_tp4 ? (cfg_.owns(cfg_.layers - 1) ? "PP2-S1" : "PP2-S0")
+                                             : ("TP" + std::to_string(nc_));
     std::fprintf(stderr,
                  "[KPROF] [PFPROF] deepseek41 prefill stage=%s pos0=%lld rows=%d parallel=%d wall=%.2fms gpu=%.2fms | "
                  "dense=%.2f (head=%.2f) csa_idx=%.2f csa_attn=%.2f engram=%.2f moe=%.2f wire=%.2f mhc=%.2f host_other=%.2f ms\n",

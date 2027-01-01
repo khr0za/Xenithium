@@ -1,6 +1,7 @@
 // Xenithium · deepseek41 Model internals (model.cpp). Not a public header.
 #pragma once
 
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -18,7 +19,8 @@ struct Model::Pipeline {
   Pipeline(const l0::Loader &loader, Fabric &parent, const std::string &dir, ModelOptions options);
   Fabric first, second;
   Model encoder;
-  pp2::Handoff handoff[2];
+  pp2::Handoff handoff[2];  // cards 0-3 to cards 4-7
+  pp2::Handoff front[2];    // cards 4-7 to cards 0-3: the A, B, A layout only
   pp2::Carry carry;
   bool continuous;
   struct Preview {
@@ -28,6 +30,34 @@ struct Model::Pipeline {
     int width = 1;
   } preview;
   std::vector<int32_t> prefix;
+};
+
+// One part of group A's layers (Model::Part). The same thread runs the two parts one after the other.
+struct Model::Turn {
+  Turn(Model &model, Part part) : m(model), cfg(model.cfg_) {
+    if (m.part_ != Part::all || cfg.gap_end <= cfg.gap_first) throw std::logic_error("deepseek41 PP2: no such part of the layers");
+    m.part_ = part;
+    if (part == Part::front) m.cfg_.end_layer = cfg.gap_first;
+    else m.cfg_.first_layer = cfg.gap_end;
+    m.cfg_.gap_first = m.cfg_.gap_end = 0;
+    swap();
+  }
+  ~Turn() {
+    swap();
+    m.cfg_.first_layer = cfg.first_layer, m.cfg_.end_layer = cfg.end_layer;
+    m.cfg_.gap_first = cfg.gap_first, m.cfg_.gap_end = cfg.gap_end;
+    m.part_ = Part::all;
+  }
+  Turn(const Turn &) = delete;
+  Turn &operator=(const Turn &) = delete;
+
+ private:
+  void swap();
+  Model &m;
+  struct Range {
+    int first_layer, end_layer, gap_first, gap_end;
+    explicit Range(const Config &c) : first_layer(c.first_layer), end_layer(c.end_layer), gap_first(c.gap_first), gap_end(c.gap_end) {}
+  } cfg;
 };
 
 struct Model::Sets {
@@ -119,6 +149,9 @@ struct Model::Group {
     // PP2 receives the next group here while this card reads res and mix.
     sycl::ext::oneapi::bfloat16 *next_res = nullptr;
     kernels::MhcMix *next_mix = nullptr;
+    // The A, B, A layout, group A: the rows of its second part. group B fills next_res while this card reads back_res.
+    sycl::ext::oneapi::bfloat16 *back_res = nullptr;
+    kernels::MhcMix *back_mix = nullptr;
     kernels::MhcMix *mix = nullptr;
     int32_t *seg = nullptr;                          // [chunks][kSegRec]
     uint32_t *state = nullptr;                       // pass A's route state (moe_cpu_state_init)

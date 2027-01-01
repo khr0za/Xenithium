@@ -43,7 +43,7 @@ constexpr int kMaxExperts = 1024, kMaxTopk = 16;  // kernels::kMoeMaxExperts / k
 
 int64_t slot_state_bytes(const Config &c, int64_t context) {
   const int64_t lat = kernels::kCsaLat, idx = kernels::kCsaIdxDim;
-  int64_t bytes = static_cast<int64_t>(c.layer_end() - c.first_layer) * kSlotRing * lat * 2;
+  int64_t bytes = static_cast<int64_t>(c.owned_layers()) * kSlotRing * lat * 2;
   for (const int l : c.kv_sources) {
     if (!c.needs_kv_cache(l)) continue;
     const int ratio = c.ratios[static_cast<size_t>(l)];
@@ -708,6 +708,7 @@ std::vector<model::DenseSpec> dense_plan(const Config &c_, const model::Checkpoi
     add("output_norm.weight", R, RAW, Component::norm, -1);
   }
   for (int l = c_.first_layer; l < c_.layer_end(); ++l) {
+    if (!c_.owns(l)) continue;
     auto B = [&](const char *rest) { return block_name(l, rest); };
     add(B("attn_norm.weight"), R, RAW, Component::norm, l);
     add(B("ffn_norm.weight"), R, RAW, Component::norm, l);

@@ -163,10 +163,11 @@ struct IqMxSlab {
 // give layers different strides. Keep the ranked prefix and use any gap
 // for smaller blobs. The same rule seeds the next-layer cold prediction.
 inline size_t iq_best_cold(const std::vector<size_t> &bytes, int experts, int first, int end, uint64_t room,
-                           const std::vector<double> &scores, const std::vector<uint8_t> &hot) {
+                           const std::vector<double> &scores, const std::vector<uint8_t> &hot, int gap_first = 0,
+                           int gap_end = 0) {
   size_t best = hot.size();
   for (int m = first; m < end; ++m) {
-    if (bytes[m] > room) continue;
+    if (bytes[m] > room || (gap_first <= m && m < gap_end)) continue;
     for (int e = 0; e < experts; ++e) {
       const size_t i = size_t(m) * experts + e;
       if (!hot[i] && (best == hot.size() || scores[i] > scores[best])) best = i;
@@ -297,6 +298,8 @@ struct IqStoreOptions {
   // Pipeline stage: own MoE slots [first_layer, end_layer). Zero end means all remaining slots.
   // The manifest, ranks and cold handles keep their original slot numbers.
   int first_layer = 0, end_layer = 0;
+  // Slots [gap_first, gap_end) inside that range belong to another stage (deepseek41's A, B, A layout).
+  int gap_first = 0, gap_end = 0;
 };
 
 // The direct cache's counters, from load on. A pin counts once for each card that asks.
@@ -622,6 +625,8 @@ class IqExpertStore {
   IqStoreConfig cfg_;
   int cards_ = 0;
   int first_ = 0, end_ = 0;
+  int gap_first_ = 0, gap_end_ = 0;
+  std::vector<int> own_;  // the slots of [first_, end_) outside the gap
   bool loaded_ = false;
   std::vector<Slot> slots_;          // [m]
   std::vector<Shard> shards_;
