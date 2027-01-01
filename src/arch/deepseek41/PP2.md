@@ -42,7 +42,7 @@ By default each card runs 16 of the 64 heads for every row, and the four cards a
 
 ## Window rows of large groups
 
-The slab of the batched attention has the finished `attn_output_a` rows at offset 0. On four cards they take 4 KiB a row, and the window rows lie at 2.5 to 3.5 KiB a row. So a batch of more than about 800 of 1,024 rows covers its newest window rows before `csa_win_commit` saves them. The next row group, or the first decode steps, then attends to wrong window rows. Both settings above save the window rows first. The one-split layout still has the old order, so that its earlier results stay repeatable: `before_oa` in `model_group.cpp` is the place to change it. Nobody measured the effect on the output. TP8 has no overlap.
+Until commit 04daced3 the scratch plan put the finished `attn_output_a` rows over the group's window rows. On four cards a group of 801 to 1,024 rows lost its newest window rows that way, before `csa_win_commit` saved them. The next row group, or the first decode steps, then attended to wrong rows. Groups of 1,024 rows need experts in system RAM and more than 2,048 fresh tokens in one prompt call. Nobody measured the effect on text. `plan_prefill_batch` now gives `attn_output_a` the place of the finished q values, in every layout.
 
 ## GPU test
 

@@ -31,7 +31,6 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
-#include <utility>
 
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/oneapi/backend/level_zero.hpp>
@@ -3800,7 +3799,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
       // The attention of B_out output rows with the `hq` heads of `w`. y_own null: FP32 partials of this card's heads. Else `w`
       // has all heads, and the finished rows go to y_own.
       auto attend = [&](const k::CsaWeights &w, int hq, int part, bf16 *y_own, int pos_base, int out_local0, int B_out, int g_out0,
-                        int pos_out_base, bool reuse, const bf16 *qr_src, const bf16 *win_src, auto &&after_attention) {
+                        int pos_out_base, bool reuse, const bf16 *qr_src, const bf16 *win_src) {
         if (B_out > 0) {
           k::pf_dense(q, B_out, w.qb, qr_src + static_cast<size_t>(out_local0) * QR, QR,
                       k::PfOut{yq_buf, nullptr, hq * kCsaL}, a8);
@@ -3869,7 +3868,6 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
                                   K.win[ls].rows, win_src, src_kv, src_sel, g_out0, yq_buf, ol_buf);
           }
           if (c == 0) pf_mark(kPfCsaAttn);
-          after_attention();
           if (hq == kCsaG) {
             k::pf_dense(q, B_out, w.oa, ol_buf, hq * kCsaL, k::PfOut{nullptr, oa_buf, w.oa.n}, a8);
           } else {
@@ -3890,30 +3888,20 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
       };
       auto run_csa_attn_out = [&](int b0, int B, int pos_base, int out_local0, int B_out, int g_out0, int pos_out_base,
                                   bool reuse, const bf16 *qr_src, const bf16 *win_src) {
-        // Commit the newest window rows into the persistent slot ring after attention read old positions.
-        bool committed = false;
-        auto commit = [&] {
-          if (!std::exchange(committed, true)) csa_win_commit(q, B, pos_base, slot, K.win[ls].ring_rows, win_src, K.win[ls].rows);
-        };
-        // A TP4 group's attn_output_a (4 KiB a row at slab offset 0) covers the window rows of a batch of more than about 800
-        // rows (they start at 2.5 KiB a row). So commit them before it. The one-split PP2 keeps its old order, which saves
-        // the covered rows: its results stay as they were. TP8 writes 2 KiB a row and has no overlap.
-        auto before_oa = [&] {
-          if (aba_ || own_rows) commit();
-        };
         if (own_rows && B_out > 0) {
           const OwnRows rows{B_out};
           const int first = rows.first(c);
           bf16 *y = G.card[c].y + static_cast<size_t>(g_out0) * H;
           attend(S.csa.whole[c][ls], cs.heads, 0, y + static_cast<size_t>(first) * H, pos_base, out_local0 + first, rows.count(c),
-                 g_out0 + first, pos_out_base + first, reuse, qr_src, win_src, before_oa);
+                 g_out0 + first, pos_out_base + first, reuse, qr_src, win_src);
           const auto &wire = cards_[c]->pw;
           k::socket_row_gather(q, B_out, rows.per(), H, y, G.row_mail[c], G.row_mail_slot, wire.error, wire.wait_cycles);
           if (c == 0) pf_mark(kPfWire);
         } else {
-          attend(w, hq, c, nullptr, pos_base, out_local0, B_out, g_out0, pos_out_base, reuse, qr_src, win_src, before_oa);
+          attend(w, hq, c, nullptr, pos_base, out_local0, B_out, g_out0, pos_out_base, reuse, qr_src, win_src);
         }
-        commit();
+        // Commit the newest window rows into the persistent slot ring after attention read old positions.
+        csa_win_commit(q, B, pos_base, slot, K.win[ls].ring_rows, win_src, K.win[ls].rows);
         if (c == 0) pf_mark(kPfCsaAttn);
         after_batch(b0 + B);
       };
