@@ -46,7 +46,51 @@ Until commit 04daced3 the scratch plan put the finished `attn_output_a` rows ove
 
 ## GPU test
 
-`scripts/ds41_layouts.py` compares TP8, one split, two handoffs, and two handoffs with `XEN_DS_ATTN_OWN_ROWS=1`, and writes one CSV. `xenithium-test-mate-ob` checks the row exchange on four cards.
+`scripts/ds41_layouts.py` compares TP8, one split, two handoffs, and two handoffs with `XEN_DS_ATTN_OWN_ROWS=1`, and writes one CSV. It also compares the text of fresh prompts of 5,000 and 4,000 tokens at temperature 0: TP8 against the one-split layout without and with the correction of the window rows. The column `first_diff_token` has the first output token that differs from TP8. The head of the script explains each column.
+
+Needs: eight B70 cards with no other user, 550 GiB of free RAM, `sudo -n`. Time: about 2.3 to 2.8 hours on the cards (an estimate), and before that two builds on the CPU. Get the owner's permission for the cards first. The script does not watch temperatures. Earlier long runs on core5 stopped at 80 °C on the memory modules.
+
+1. On core4, in a checkout of the repo, send the source to core5:
+
+```bash
+git fetch origin co/blueshift-even-prompt-split-an-111abb84
+git branch -f ds41-layouts FETCH_HEAD
+git bundle create /srv/data/ds41-layouts.bundle ds41-layouts
+coordinator copy /srv/data/ds41-layouts.bundle core5:/home/agents/asrock-llm/tmp/ds41-layouts.bundle
+```
+
+2. On core5, make two source folders and two builds. The second one is the same commit without the correction `c2d9f187`. Use new build folders and do not move or copy them: a program loads its `libxenithium_kernels*.so` from the folder where it was built.
+
+```bash
+cd /home/agents/asrock-llm
+git clone -b ds41-layouts tmp/ds41-layouts.bundle src/ds41-layouts
+git -C src/ds41-layouts worktree add --detach ../ds41-layouts-before
+git -C src/ds41-layouts-before -c user.name=test -c user.email=test@localhost revert --no-edit c2d9f187
+coordinator job 'bash /home/agents/asrock-llm/src/ds41-layouts/scripts/ds41_layouts_build.sh /home/agents/asrock-llm'
+```
+
+3. On core5, with the cards free: test the eight-card sums with new values in each call (the correction of the socket copy). Then run the check of the text (3 servers, about 25 minutes). Then run everything.
+
+```bash
+cd /home/agents/asrock-llm/src/ds41-layouts
+bash -c 'source scripts/oneapi-env.sh; ../../build/ds41-layouts/xenithium-test-wire --late-copy-test'
+R=/home/agents/asrock-llm
+RUN="python3 $R/src/ds41-layouts/scripts/ds41_layouts.py --root $R --build $R/build/ds41-layouts --before-build $R/build/ds41-layouts-before"
+$RUN --dry-run
+coordinator job "$RUN --only tp8,ab_before,ab,draft_off,answer_5k,answer_4k"
+```
+
+When that job ended:
+
+```bash
+coordinator job "$RUN"
+```
+
+The full run skips the rows that are in `results/ds41-layouts/layouts.csv`, so it can start again after a stop.
+
+How to read the check of the text: the second answer of `tp8` shows if TP8 repeats itself. If it does not, a difference of the other layouts proves nothing. `ab_before` has the fault only if `csa_batch` is 1024. The correction works on the cards if `ab` leaves the TP8 text later than `ab_before` and has a smaller `logprob_diff`, mostly in `answer_4k`. Sums on four and eight cards have a different order, which can also change a token, so `ab` need not be equal to TP8.
+
+`xenithium-test-mate-ob` checks the row exchange on four cards. The script runs it before `aba_rows`.
 
 ## Resident prompt groups
 

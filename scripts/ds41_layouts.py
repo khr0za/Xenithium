@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
 """Compare the eight-card layouts of DeepSeek V4.1 Flash (UD-Q4_K_XL) and write one CSV.
 
-    scripts/ds41_layouts.py --root DIR --build DIR --dry-run     print the servers and the cases, start nothing
-    scripts/ds41_layouts.py --root DIR --build DIR               the full run
-    ... --only ab,aba,write_16                                   only these layouts, variants or tests
+    scripts/ds41_layouts.py --root DIR --build DIR --before-build DIR --dry-run   print the servers and the cases, start nothing
+    scripts/ds41_layouts.py --root DIR --build DIR --before-build DIR             the full run
+    ... --only ab,aba,write_16                                                    only these layouts, variants or tests
+    ... --only tp8,ab_before,ab,draft_off,answer_5k,answer_4k                     only the check of the text
+
+src/arch/deepseek41/PP2.md, "GPU test", has the commands for the two builds and the start.
 
 Needs: eight B70 cards with no other user, 550 GiB of free RAM (16 GiB of it in /dev/shm), and `sudo -n`.
-Time: about 2 to 2.5 hours. This is an estimate. 12 servers start, and one start took 5 to 6.5 minutes with these
+Time: about 2.3 to 2.8 hours. This is an estimate. 13 servers start, and one start took 5 to 6.5 minutes with these
 weights (December 22, 2026). The requests of one server take 2 to 5 minutes. That part is calculated from earlier speeds.
 Nobody measured the prompt speed of these weights. The first start takes longer if the model files are not in RAM.
 
 Layouts
     tp8       All eight cards work on each layer.
     ab        Two groups of four cards, one handoff.
+    ab_before ab, with the build of --before-build: the same code without the correction of the window rows (04daced3).
+              It runs only the check of the text. Without --before-build, it does not run.
     aba       Two groups, two handoffs. Cards 0-3 run the middle layers. --aba-layers sets them (auto, or 10,28).
     aba_rows  aba, with one exchange less in the prompt attention. Its exchange test runs first. If that fails, no aba_rows.
 Variants: draft_off, draft_fixed (the same draft settings for each layout), draft_auto (the engine sets the draft budget).
@@ -27,6 +32,16 @@ Speeds. Do not mix the first two: one earlier run gave 301.8 and 547.5 tok/s.
     slowest_user_tok_s    The lowest speed of one user, from its first token to its last token.
     prompt_tok_s          Prompt tokens that were not in the cache / (latest first token - submission).
 The 16 users share a start of about 2,200 tokens, as in the earlier runs. The server reads it before the clock starts.
+
+The check of the text (answer_5k, answer_4k): the same fresh prompt at temperature 0, two times on each layout. No prompt
+comes from the cache, because draft_off has no prefix cache.
+    first_diff_token      The first output token that differs from the first answer of tp8. 1 is the first token of the answer.
+                          "none": all tokens are equal.
+    logprob_diff          The mean difference of the log probability of the equal tokens before that position.
+A difference alone is no fault: four cards and eight cards add their sums in a different order. Compare ab_before and ab with
+the second answer of tp8, and with each other. 5,000 tokens are two prompt calls (4,096 and the rest), so the fault reaches
+the answer only through earlier rows. 4,000 tokens are one call, and there the first output tokens read the wrong rows.
+ab_before has the fault only if csa_batch is 1024. With 672 or less, this check shows nothing.
 
 Safety. The script first counts the cards and stops if there are not eight. It does not start if a process has a card open (`sudo -n fuser /dev/dri/renderD*`), if another program
 holds a card lock, or if the port is in use. It stops only its own server, by PID.
@@ -70,6 +85,7 @@ TP8 = {"XEN_DS41_PP2_TP4": "0", "XEN_DS_PROMPT_GROUP_ROWS": "8192", "XEN_DS_PROM
 AB = {"XEN_DS41_PP2_TP4": "1", "XEN_DS41_PP2_CONTINUOUS": "1"}
 LAYOUTS = {  # settings, --reserve in GiB. main() adds XEN_DS41_PP2_LAYERS to the last two.
     "tp8": (TP8, "2.0"),
+    "ab_before": (AB, "0.8"),  # with the build of --before-build
     "ab": (AB, "0.8"),
     "aba": (AB, "0.8"),
     "aba_rows": (AB | {"XEN_DS_ATTN_OWN_ROWS": "1"}, "0.8"),
@@ -81,26 +97,29 @@ LAYOUTS = {  # settings, --reserve in GiB. main() adds XEN_DS41_PP2_LAYERS to th
 # The tree, lookup and confidence settings are the same in both variants.
 DRAFT = {"XEN_ADAPTIVE_DEPTH": "1", "XEN_DSPARK_VARLEN": "1", "XEN_DRAFTER_TREE": "7", "XEN_DRAFTER_TREE_SEQS": "2",
          "XEN_LOOKUP": "4", "XEN_LOOKUP_DEEP": "0"}
-VARIANTS = {  # settings, --slots, --context (64K prompts need the long one)
-    "draft_off": ({"XEN_LOOKUP": "0"}, "1", "65536"),
-    "draft_fixed": (DRAFT | {"XEN_DRAFT_DEPTHS": ",".join(["2"] * 16), "XEN_STEP_ROWS": "48"}, "16", "16384"),
-    "draft_auto": (DRAFT | {"XEN_STEP_ROWS": "64"}, "16", "16384"),
+VARIANTS = {  # settings, --slots, --context (64K prompts need the long one), --prefix-cache
+    "draft_off": ({"XEN_LOOKUP": "0"}, "1", "65536", "0"),
+    "draft_fixed": (DRAFT | {"XEN_DRAFT_DEPTHS": ",".join(["2"] * 16), "XEN_STEP_ROWS": "48"}, "16", "16384", "1"),
+    "draft_auto": (DRAFT | {"XEN_STEP_ROWS": "64"}, "16", "16384", "1"),
 }
 
 TESTS = {  # text kinds, users, prompt tokens (without the task), output tokens
+    "answer_5k": (["code", "text"], 1, 5000, 256),
+    "answer_4k": (["code", "text"], 1, 4000, 256),
     "prompt_16k": (["code"], 1, 16000, 64),
     "prompt_64k": (["code"], 1, 64000, 64),
     "write_1": (["code", "text"], 1, 2200, 512),
     "write_16": (["code", "text"], 16, 2200, 512),
 }
-TESTS_OF = {"draft_off": ["prompt_16k", "prompt_64k", "write_1"],
+TESTS_OF = {"draft_off": ["answer_5k", "answer_4k", "prompt_16k", "prompt_64k", "write_1"],
             "draft_fixed": ["write_1", "write_16"], "draft_auto": ["write_1", "write_16"]}
-REPEATS = 2  # each with its own text, after one warm-up
+REPEATS = 2  # each with its own text (answer_*: the same text), after one warm-up
+ANSWER_TASK = "Copy the last 100 words of the text above, word for word. Then describe the whole text."
 
 KEY = ["commit", "layout", "layers", "variant", "test", "text_kind", "users", "repeat"]
 COLUMNS = KEY + ["prompt_tokens_per_user", "cached_tokens_per_user", "output_tokens_all", "ttft_mean_s", "prompt_tok_s",
                  "tok_s_submit_to_end", "tok_s_all_writing", "slowest_user_tok_s", "draft_accepted", "draft_proposed",
-                 "status", "build", "server_log"]
+                 "first_diff_token", "logprob_diff", "csa_batch", "status", "build", "server_log"]
 
 CODE_TASKS = [f"Write a complete {what} with comments, error checks and unit tests. Show only code." for what in (
     "LRU cache in C++", "rate limiter in Python", "JSON parser in Go", "thread pool in C++", "matrix library in Rust",
@@ -149,6 +168,15 @@ def exchange_works(args):
                               stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, timeout=600).returncode
     say(f"exchange test: {'ok' if code == 0 else f'FAILED, so aba_rows does not run. See {log}'}")
     return code == 0
+
+
+def check_before_build(args):
+    """The two builds must differ: the same program in both folders would show no difference."""
+    if not (args.before_build / "blueshift-server").exists():
+        sys.exit(f"{args.before_build} has no blueshift-server.")
+    a, b = ((d / "blueshift-server").read_bytes() for d in (args.build, args.before_build))
+    if a == b:
+        sys.exit("--build and --before-build have the same blueshift-server.")
 
 
 def check_port(port):
@@ -206,13 +234,14 @@ def pack_model(build, models):
 def server_plan(args, layout, variant):
     """The command and the settings of one server."""
     settings, reserve = LAYOUTS[layout]
-    more, slots, context = VARIANTS[variant]
+    more, slots, context, cache = VARIANTS[variant]
+    build = args.before_build if layout == "ab_before" else args.build
     env = COMMON | settings | more
     if layout.startswith("aba"):
         env["XEN_DS41_PP2_LAYERS"] = args.aba_layers
-    command = [str(args.build / "blueshift-server"), "--host", "127.0.0.1", "--port", str(args.port),
+    command = [str(build / "blueshift-server"), "--host", "127.0.0.1", "--port", str(args.port),
                "--served-model-name", "default", "--tp", "8", "--model", str(WORK / "pack"), "--slots", slots,
-               "--context", context, "--reserve", reserve, "--graphs", "1", "--prefix-cache", "1", "--prefix-cache-gib", "64",
+               "--context", context, "--reserve", reserve, "--graphs", "1", "--prefix-cache", cache, "--prefix-cache-gib", "64",
                "--hot-rank", str(args.root / "models/ds-dec-P234-frozen.xrc"), "--moe-cpu-threads", "6"]
     if variant != "draft_off":
         command += ["--mtp", str(WORK / "pack/dspark_pinned")]
@@ -227,7 +256,7 @@ class Server:
     def __init__(self, args, layout, variant, log):
         command, env = server_plan(args, layout, variant)
         # A program that does not know a setting ignores it. Then the row has the name of the wrong layout.
-        program = b"".join(p.read_bytes() for p in [args.build / "blueshift-server", *args.build.glob("libxenithium*.so")])
+        program = b"".join(p.read_bytes() for p in [Path(command[0]), *Path(command[0]).parent.glob("libxenithium*.so")])
         if unknown := [k for k in env if k.startswith("XEN_") and k.encode() not in program]:
             raise StartError(f"this build does not know {' '.join(unknown)}")
         for _ in range(60):  # the cards need some seconds after the last server
@@ -242,12 +271,12 @@ class Server:
                 ["bash", "-c", 'source "$0"; exec stdbuf -oL -eL "$@"', str(REPO / "scripts/oneapi-env.sh"), *command],
                 env=clean | env, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
         try:
-            self.wait(args, log)
+            self.wait(args, log, layout == "ab_before")
         except BaseException:
             self.stop()
             raise
 
-    def wait(self, args, log):
+    def wait(self, args, log, before):
         start = time.monotonic()
         while True:
             if self.process.poll() is not None:
@@ -262,9 +291,11 @@ class Server:
                 raise StartError(f"the server was not ready after {START_LIMIT_S} s")
             time.sleep(1)
         rev = re.search(r"(?:^|-g)([0-9a-f]{7,40})(?:-dirty)?$", self.build)
-        if rev and not rev[1].startswith(args.commit) and not args.commit.startswith(rev[1]):
-            sys.exit(f"The program is from commit {self.build}, not {args.commit}. Use --commit.")
-        say(f"server ready after {time.monotonic() - start:.0f} s, PID {self.process.pid}, build {self.build}")
+        if rev and before == (rev[1].startswith(args.commit) or args.commit.startswith(rev[1])):
+            sys.exit(f"The program of --before-build is from commit {self.build}, as the other one." if before else
+                     f"The program is from commit {self.build}, not {args.commit}. Use --commit.")
+        self.csa_batch = "/".join(sorted(set(re.findall(r"csa batch (\d+)", Path(log).read_text(errors="replace")))))
+        say(f"server ready after {time.monotonic() - start:.0f} s, PID {self.process.pid}, build {self.build}, csa batch {self.csa_batch}")
 
     def stop(self):
         self.process.terminate()
@@ -307,10 +338,11 @@ def cut(port, kind, start, tokens):
     return text[:size]
 
 
-def ask(port, prompt, max_tokens):
-    """One request. chunks = [time, tokens] of each piece of text, in seconds of time.monotonic()."""
-    user = {"submit": time.monotonic(), "chunks": [], "text": ""}
-    r = post(port, prompt, max_tokens, stream=True, stream_options={"include_usage": True}, xenithium={"trace": True})
+def ask(port, prompt, max_tokens, **more):
+    """One request. chunks = [time, tokens] of each piece of text, in seconds of time.monotonic().
+    tokens = [token, log probability] of each output token, if `more` asks for them."""
+    user = {"submit": time.monotonic(), "chunks": [], "text": "", "tokens": []}
+    r = post(port, prompt, max_tokens, stream=True, stream_options={"include_usage": True}, xenithium={"trace": True}, **more)
     if r.status != 200:
         raise RuntimeError(f"HTTP {r.status}: {r.read(300).decode(errors='replace')}")
     last_part, done = None, False
@@ -329,6 +361,7 @@ def ask(port, prompt, max_tokens):
                      "cached": (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0),
                      "proposed": drafts.get("draft_n", 0), "accepted": drafts.get("draft_n_accepted", 0)}
         for choice in event.get("choices", []):
+            user["tokens"] += [[x["token"], x["logprob"]] for x in (choice.get("logprobs") or {}).get("content") or []]
             text = choice["delta"].get("content") or choice["delta"].get("reasoning_content")
             if not text:
                 continue
@@ -348,14 +381,14 @@ def ask(port, prompt, max_tokens):
     return user
 
 
-def ask_together(port, prompts, max_tokens):
+def ask_together(port, prompts, max_tokens, **more):
     """All requests at the same time. A thread that waits for a dead server does not stop the script."""
     users, errors, gate = [None] * len(prompts), [], threading.Barrier(len(prompts))
 
     def one(i):
         try:
             gate.wait()
-            users[i] = ask(port, prompts[i], max_tokens)
+            users[i] = ask(port, prompts[i], max_tokens, **more)
         except Exception as e:
             errors.append(f"{type(e).__name__}: {e}")
 
@@ -396,7 +429,7 @@ def problems(test, users, max_tokens, row):
     found = []
     if any(u["output"] != max_tokens for u in users):
         found.append(f"a user did not get {max_tokens} tokens")
-    if test.startswith("prompt") and any(u["cached"] for u in users):
+    if test.startswith(("prompt", "answer")) and any(u["cached"] for u in users):
         found.append("the prompt was in the cache")
     if test == "write_16" and not all(u["cached"] for u in users):
         found.append("the shared start was not in the cache for each user")
@@ -408,11 +441,36 @@ def problems(test, users, max_tokens, row):
     return "; ".join(found)
 
 
+def compare(tokens, reference):
+    """Where an answer leaves the reference answer, and how much the probabilities differ before that."""
+    same = next((i for i, (a, b) in enumerate(zip(tokens, reference)) if a[0] != b[0]), min(len(tokens), len(reference)))
+    diffs = [abs(a[1] - b[1]) for a, b in zip(tokens[:same], reference)]
+    return {"first_diff_token": "none" if same == len(tokens) == len(reference) else same + 1,
+            "logprob_diff": round(sum(diffs) / len(diffs), 6) if diffs else ""}
+
+
+def tp8_answer(path, case):
+    """The tokens of the first good answer of tp8 to the same prompt."""
+    wanted = case | {"layout": "tp8", "layers": "", "repeat": "1"}
+    if path.exists():
+        for line in reversed(path.read_text().splitlines()):
+            old = json.loads(line)
+            if old["status"] == "ok" and all(old[k] == wanted[k] for k in KEY):
+                return old["answers"][0]["tokens"]
+    return None
+
+
 def run_case(port, test, kind, repeat):
-    """One case. Repeat 0 is the warm-up. Each repeat has its own part of the corpus, and its first line is different too."""
+    """One case. Repeat 0 is the warm-up. Each repeat has its own part of the corpus, and its first line is different too.
+    Only the answer tests send the same prompt each time."""
     _, n_users, prompt_tokens, max_tokens = TESTS[test]
-    shared = f"[{test} {kind} {repeat}]\n{cut(port, kind, repeat / (REPEATS + 1), prompt_tokens)}\n\n"
-    if test.startswith("prompt"):
+    answer = test.startswith("answer")
+    part = 1 if answer else repeat
+    shared = f"[{test} {kind} {part}]\n{cut(port, kind, part / (REPEATS + 1), prompt_tokens)}\n\n"
+    more = {"logprobs": True, "return_tokens_as_token_ids": True} if answer else {}
+    if answer:
+        prompts = [shared + ANSWER_TASK]
+    elif test.startswith("prompt"):
         prompts = [shared + "Describe the text above."]
     else:
         prompts = [shared + task for task in {"code": CODE_TASKS, "text": TEXT_TASKS}[kind][:n_users]]
@@ -421,7 +479,7 @@ def run_case(port, test, kind, repeat):
         ask_together(port, [shared + "Say yes.", shared + "Say no."], 1)
     if repeat == 0:
         max_tokens = 64
-    users = ask_together(port, prompts, max_tokens)
+    users = ask_together(port, prompts, max_tokens, **more)
     row = measure(users)
     bad = problems(test, users, max_tokens, row)
     return row | {"status": f"failed: {bad}" if bad else "ok"}, users
@@ -432,6 +490,8 @@ def run_case(port, test, kind, repeat):
 def cases_of(args, layout, variant):
     layers = args.aba_layers if layout.startswith("aba") else ""
     for test in TESTS_OF[variant]:
+        if layout == "ab_before" and not test.startswith("answer"):
+            continue
         kinds, users, *_ = TESTS[test]
         for kind in kinds if test in args.tests else []:
             for repeat in range(1, REPEATS + 1):
@@ -453,7 +513,8 @@ def write_row(path, row):
             out.writeheader()
         out.writerow(row)
     say(f"{' '.join(row[k] for k in KEY[1:] if row[k])}: {row['status']}, submit to end {row.get('tok_s_submit_to_end', '-')}, "
-        f"all writing {row.get('tok_s_all_writing', '-')}, prompt {row.get('prompt_tok_s', '-')} tok/s")
+        f"all writing {row.get('tok_s_all_writing', '-')}, prompt {row.get('prompt_tok_s', '-')} tok/s"
+        + (f", first different token: {row['first_diff_token']}" if row.get("first_diff_token") else ""))
 
 
 def run_server(args, layout, variant, cases):
@@ -473,7 +534,13 @@ def run_server(args, layout, variant, cases):
                         run_case(args.port, test, kind, 0)
                         warm.add((test, kind))
                     row, users = run_case(args.port, test, kind, int(case["repeat"]))
-                    row["build"] = server.build
+                    if test.startswith("answer"):
+                        if len(users[0]["tokens"]) != users[0]["output"]:
+                            row["status"] = f"failed: {len(users[0]['tokens'])} log probabilities for {users[0]['output']} tokens"
+                        elif (layout, case["repeat"]) != ("tp8", "1"):
+                            reference = tp8_answer(args.out / "answers.jsonl", case)
+                            row |= compare(users[0]["tokens"], reference) if reference else {"first_diff_token": "no tp8 answer"}
+                    row |= {"build": server.build, "csa_batch": server.csa_batch}
                 except Exception as e:
                     row["status"] = f"failed: {type(e).__name__}: {e}".replace("\n", " ")
                     crashes += 1
@@ -497,6 +564,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--root", type=Path, required=True, help="the folder with models/ and the card locks")
     p.add_argument("--build", type=Path, default=REPO / "build", help="the folder with blueshift-server and blueshift-bake")
+    p.add_argument("--before-build", type=Path, help="the same for the build without the correction of the window rows (ab_before)")
     p.add_argument("--out", type=Path, help="default: ROOT/results/ds41-layouts")
     p.add_argument("--commit", help="the commit of the build. Default: HEAD of this checkout")
     p.add_argument("--only", default="", help="layouts, variants or tests, with commas")
@@ -513,7 +581,15 @@ def main():
     only = {w for w in args.only.split(",") if w}
     if wrong := only - {*LAYOUTS, *VARIANTS, *TESTS}:
         p.error(f"--only does not know {' '.join(wrong)}. Use: {' '.join([*LAYOUTS, *VARIANTS, *TESTS])}")
+    if args.before_build:
+        args.before_build = args.before_build.resolve()
+    elif "ab_before" in only:
+        p.error("ab_before needs --before-build")
     layouts, variants, args.tests = ([x for x in names if x in only or not only & names.keys()] for names in (LAYOUTS, VARIANTS, TESTS))
+
+    if not args.before_build:
+        layouts = [x for x in layouts if x != "ab_before"]
+        say("no --before-build: the text of the build without the correction is not checked")
 
     there = rows_there(args.out / "layouts.csv")
     servers = []
@@ -540,6 +616,8 @@ def main():
     check_cards()
     check_ram()
     check_port(args.port)
+    if any(layout == "ab_before" for layout, *_ in servers):
+        check_before_build(args)
     locks = take_locks(args.root)  # the open files hold the locks
     os.sched_setaffinity(0, CPUS & os.sched_getaffinity(0) or os.sched_getaffinity(0))
     args.out.mkdir(parents=True, exist_ok=True)
