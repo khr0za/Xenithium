@@ -673,19 +673,20 @@ size_t Model::Group::setup_wire(Model &model, size_t room) {
   return fold * unit;
 }
 
-void Model::Group::setup_scatter(Model &model, int rows_max, int width) {
+void Model::Group::setup_row_mail(Model &model, size_t words) {
   auto &fab = model.fab_;
-  const size_t words = k::socket_row_scatter_words(rows_max, width);
   fab.drain();
   std::array<uint32_t *, kMaxCards> inbox{};
   for (int c = 0; c < model.nc_; ++c) {
     inbox[c] = static_cast<uint32_t *>(alloc_intra_socket_mailbox(fab, &model, c, model.nc_, words * sizeof(uint32_t)));
-    model.cards_[c]->mem.push_back(inbox[c]);  // as setup_wire's: the TP8 IPC handles live until the model unloads
+    // As setup_wire's: the TP8 IPC handles live until the model unloads.
+    if (model.nc_ == 4) this->card[c].mem.push_back(inbox[c]);
+    else model.cards_[c]->mem.push_back(inbox[c]);
     k::owner_mail_init(fab.compute(c), inbox[c], words).wait();
   }
   for (int c = 0; c < model.nc_; ++c) {
-    scatter[c].card = c % k::kWireCardsMax;
-    for (int r = 0; r < k::kWireCardsMax; ++r) scatter[c].inbox[r] = inbox[c - scatter[c].card + r];
+    row_mail[c].card = c % k::kWireCardsMax;
+    for (int r = 0; r < k::kWireCardsMax; ++r) row_mail[c].inbox[r] = inbox[c - row_mail[c].card + r];
   }
 }
 
@@ -770,7 +771,12 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
   p.dense_bytes = opt.dense_bytes;
   p.drafter = !opt.dspark_path.empty();
   if (p.dense_bytes != 1 && p.dense_bytes != 2) throw std::invalid_argument("deepseek41 model: dense_bytes must be 1 or 2");
-  const auto plan = dense_plan(cfg_, ck_, p);
+  auto plan = dense_plan(cfg_, ck_, p);
+  const bool own_rows = util::env_is_one("XEN_DS_ATTN_OWN_ROWS");
+  if (own_rows) {
+    if (!opt.pp2_tp4 || opt.dense_bytes != 1) throw std::invalid_argument("XEN_DS_ATTN_OWN_ROWS needs XEN_DS41_PP2_TP4=1 and int8 dense weights");
+    own_row_scales(cfg_, plan);
+  }
   dense_ = std::make_unique<load::DenseStore>(fab);
   dense_->load(ck_, plan, opt.threads);
   ls_.dense_s = dense_->stats().total_s;
@@ -803,6 +809,12 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
   sets_ = std::make_unique<Sets>(Sets{MhcSet::from(*dense_, cfg_, nc_), CsaSet::from(fab, *dense_, cfg_, nc_, static_cast<int>(cap_), set_alloc),
                                       EngramSet::from(*dense_, cfg_, nc_), MoeSet::from(*dense_, cfg_, nc_)});
   Sets &S = *sets_;
+  if (own_rows) {  // before the experts fill the free VRAM: a copy that comes later finds no room
+    const std::vector<int> layers = own_row_layers(cfg_);
+    const size_t bytes = S.csa.join_cards(fab, layers, set_alloc);
+    std::fprintf(stderr, "deepseek41: XEN_DS_ATTN_OWN_ROWS: %zu layers hold all attention heads, %.1f MiB per card\n", layers.size(),
+                 static_cast<double>(bytes) / 1048576.0);
+  }
   if ((!pp_ || !S.eng.layers.empty()) && (static_cast<int>(S.eng.layers.size()) != kEngramLayers || S.eng.shape.emb != kEngramDim))
     throw std::runtime_error("deepseek41 model: the n-gram table serves 2 layers of 6,144 values (engram_table.hpp)");
   seg_pin_ = static_cast<int32_t *>(fab.alloc_host(4096));
@@ -2137,7 +2149,7 @@ void Model::run_step(const int32_t *tokens, int rows, const int *slot, int seg_r
   cpu_timeout_check();
   if (wire_bits) throw std::runtime_error("deepseek41 model: a mailbox wait timed out (wire error bits " + std::to_string(wire_bits) + ")" + wire_captures());
   count_hits(rows, pool0, decode);
-  if (exchange_ && part_ != Part::front) exchange_->tick(decode ? 1 : 0);  // after count_hits: a prompt step's picks count against this step's placement
+  if (exchange_ && part_ != Span::front) exchange_->tick(decode ? 1 : 0);  // after count_hits: a prompt step's picks count against this step's placement
   if (kprof_sample) {
     if (!pp_) {
       std::vector<int32_t> ids;
@@ -2265,7 +2277,7 @@ void Model::run_window(const BatchWindow &win, bool project) {
   if (wire_bits)
     throw std::runtime_error("deepseek41 model: a mailbox wait timed out (wire error bits " + std::to_string(wire_bits) + ")" + wire_captures());
   count_hits(rows, pool0, decode);
-  if (exchange_ && part_ != Part::front) exchange_->tick(1);
+  if (exchange_ && part_ != Span::front) exchange_->tick(1);
   if (kprof_sample) {
     if (!pp_) {
       std::vector<int32_t> ids;
@@ -3101,12 +3113,13 @@ void Model::count_hits(int rows, uint64_t pool0, bool decode) {
   const uint64_t picks = static_cast<uint64_t>(cfg_.layer_end() - cfg_.first_layer) * cfg_.topk * rows;
   const uint64_t cold = cpu_on_ ? std::min(cpu_pool_[0]->row_picks() - pool0, picks) : 0;
   const uint64_t hot = picks - cold;
+  const int step = part_ == Span::front ? 0 : 1;  // the two parts of group A are one step
   if (decode) {
-    ++hit_.decode_steps;
+    hit_.decode_steps += step;
     hit_.decode_picks += picks;
     hit_.decode_hot += hot;
   } else {
-    ++hit_.prompt_steps;
+    hit_.prompt_steps += step;
     hit_.prompt_picks += picks;
     hit_.prompt_hot += hot;
   }
@@ -3355,7 +3368,8 @@ bool Model::expert_hot(int slot, int expert) const {
 // The table's drive reads (each row a 4 KiB direct read; 8 KiB at a page border is not counted) and the expert store's
 // background reads (the warm read and the prefetch).
 uint64_t Model::background_read_bytes() const {
-  const uint64_t table = table_ ? static_cast<uint64_t>(table_->rows_read()) * 4096u : pp_->encoder.background_read_bytes();
+  uint64_t table = table_ ? static_cast<uint64_t>(table_->rows_read()) * 4096u : pp_->encoder.background_read_bytes();
+  if (table_ && pp_ && aba_) table += pp_->encoder.background_read_bytes();  // each group reads its own n-gram layer
   if (!experts_) return table;
   const auto st = experts_->stats();
   return table + st.warm_bytes + st.prefetch_bytes;

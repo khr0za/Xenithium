@@ -316,4 +316,14 @@ std::vector<size_t> dense_card_bytes(const model::Checkpoint &ck, const std::vec
   return bytes;
 }
 
+std::vector<DenseRun> join_dense_i8(int n, int k, int parts, int s, bool by_rows) {
+  if (n < 16 || n % 16 || k < 128 || k % 128 || s < 0 || s >= parts) throw std::invalid_argument("join_dense_i8: n % 16 == 0, k % 128 == 0, slice 0..parts - 1");
+  // The codes lie as [128-k group][16-row tile]: columns follow each other whole, rows interleave group by group.
+  const size_t group = static_cast<size_t>(n) * 128, groups = static_cast<size_t>(k / 128), at = static_cast<size_t>(s);
+  if (!by_rows) return {{0, at * groups * group, groups * group}};
+  std::vector<DenseRun> runs;
+  for (size_t g = 0; g < groups; ++g) runs.push_back({g * group, (g * static_cast<size_t>(parts) + at) * group, group});
+  return runs;
+}
+
 }  // namespace xenithium::load

@@ -62,6 +62,13 @@ struct SlicePart {
 };
 [[nodiscard]] std::vector<SlicePart> slice_parts(const model::DenseSpec &sp, const DenseSlice &slice);
 
+// The int8 codes of `parts` packed [n][k] slices (kernels/pack.hpp pack_dense_i8, k % 128 == 0) as one packed matrix: the
+// byte runs of slice s, which holds the matrix's rows [s n, (s + 1) n) (by_rows) or its columns [s k, (s + 1) k).
+struct DenseRun {
+  size_t from, to, bytes;
+};
+[[nodiscard]] std::vector<DenseRun> join_dense_i8(int n, int k, int parts, int s, bool by_rows);
+
 // The check of matrices that cut ONE dimension between the cards: a matrix split by rows, the tensors appended to it
 // and the matrix that reads their outputs as its columns (an MLP's gate, up and down over the intermediate columns).
 // Nothing but this ties their cuts together: with each cut the right size, a row range of one tensor and a column

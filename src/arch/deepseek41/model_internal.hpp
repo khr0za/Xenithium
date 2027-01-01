@@ -35,12 +35,12 @@ struct Model::Pipeline {
   std::vector<int32_t> prefix;
 };
 
-// One part of group A's layers (Model::Part). The same thread runs the two parts one after the other.
+// One part of group A's layers (Model::Span). The same thread runs the two parts one after the other.
 struct Model::Turn {
-  Turn(Model &model, Part part) : m(model), cfg(model.cfg_) {
-    if (m.part_ != Part::all || cfg.gap_end <= cfg.gap_first) throw std::logic_error("deepseek41 PP2: no such part of the layers");
+  Turn(Model &model, Span part) : m(model), cfg(model.cfg_) {
+    if (m.part_ != Span::all || cfg.gap_end <= cfg.gap_first) throw std::logic_error("deepseek41 PP2: no such part of the layers");
     m.part_ = part;
-    if (part == Part::front) m.cfg_.end_layer = cfg.gap_first;
+    if (part == Span::front) m.cfg_.end_layer = cfg.gap_first;
     else m.cfg_.first_layer = cfg.gap_end;
     m.cfg_.gap_first = m.cfg_.gap_end = 0;
     swap();
@@ -49,7 +49,7 @@ struct Model::Turn {
     swap();
     m.cfg_.first_layer = cfg.first_layer, m.cfg_.end_layer = cfg.end_layer;
     m.cfg_.gap_first = cfg.gap_first, m.cfg_.gap_end = cfg.gap_end;
-    m.part_ = Part::all;
+    m.part_ = Span::all;
   }
   Turn(const Turn &) = delete;
   Turn &operator=(const Turn &) = delete;
@@ -140,11 +140,11 @@ struct Model::Group {
   int fold = 1;
   kernels::PairWire wide[kMaxCards];
   size_t setup_wire(Model &model, size_t room);
-  // The BF16 attention gather's inboxes (kernels::socket_row_scatter), TP8 only: calls of up to rows_max rows of `width`
-  // values. For the load only: one thread, idle queues.
-  kernels::OwnerMail scatter[kMaxCards];
-  int scatter_slot = 0;  // the parity of the next scatter
-  void setup_scatter(Model &model, int rows_max, int width);
+  // The inboxes of the attention's row exchange: TP8's BF16 gather (kernels::socket_row_scatter) or a TP4 group's own rows
+  // (kernels::socket_row_gather), `words` per card. For the load only: one thread, idle queues.
+  kernels::OwnerMail row_mail[kMaxCards];
+  int row_mail_slot = 0;  // the parity of the next exchange
+  void setup_row_mail(Model &model, size_t words);
   struct PerCard {
     sycl::ext::oneapi::bfloat16 *res = nullptr, *x = nullptr, *y = nullptr;
     sycl::ext::oneapi::bfloat16 *eng = nullptr;  // [table layer][rows + kStepRows32][6144]

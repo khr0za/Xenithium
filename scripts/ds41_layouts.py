@@ -13,8 +13,8 @@ Nobody measured the prompt speed of these weights. The first start takes longer 
 Layouts
     tp8       All eight cards work on each layer.
     ab        Two groups of four cards, one handoff.
-    aba       Two groups, two handoffs. Cards 4-7 run the middle layers. --aba-layers sets them (auto, or 10,28).
-    aba_rows  aba, with fewer exchanges in the prompt attention.
+    aba       Two groups, two handoffs. Cards 0-3 run the middle layers. --aba-layers sets them (auto, or 10,28).
+    aba_rows  aba, with one exchange less in the prompt attention. Its exchange test runs first. If that fails, no aba_rows.
 Variants: draft_off, draft_fixed (the same draft settings for each layout), draft_auto (the engine sets the draft budget).
 
 DIR of --root has models/ and the lock files of the cards. Results go to DIR/results/ds41-layouts (--out changes it):
@@ -28,7 +28,7 @@ Speeds. Do not mix the first two: one earlier run gave 301.8 and 547.5 tok/s.
     prompt_tok_s          Prompt tokens that were not in the cache / (latest first token - submission).
 The 16 users share a start of about 2,200 tokens, as in the earlier runs. The server reads it before the clock starts.
 
-Safety. The script does not start if a process has a card open (`sudo -n fuser /dev/dri/renderD*`), if another program
+Safety. The script first counts the cards and stops if there are not eight. It does not start if a process has a card open (`sudo -n fuser /dev/dri/renderD*`), if another program
 holds a card lock, or if the port is in use. It stops only its own server, by PID.
 """
 import argparse
@@ -133,11 +133,22 @@ def card_users():
 def check_cards():
     cards = [d for d in glob.glob("/sys/class/drm/renderD*/device") if Path(d, "vendor").read_text().strip() == "0x8086"]
     if len(cards) != 8:
-        sys.exit(f"This computer shows {len(cards)} Intel cards. The layouts need 8.")
+        sys.exit(f"STOP: this computer shows {len(cards)} Intel cards, and each layout needs 8. Nothing was started. "
+                 "Put the missing cards back, or use another computer.")
     if users := card_users():
         sys.exit(f"These processes have a card open:\n{users}")
     watts = {int(Path(p).read_text()) // 1_000_000 for d in cards for p in glob.glob(d + "/hwmon/hwmon*/power1_cap")}
     say(f"8 cards are free. Power limit in W: {sorted(watts)}")
+
+
+def exchange_works(args):
+    """The device test of the row exchange that only aba_rows uses. It takes less than a minute."""
+    log = args.out / f"{args.commit}_exchange-test.log"
+    with open(log, "w") as out:
+        code = subprocess.run(["bash", "-c", 'source "$0"; exec "$@"', str(REPO / "scripts/oneapi-env.sh"), str(args.build / "xenithium-test-mate-ob")],
+                              stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, timeout=600).returncode
+    say(f"exchange test: {'ok' if code == 0 else f'FAILED, so aba_rows does not run. See {log}'}")
+    return code == 0
 
 
 def check_port(port):
@@ -489,7 +500,7 @@ def main():
     p.add_argument("--out", type=Path, help="default: ROOT/results/ds41-layouts")
     p.add_argument("--commit", help="the commit of the build. Default: HEAD of this checkout")
     p.add_argument("--only", default="", help="layouts, variants or tests, with commas")
-    p.add_argument("--aba-layers", default="auto", help="auto, or FIRST,END: cards 4-7 run the layers FIRST to END-1")
+    p.add_argument("--aba-layers", default="auto", help="auto, or FIRST,END: cards 0-3 run the layers FIRST to END-1")
     p.add_argument("--port", type=int, default=8100)
     p.add_argument("--dry-run", action="store_true")
     args = p.parse_args()
@@ -526,12 +537,14 @@ def main():
 
     for stop in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(stop, lambda *_: sys.exit("stopped by a signal"))
+    check_cards()
     check_ram()
     check_port(args.port)
     locks = take_locks(args.root)  # the open files hold the locks
-    check_cards()
     os.sched_setaffinity(0, CPUS & os.sched_getaffinity(0) or os.sched_getaffinity(0))
     args.out.mkdir(parents=True, exist_ok=True)
+    if any(layout == "aba_rows" for layout, *_ in servers) and not exchange_works(args):
+        servers = [s for s in servers if s[0] != "aba_rows"]
     try:
         pack_model(args.build, args.root / "models")
         say("the model folder is ready")

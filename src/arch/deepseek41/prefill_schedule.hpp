@@ -78,6 +78,18 @@ inline std::vector<RowGather> plan_row_gather(int start, int out, int n, int bat
   return calls;
 }
 
+// The output rows of a TP4 group's attention call by owner (XEN_DS_ATTN_OWN_ROWS): the card of rank r computes rows
+// [first(r), first(r) + count(r)) with all heads. Whole blocks of 16 rows keep the 4-row key lists and the kernels' row
+// blocks on one card. A short call ends before the last ranks: they have no rows.
+struct OwnRows {
+  int rows;
+  static constexpr int kRanks = 4, kBlock = 16;
+  static constexpr int kMin = 256;  // below it the FP32 sum stays
+  int per() const { return (rows + kRanks * kBlock - 1) / (kRanks * kBlock) * kBlock; }
+  int first(int r) const { return std::min(rows, r * per()); }
+  int count(int r) const { return std::min(rows, (r + 1) * per()) - first(r); }
+};
+
 // Wire slots advance once per chunk. Each queue must see the same slot sequence,
 // including an odd tail and the transition from attention to the MoE sum.
 template <class Fn>

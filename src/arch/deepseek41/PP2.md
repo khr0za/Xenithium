@@ -12,13 +12,41 @@ Set `XEN_DS41_PP2_TP4=1` for the DeepSeek 4.1 server. It selects devices 0–7 i
 | 14–19 | Local | 14 | 14 |
 | 20–39 | Local | 20 | 20, 24, 28, 32, 36 for successive groups of four |
 
-Layer 20 starts a new KV cache, changes compression from two tokens per row to one and produces the candidate blocks. All candidate consumers are on Stage 1. The open compressor blocks stay on Stage 0. Moving the split later would require sharing layer 20's state. The loader checks the parsed source map.
+Layer 20 starts a new KV cache, changes compression from two tokens per row to one and produces the candidate blocks. All candidate consumers are on Stage 1. The open compressor blocks stay on Stage 0. Moving the split later would require sharing layer 20's state, as the layout with two handoffs does. The loader checks the parsed source map.
 
 Stage 0 owns token history, the embedding gather and both Engram additions at layers 1 and 14. Each stage loads its own attention, mixer, router and expert weights with global layer numbers. With `XEN_DIRECT_MIRROR=1`, each stage with cold experts runs its own live expert exchange: a worker and a scorer on its socket, swaps at that stage's step boundaries. Without it, expert placement is fixed after loading. Each rank handles 16 query heads, two output groups and 576 routed expert columns.
 
 Stage 0 finishes the FFN post at layer 19. The next attention pre needs all four residual streams and the previous mix's four FP32 pre coefficients. Keeping the whole mix record avoids a pack kernel. For decode, each rank sends one contiguous buffer per microbatch to rank +4. The buffer contains all live BF16 streams followed by the FP32 mix records. This costs 40,960 + 96 bytes per row per rank. No KV, selection, Engram table or expert activation crosses the split.
 
 Both groups borrow the same Level Zero context. Their device lists and peer mailboxes are disjoint. Only the sender queues' `memcpy` calls receive remote device addresses. For decode, the host publishes a monotonically increasing completion number after all four events finish. Each microbatch has its own residual buffer and one local graph per rank and shape. The transfer stays outside the graphs. Each stage performs 20 attention and 20 expert reductions, preserving both parity bits.
+
+## Two handoffs (XEN_DS41_PP2_LAYERS)
+
+One split gives the stage with layers 0–20 about 92 % of a prompt's time, because the later layers run only the prompt's last rows. Set `XEN_DS41_PP2_LAYERS` with `XEN_DS41_PP2_TP4=1` to give cards 0–3 (group B) a middle block and cards 4–7 (group A) the layers before and after it. The default is off.
+
+| Value | Layout |
+|---|---|
+| Empty, `0`, `off` | One split, as before |
+| `auto` | The block comes from `kPromptLayerMs` in `pp2_tp4.hpp`, the layer times of a 16,216-token prompt (UD-IQ3_XXS, TP8). Among blocks within two points of the best share, the one with the fewest expert bytes past the VRAM |
+| `10,28` | Group B runs layers 10–27, group A 0–9 and 28–39. By the same profile, group A has 49.6 % of the prompt time |
+
+`first` is 1 to 14 and `end` 15 to 37: group B needs n-gram layer 14, and the last part of group A must not read a CSA selection of its first part. Other text stops the load.
+
+Group A owns the embedding, the head and DSpark. Each group keeps the window and KV of its own layers. A group that reads a KV source of the other group gets a copy of its closed compressed rows and of its selection with each handoff. A prompt runs in beats: in beat t, group A runs the last layers of row group t-2 and then the first layers of row group t, while group B runs row group t-1. A prompt call then has 16 row groups in place of 4, unless `--prefill-chunk` sets it or the server has more than one slot.
+
+Limits of this version: the continuous pipeline and draft trees are off, and KV pages in system RAM stop the load. Each decode step passes both links, and a step of two or more slots runs as two halves. So expect about the speed of a drained step for one user, and less than the continuous pipeline for 16 users (by the layer counts, 58 units against 40).
+
+## Attention by row owner (XEN_DS_ATTN_OWN_ROWS)
+
+By default each card runs 16 of the 64 heads for every row, and the four cards add FP32 partial sums. With `XEN_DS_ATTN_OWN_ROWS=1` each card runs all heads for a quarter of the rows of a prompt group and sends the finished BF16 rows to the other three (`kernels::socket_row_gather`). Queries need no exchange for this: every card already has all prompt rows, window rows, KV and selections. It needs the whole `attn_q_b`, `attn_output_a` and `attn_output_b` on each card (`CsaSet::join_cards`, about 112 MiB for each layer up to 20 that the group owns). The load takes this VRAM before the experts, so some experts can move to RAM. The column slices of `attn_output_b` get the int8 scales of their whole rows, in decode too, because the four slices must make one matrix. It works with one or two handoffs, on row groups of 256 rows or more. The expert sum stays. The order of the additions changes, so the last bits can differ.
+
+## Window rows of large groups
+
+The slab of the batched attention has the finished `attn_output_a` rows at offset 0. On four cards they take 4 KiB a row, and the window rows lie at 2.5 to 3.5 KiB a row. So a batch of more than about 800 of 1,024 rows covers its newest window rows before `csa_win_commit` saves them. The next row group, or the first decode steps, then attends to wrong window rows. Both settings above save the window rows first. The one-split layout still has the old order, so that its earlier results stay repeatable: `before_oa` in `model_group.cpp` is the place to change it. Nobody measured the effect on the output. TP8 has no overlap.
+
+## GPU test
+
+`scripts/ds41_layouts.py` compares TP8, one split, two handoffs, and two handoffs with `XEN_DS_ATTN_OWN_ROWS=1`, and writes one CSV. `xenithium-test-mate-ob` checks the row exchange on four cards.
 
 ## Resident prompt groups
 

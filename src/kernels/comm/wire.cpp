@@ -4724,6 +4724,8 @@ sycl::event pair_reduce(sycl::queue &q, int rows, int n, const float *part, cons
 // ---- a prompt's attention output by row owner (wire.hpp) ----
 class SocketRowSendK;
 class SocketRowTakeK;
+class RowGatherSendK;
+class RowGatherTakeK;
 class RowOwnerSumK;
 class RowOwnerTakeMhcK;
 namespace {
@@ -4771,6 +4773,42 @@ sycl::event socket_row_scatter(sycl::queue &q, int rows, int width, const bf16 *
         words = mail::pack_bf16<kScatterCols>(v);
       }
       mail::unpack_bf16<kScatterCols>(words).copy_to(dst + static_cast<size_t>((rank ^ d) * own + row) * width + col);
+    }
+  });
+}
+
+sycl::event socket_row_gather(sycl::queue &q, int rows, int own, int width, bf16 *buf, const OwnerMail &box, int parity,
+                              uint32_t *error, uint64_t wait_cycles) {
+  if (rows < 1 || own < 1 || rows > kWireCardsMax * own || width < kScatterCols || width % kScatterCols)
+    throw std::invalid_argument("socket_row_gather: 1 <= rows <= 4 own, width % 256 == 0");
+  if (!box.complete() || !error || !q.is_in_order())
+    throw std::invalid_argument("socket_row_gather: needs the rank in 0..3 (got " + std::to_string(box.card) + "), every inbox, an error word and an in-order queue");
+  const mail::OwnerBoxes boxes = mail::owner_boxes(box);
+  const int rank = box.card, p = parity & 1;
+  const sycl::nd_range<2> range({static_cast<size_t>(own), static_cast<size_t>(width / kScatterCols)}, {1, 1});
+  // Two launches, as socket_row_scatter. Rows past the end go as zeros: each card then takes a message from every mate in
+  // every call, and that keeps a later call of this parity from writing a slot that still waits for its take.
+  q.parallel_for<RowGatherSendK>(range, [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+    const int row = static_cast<int>(it.get_global_id(0)), col = static_cast<int>(it.get_global_id(1)) * kScatterCols;
+    const int r = rank * own + row;
+    esimd::simd<uint32_t, kScatterWords> words(0u);
+    if (r < rows) {
+      esimd::simd<bf16, kScatterCols> v;
+      v.copy_from(buf + static_cast<size_t>(r) * width + col);
+      words = mail::pack_bf16<kScatterCols>(v);
+    }
+#pragma unroll
+    for (int d = 1; d < kWireCardsMax; ++d)
+      mail::mail_send_words<kScatterWords>(boxes.of[rank ^ d] + scatter_slot(row, d, p, width, col), words, kPairMailEmpty, mail::kNanPairWord);
+  });
+  return q.parallel_for<RowGatherTakeK>(range, [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+    const int row = static_cast<int>(it.get_global_id(0)), col = static_cast<int>(it.get_global_id(1)) * kScatterCols;
+#pragma unroll
+    for (int d = 1; d < kWireCardsMax; ++d) {
+      const esimd::simd<uint32_t, kScatterWords> words =
+          mail::mail_take_words<kScatterWords>(boxes.of[rank] + scatter_slot(row, d, p, width, col), kPairMailEmpty, wait_cycles, error, mail::kNanPairWord);
+      const int r = (rank ^ d) * own + row;
+      if (r < rows) mail::unpack_bf16<kScatterCols>(words).copy_to(buf + static_cast<size_t>(r) * width + col);
     }
   });
 }

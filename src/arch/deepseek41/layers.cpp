@@ -1,12 +1,16 @@
 #include "layers.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <utility>
+
+#include "xenithium/load/dense_layout.hpp"
 
 namespace xenithium::arch::deepseek41 {
 
@@ -186,6 +190,69 @@ void CsaSet::copy_mate_ob(Fabric &fab, int layers, const SetAlloc &alloc) {
     }
   }
   mate_ob = std::move(out);
+}
+
+size_t CsaSet::join_cards(Fabric &fab, const std::vector<int> &layers, const SetAlloc &alloc) {
+  constexpr size_t S = 4;
+  if (cards != static_cast<int>(S) || fab.size() != S || w.size() != S) throw std::invalid_argument("deepseek41 csa: whole attention matrices need a TP4 set");
+  struct Matrix {
+    k::DenseWeights k::CsaWeights::*of;
+    bool by_rows;
+  };
+  constexpr std::array<Matrix, 3> matrices{{{&k::CsaWeights::qb, true}, {&k::CsaWeights::oa, true}, {&k::CsaWeights::ob, false}}};
+  auto scale_offset = [](size_t codes) { return (codes + 4095) / 4096 * 4096; };
+  size_t most = 0;
+  for (const int l : layers)
+    for (const Matrix &m : matrices)
+      for (size_t c = 0; c < S; ++c) {
+        const k::DenseWeights &v = w[c].at(static_cast<size_t>(l)).*m.of, &v0 = w[0][static_cast<size_t>(l)].*m.of;
+        if (!v.valid() || v.kind != k::DenseKind::i8 || v.n != v0.n || v.k != v0.k)
+          throw std::runtime_error("deepseek41 csa: whole attention matrices need int8 slices of one shape");
+        most = std::max(most, scale_offset(S * static_cast<size_t>(v.n) * static_cast<size_t>(v.k)) + S * static_cast<size_t>(v.n) * sizeof(float));
+      }
+  if (layers.empty()) return 0;
+  fab.drain();
+  auto wait = [&] {
+    for (size_t c = 0; c < S; ++c) fab.compute(c).wait_and_throw();
+  };
+  const std::unique_ptr<uint8_t, std::function<void(uint8_t *)>> host(static_cast<uint8_t *>(fab.alloc_host(0, most)), [&fab](uint8_t *p) { fab.release(p); });
+  std::vector<std::vector<k::CsaWeights>> out(S, std::vector<k::CsaWeights>(w[0].size()));
+  size_t bytes = 0;
+  for (const int layer : layers) {
+    const size_t l = static_cast<size_t>(layer);
+    for (size_t c = 0; c < S; ++c) out[c][l] = w[c][l];
+    for (const Matrix &m : matrices) {
+      const k::DenseWeights slice = w[0][l].*m.of;
+      const size_t codes = S * static_cast<size_t>(slice.n) * static_cast<size_t>(slice.k), at = scale_offset(codes), n = static_cast<size_t>(slice.n);
+      uint8_t *scales = host.get() + at;
+      for (size_t c = 0; c < S; ++c) {
+        const k::DenseWeights &v = w[c][l].*m.of;
+        for (const load::DenseRun &r : load::join_dense_i8(v.n, v.k, static_cast<int>(S), static_cast<int>(c), m.by_rows))
+          fab.compute(c).memcpy(host.get() + r.to, static_cast<const uint8_t *>(v.w) + r.from, r.bytes);
+        fab.compute(c).memcpy(scales + c * n * sizeof(float), v.scale, n * sizeof(float));
+      }
+      wait();
+      // Column slices keep the scales of their whole rows (DenseSpec::row_scale_all).
+      for (size_t c = 1; c < S && !m.by_rows; ++c)
+        if (std::memcmp(scales, scales + c * n * sizeof(float), n * sizeof(float)) != 0)
+          throw std::runtime_error("deepseek41 csa: the cards' attn_output_b slices have different row scales");
+      const size_t rows = m.by_rows ? S * n : n, size = at + rows * sizeof(float);
+      for (size_t c = 0; c < S; ++c) {
+        auto *mem = static_cast<uint8_t *>(alloc(static_cast<int>(c), size));
+        fab.compute(c).memcpy(mem, host.get(), codes);
+        fab.compute(c).memcpy(mem + at, scales, rows * sizeof(float));
+        k::DenseWeights &v = out[c][l].*m.of;
+        v.w = mem;
+        v.scale = reinterpret_cast<const float *>(mem + at);
+        v.n = static_cast<int>(rows);
+        v.k = m.by_rows ? slice.k : static_cast<int>(S) * slice.k;
+      }
+      bytes += size;
+      wait();
+    }
+  }
+  whole = std::move(out);
+  return bytes;
 }
 
 int EngramSet::index_of(int layer) const {

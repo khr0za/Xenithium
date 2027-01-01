@@ -358,6 +358,11 @@ constexpr Setting kEntries[] = {
      .brief = "DeepSeek-V4.1-Flash on TP8 with the prompt group: the most layers whose attention sums move BF16 rows inside a "
          "socket in place of FP32 partials. The result is the same. Each layer takes 15 MiB per card and needs all its experts in VRAM. "
          "Empty: every layer that fits above the group's VRAM floor. 0: off."},
+    {.key = "XEN_DS_ATTN_OWN_ROWS", .label = "Prompt attention by row owner (DeepSeek-V4.1)", .group = Group::prompt, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .output = Output::numerics, .hidden = true,
+     .brief = "DeepSeek-V4.1-Flash with XEN_DS41_PP2_TP4=1 and int8 dense weights. 1: in layers 0–20 each card runs all attention heads for a quarter "
+         "of a prompt group's rows, and the four cards exchange finished BF16 rows in place of FP32 partial sums. Takes about 120 MiB per card for "
+         "each of its layers. The last bits of the result can change. Empty or 0: off."},
     {.key = "XEN_DS_GROUP_CHECK", .label = "Prompt group wire checks (DeepSeek-V4.1)", .group = Group::prompt, .kind = Kind::integer,
      .bounds = {.lo = 0, .hi = 2, .empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
      .brief = "DeepSeek-V4.1-Flash checks wire errors at group completion (0), after pass A (1), or after both passes (2). Resident PP2 "

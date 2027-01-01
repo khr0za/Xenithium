@@ -49,6 +49,12 @@ struct CsaSet {
   // copies its own slice to pinned host memory and the mates' slices from there, so no card touches another card's memory.
   // For the load only: one thread, no other work on the queues.
   void copy_mate_ob(Fabric &fab, int layers, const SetAlloc &alloc);
+  // A TP4 set's attn_q_b, attn_output_a and attn_output_b with all heads on every card, [card][layer]: w with those three
+  // matrices whole. qb.w is null in a layer that join_cards did not get. Empty until join_cards.
+  std::vector<std::vector<kernels::CsaWeights>> whole;
+  // Makes `whole` for these layers from the cards' int8 slices, through pinned host memory. Returns the bytes per card. For
+  // the load only: one thread, no other work on the queues.
+  size_t join_cards(Fabric &fab, const std::vector<int> &layers, const SetAlloc &alloc);
 };
 
 struct EngramSet {

@@ -372,9 +372,9 @@ class Model {
   // The A, B, A layout (pp2::Layout). aba_: this model is one of its two groups. Group A (the model with pp_) runs its
   // layers in two parts, which are two stages to run_step, run_window and run_group: a Turn gives them the layers, the
   // positions, the recorded graphs and the residual rows of one part. Between two calls both parts have the same position.
-  enum class Part : uint8_t { all, front, back };
+  enum class Span : uint8_t { all, front, back };
   struct Turn;
-  Part part_ = Part::all;
+  Span part_ = Span::all;
   bool aba_ = false;
   bool group_skip_ = true;  // run_group may leave out rows that no later layer reads: both groups can, or neither does
   int64_t front_pos_[kMaxSlots] = {};

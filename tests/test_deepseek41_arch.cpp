@@ -30,6 +30,7 @@
 #include "../src/arch/deepseek41/pp2_tp4.hpp"
 #include "xenithium/load/dense_layout.hpp"
 #include "xenithium/kernels/comm/row_sum.hpp"
+#include "xenithium/kernels/pack.hpp"
 #include "../src/kernels/moe/moe_iq_dec.hpp"
 #if defined(__x86_64__)
 #include "../src/kernels/moe/moe_cpu_mxfp4_avx2.hpp"
@@ -469,6 +470,19 @@ void synthetic_checkpoint() {
     expect(local && heads == stage && table == (stage ? 0 : 4) &&
                bytes == std::vector<size_t>(4, stage ? 1294217216 : 1448394752),
            "PP2 dense plan stage " + std::to_string(stage) + " per card bytes " + std::to_string(bytes.front()));
+    // XEN_DS_ATTN_OWN_ROWS joins the cards' columns of attn_output_b: they need the scales of whole rows, and only they change.
+    auto joined = plan;
+    d::own_row_scales(cfg, joined);
+    size_t scaled = 0;
+    bool only_b = true;
+    for (size_t i = 0; i < plan.size(); ++i)
+      if (joined[i].row_scale_all != plan[i].row_scale_all) {
+        ++scaled;
+        only_b &= joined[i].row_scale_all && joined[i].name.ends_with("attn_output_b.weight") && joined[i].split == m::DenseSpec::Split::cols &&
+                  joined[i].store == m::DenseSpec::Store::i8;
+      }
+    expect(scaled == d::own_row_layers(cfg).size() && scaled == (stage ? 1u : 20u) && only_b && d::own_row_bytes(cfg) == 117624832,
+           "Own attention rows: whole-row scales for attn_output_b of " + std::to_string(scaled) + " layers in stage " + std::to_string(stage));
   }
   {
     // Exact 0-byte-diff parity of card_dense_bytes_by_layer vs load::dense_card_bytes across splits 20, 21, 22 (bare & DSpark).
@@ -1741,6 +1755,34 @@ void p18d_ranked_hot_and_l3_prefetch_contract() {
   expect(iq::iq_best_cold(bytes, 2, 0, 3, 10, {10, 9, 8, 4, 4, 3}, hot) == 3 &&
              iq::iq_best_cold(bytes, 2, 0, 3, 9, {10, 9, 8, 4, 4, 3}, hot) == hot.size(),
          "The remaining budget fits only the smaller cold blob and ties use the lowest ID");
+  // XEN_DS_ATTN_OWN_ROWS: the four cards' rows cover a call once, in whole blocks that fit a quarter of the scratch.
+  bool own_ok = d::OwnRows{1024}.per() == 256 && d::OwnRows{870}.per() == 224;
+  for (int rows = 1; rows <= 1024; ++rows) {
+    const d::OwnRows o{rows};
+    int at = 0;
+    for (int r = 0; r < d::OwnRows::kRanks; ++r) {
+      own_ok &= o.count(r) >= 0 && o.count(r) <= o.per() && o.first(r) == at && (o.count(r) == 0 || o.first(r) == r * o.per());
+      at += o.count(r);
+    }
+    own_ok &= at == rows && o.per() % 16 == 0 && 4 * o.per() <= (rows + 63) / 64 * 64;
+  }
+  expect(own_ok, "The cards' own attention rows cover each call of 1 to 1,024 rows once");
+  // Four packed slices joined byte run by byte run == the whole matrix packed at once.
+  auto joined = [](int n, int kk, bool by_rows) {
+    constexpr int S = 4;
+    const int N = by_rows ? S * n : n, K = by_rows ? kk : S * kk;
+    std::vector<int8_t> whole(static_cast<size_t>(N) * K), want(whole.size()), got(whole.size()), part(static_cast<size_t>(n) * kk), packed(part.size());
+    for (size_t i = 0; i < whole.size(); ++i) whole[i] = static_cast<int8_t>(i * 31 % 251 - 125);
+    k::pack_dense_i8(whole.data(), N, K, want.data());
+    for (int s = 0; s < S; ++s) {
+      for (int r = 0; r < n; ++r)
+        std::copy_n(whole.data() + (by_rows ? static_cast<size_t>(s * n + r) * K : static_cast<size_t>(r) * K + s * kk), kk, part.data() + static_cast<size_t>(r) * kk);
+      k::pack_dense_i8(part.data(), n, kk, packed.data());
+      for (const xenithium::load::DenseRun &run : xenithium::load::join_dense_i8(n, kk, S, s, by_rows)) std::copy_n(packed.data() + run.from, run.bytes, got.data() + run.to);
+    }
+    return got == want;
+  };
+  expect(joined(64, 1280, true) && joined(32, 4096, true) && joined(80, 256, false), "The cards' int8 attention slices join to the whole packed matrix");
   // Layer 1 belongs to the other group of the A, B, A layout.
   std::vector<double> gap_scores;
   expect(iq::iq_best_cold(bytes, 2, 0, 3, 10, {10, 9, 8, 7, 4, 3}, hot, 1, 2) == 4 &&

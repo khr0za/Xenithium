@@ -86,6 +86,14 @@ struct Config {
   int owned_layers() const { return layer_end() - first_layer - (gap_end - gap_first); }
   bool in_gap(int l) const { return gap_first <= l && l < gap_end; }
   bool owns(int l) const { return first_layer <= l && l < layer_end() && !in_gap(l); }
+  // The last layer that keeps state of every prompt row (a KV source or an n-gram layer). Later layers run only the rows
+  // that the prompt's last tokens need.
+  int last_state_layer() const {
+    int last = -1;
+    for (const int l : kv_sources) last = std::max(last, l);
+    for (const int l : engram.layers) last = std::max(last, l);
+    return last;
+  }
   // Truncated test packs still need the complete table. Only a pipeline boundary can split its weights.
   bool owns_engram(int l) const { return first_layer <= l && (!end_layer || l < end_layer) && !in_gap(l); }
   int moe_slot(int layer) const { return layer >= 0 && layer < layers ? layer : -1; }
@@ -147,6 +155,13 @@ struct MateObRoom {
 };
 // The layers to copy: 0 .. N - 1 for the most resident layers that fit above the floor and the margin. 0 unless TP8.
 int mate_ob_layers(const Config &c, const MateObRoom &room);
+
+// XEN_DS_ATTN_OWN_ROWS: every card of a TP4 group holds attn_q_b, attn_output_a and attn_output_b whole for the group's
+// layers that run all prompt rows (CsaSet::join_cards). own_row_scales gives the column slices of attn_output_b the scales of
+// their whole rows, so that the four slices make one matrix. own_row_bytes: the VRAM per card for one layer.
+std::vector<int> own_row_layers(const Config &c);
+void own_row_scales(const Config &c, std::vector<model::DenseSpec> &plan);
+int64_t own_row_bytes(const Config &c);
 
 // GGUF tensor name of block `layer`: "blk.<layer>.<rest>".
 std::string block_name(int layer, const std::string &rest);

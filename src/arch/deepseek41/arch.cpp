@@ -61,6 +61,24 @@ int mate_ob_layers(const Config &c, const MateObRoom &room) {
   return static_cast<int>(std::clamp<int64_t>(spare / layer, 0, std::min(room.resident_layers, c.layer_end())));
 }
 
+std::vector<int> own_row_layers(const Config &c) {
+  std::vector<int> layers;
+  for (int l = c.first_layer; l <= c.last_state_layer(); ++l)
+    if (c.owns(l)) layers.push_back(l);
+  return layers;
+}
+
+void own_row_scales(const Config &c, std::vector<model::DenseSpec> &plan) {
+  for (const int l : own_row_layers(c))
+    for (auto &s : plan)
+      if (s.name == block_name(l, "attn_output_b.weight")) s.row_scale_all = true;
+}
+
+int64_t own_row_bytes(const Config &c) {
+  return mate_ob_slice_bytes(c.q_width(), c.q_rank) + mate_ob_slice_bytes(c.o_width(), int64_t{kernels::kCsaHeadGroup} * c.head_dim) +
+         mate_ob_slice_bytes(c.hidden, c.o_width());
+}
+
 std::string block_name(int layer, const std::string &rest) { return "blk." + std::to_string(layer) + "." + rest; }
 
 int64_t EngramDims::rows_of_layer(int i) const {

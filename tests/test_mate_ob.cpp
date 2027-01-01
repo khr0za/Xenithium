@@ -4,6 +4,7 @@
 // compared here, before any sum or rounding.
 //   card 0:    1,024 rows vs 4 x 256, 128 vs 4 x 32 (the direct body), 500 vs 4 x 125, 36 vs 4 x 9 and 4 vs 4 x 1, for
 //              four slices. pf_dense_slices (the four slices in one launch) vs four pf_dense calls
+//   4 cards:   CsaSet::join_cards's whole matrices on each card, and kernels::socket_row_gather (XEN_DS_ATTN_OWN_ROWS)
 //   8 cards:   CsaSet::copy_mate_ob's bytes on the first 2 of 3 layers (it copies as many as fit), then each card's quarter with the copies vs the owners' full calls
 #include <array>
 #include <cmath>
@@ -19,6 +20,7 @@
 #include <sycl/sycl.hpp>
 
 #include "../src/arch/deepseek41/layers.hpp"
+#include "xenithium/kernels/comm/wire.hpp"
 #include "xenithium/kernels/gemm/pf_dense.hpp"
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/rt/fabric.hpp"
@@ -238,6 +240,112 @@ void mate_copies(xenithium::Fabric &fab, std::vector<std::unique_ptr<Card>> &car
   for (void *p : mem) fab.release(p);
 }
 
+// The whole matrices of a TP4 set: on every card the bytes of the matrix packed at once.
+void whole_matrices(xenithium::Fabric &fab) {
+  constexpr size_t S = 4;
+  struct Shape {
+    k::DenseWeights k::CsaWeights::*of;
+    int n, k;
+    bool by_rows;
+    const char *name;
+  };
+  const std::array<Shape, 3> shapes{{{&k::CsaWeights::qb, 8192, 1280, true, "attn_q_b"}, {&k::CsaWeights::oa, 2048, 4096, true, "attn_output_a"},
+                                     {&k::CsaWeights::ob, 5120, 2048, false, "attn_output_b"}}};
+  std::vector<void *> mem;
+  const ds::SetAlloc alloc = [&](int c, size_t bytes) {
+    mem.push_back(fab.alloc(static_cast<size_t>(c), bytes));
+    return mem.back();
+  };
+  ds::CsaSet set;
+  set.cards = static_cast<int>(S);
+  set.w.assign(S, std::vector<k::CsaWeights>(2));  // layer 0 stays split
+  std::vector<std::vector<int8_t>> want;
+  std::vector<std::vector<float>> want_scale;
+  for (const Shape &s : shapes) {
+    const size_t N = s.by_rows ? S * s.n : s.n, K = s.by_rows ? s.k : S * s.k, n = static_cast<size_t>(s.n), kk = static_cast<size_t>(s.k);
+    std::mt19937 rng(7000u + static_cast<unsigned>(want.size()));
+    std::vector<int8_t> all(N * K), part(n * kk), packed(n * kk);
+    for (auto &v : all) v = static_cast<int8_t>(static_cast<int>(rng() % 255) - 127);
+    want.emplace_back(N * K);
+    k::pack_dense_i8(all.data(), static_cast<int>(N), static_cast<int>(K), want.back().data());
+    want_scale.emplace_back(N);
+    for (size_t i = 0; i < N; ++i) want_scale.back()[i] = 1e-3f * static_cast<float>(i + 1);
+    for (size_t c = 0; c < S; ++c) {
+      const size_t row0 = s.by_rows ? c * n : 0, col0 = s.by_rows ? 0 : c * kk;
+      for (size_t r = 0; r < n; ++r) std::memcpy(part.data() + r * kk, all.data() + (row0 + r) * K + col0, kk);
+      k::pack_dense_i8(part.data(), s.n, s.k, packed.data());
+      auto *codes = static_cast<int8_t *>(alloc(static_cast<int>(c), n * kk));
+      auto *scale = static_cast<float *>(alloc(static_cast<int>(c), n * sizeof(float)));
+      fab.compute(c).memcpy(codes, packed.data(), n * kk);
+      fab.compute(c).memcpy(scale, want_scale.back().data() + row0, n * sizeof(float)).wait_and_throw();
+      k::DenseWeights &w = set.w[c][1].*s.of;
+      w.w = codes, w.scale = scale, w.kind = k::DenseKind::i8, w.n = s.n, w.k = s.k;
+    }
+  }
+  set.join_cards(fab, {1}, alloc);
+  for (size_t i = 0; i < shapes.size(); ++i) {
+    bool ok = true;
+    for (size_t c = 0; c < S; ++c) {
+      const k::DenseWeights &w = set.whole[c][1].*shapes[i].of;
+      std::vector<int8_t> codes(want[i].size());
+      std::vector<float> scale(want_scale[i].size());
+      fab.compute(c).memcpy(codes.data(), w.w, codes.size());
+      fab.compute(c).memcpy(scale.data(), w.scale, scale.size() * sizeof(float)).wait_and_throw();
+      ok &= codes == want[i] && scale == want_scale[i] && static_cast<size_t>(w.n) * static_cast<size_t>(w.k) == codes.size();
+    }
+    expect(ok && !set.whole[0][0].qb.w, std::string("4 cards: each card holds the whole ") + shapes[i].name);
+  }
+  fab.drain();
+  for (void *p : mem) fab.release(p);
+}
+
+// Every card ends with every row, over calls of changing size on alternating slots, and no row past the end changes.
+void row_gather(xenithium::Fabric &fab) {
+  constexpr int S = k::kWireCardsMax, kOwn = 256;
+  const size_t words = k::socket_row_gather_words(kOwn, kN), elems = static_cast<size_t>(S * kOwn) * kN;
+  std::array<uint32_t *, S> inbox{};
+  std::array<bf16 *, S> buf{};
+  std::array<uint32_t *, S> error{};
+  for (size_t c = 0; c < S; ++c) {
+    inbox[c] = static_cast<uint32_t *>(fab.alloc_mailbox(c, words * sizeof(uint32_t), false));
+    buf[c] = static_cast<bf16 *>(fab.alloc(c, elems * sizeof(bf16)));
+    error[c] = static_cast<uint32_t *>(fab.alloc(c, 64));
+    k::owner_mail_init(fab.compute(c), inbox[c], words).wait();
+    fab.compute(c).memset(error[c], 0, 64).wait();
+  }
+  fab.drain();
+  int slot = 0;
+  for (const int rows : {1024, 870, 1024, 256, 3, 1000}) {
+    const int own = rows == 3 ? 16 : std::min(kOwn, (rows + 63) / 64 * 16);
+    std::vector<uint16_t> want(elems);
+    std::mt19937 rng(8000u + static_cast<unsigned>(rows));
+    for (auto &v : want) v = static_cast<uint16_t>(rng() & 0xbfffu);  // finite: a mailbox word changes one NaN pattern
+    const std::vector<uint16_t> blank(elems, 0x1234);
+    for (size_t c = 0; c < S; ++c) {
+      const int lo = std::min(rows, static_cast<int>(c) * own), hi = std::min(rows, lo + own);
+      fab.compute(c).memcpy(buf[c], blank.data(), elems * sizeof(bf16)).wait();
+      if (hi > lo) fab.compute(c).memcpy(buf[c] + static_cast<size_t>(lo) * kN, want.data() + static_cast<size_t>(lo) * kN, static_cast<size_t>(hi - lo) * kN * sizeof(bf16)).wait();
+    }
+    for (size_t c = 0; c < S; ++c)
+      k::socket_row_gather(fab.compute(c), rows, own, kN, buf[c], k::OwnerMail{static_cast<int>(c), inbox}, slot, error[c], k::step_wait_ticks());
+    slot ^= 1;
+    size_t bad = 0;
+    uint32_t err = 0;
+    for (size_t c = 0; c < S; ++c) {
+      std::vector<uint16_t> got(elems);
+      uint32_t e = 0;
+      fab.compute(c).memcpy(got.data(), buf[c], elems * sizeof(bf16));
+      fab.compute(c).memcpy(&e, error[c], 4).wait_and_throw();
+      err |= e;
+      for (size_t i = 0; i < elems; ++i) bad += got[i] != (i < static_cast<size_t>(rows) * kN ? want[i] : blank[i]);
+    }
+    expect(bad == 0 && err == 0, "4 cards: the gather of " + std::to_string(rows) + " rows, " + std::to_string(bad) + " values differ, wire error " + std::to_string(err));
+  }
+  fab.drain();
+  for (size_t c = 0; c < S; ++c)
+    for (void *p : {static_cast<void *>(inbox[c]), static_cast<void *>(buf[c]), static_cast<void *>(error[c])}) fab.release(p);
+}
+
 int run() {
   const auto loader = xenithium::l0::Loader::open();
   if (loader.size() == 0) {
@@ -252,6 +360,11 @@ int run() {
   for (size_t c = 0; c < count; ++c) cards.push_back(std::make_unique<Card>(fab, c));
   row_split(*cards[0]);
   one_launch(*cards[0]);
+  if (loader.size() >= 4) {
+    xenithium::Fabric four(loader, {0, 1, 2, 3}, false);
+    whole_matrices(four);
+    row_gather(four);
+  }
   if (count == 8)
     mate_copies(fab, cards);
   else

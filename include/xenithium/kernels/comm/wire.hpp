@@ -191,6 +191,12 @@ constexpr size_t socket_row_scatter_words(int rows_max, int width) {
 sycl::event socket_row_scatter(sycl::queue &q, int rows, int width, const sycl::ext::oneapi::bfloat16 *src,
                                const OwnerMail &mail, int parity, uint32_t *error, uint64_t wait_cycles,
                                sycl::ext::oneapi::bfloat16 *dst);
+// The other direction, for rows that one card finished alone (a TP4 group's attention, all heads on the rows' owner): the
+// card of rank r computed rows [r own, (r + 1) own) of buf bf16 [rows][width], and every card of the socket gets them all.
+// rows <= 4 own. The rest is as in socket_row_scatter: width % 256 == 0, own inboxes, the parity alternates.
+constexpr size_t socket_row_gather_words(int own_max, int width) { return 2ull * 3 * static_cast<size_t>(own_max) * static_cast<size_t>(width / 2); }
+sycl::event socket_row_gather(sycl::queue &q, int rows, int own, int width, sycl::ext::oneapi::bfloat16 *buf, const OwnerMail &mail,
+                              int parity, uint32_t *error, uint64_t wait_cycles);
 // pair_reduce's arguments, inboxes and parity sequence (a call of either may follow the other), with dma.token_width
 // (a multiple of 512) and dma.live_tokens. part fp32 [4][own][token_width]: this card's own rows from each card of the
 // socket, by rank. The mHC mixer is a launch of its own after this call (or pair_reduce_row_owner_mhc). Shader ring only.

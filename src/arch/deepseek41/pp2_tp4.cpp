@@ -179,6 +179,8 @@ pp2::SplitInput split_input(const l0::Loader &loader, Fabric &parent, const std:
   card_dense_bytes_by_layer(cfg, pp2::ranks, options.dense_bytes, dspark,
                             in.layer_dense, in.lm_head_bytes, in.dspark_embed_bytes);
   if (dspark) in.dspark_embed_bytes = 0;
+  if (util::env_is_one("XEN_DS_ATTN_OWN_ROWS"))
+    for (const int l : own_row_layers(cfg)) in.layer_dense[static_cast<size_t>(l)] += static_cast<uint64_t>(own_row_bytes(cfg));
   in.layer_experts = card_expert_bytes_by_layer(cfg, types, pp2::ranks, true, true);
   in.dspark_runtime_bytes = dspark ? pp2::dspark_tp4_vram_bytes(options.slots, continuous, cfg.vocab) : 0;
   in.stage1_extra_bytes =
@@ -811,7 +813,7 @@ void Model::Pipeline::link_groups(Model &a) {
 }
 
 void Model::Turn::swap() {
-  if (m.part_ == Part::front) {
+  if (m.part_ == Span::front) {
     std::swap(m.pos_, m.front_pos_);
     std::swap(m.graph_, m.front_graph_);
   } else if (m.group_) {
@@ -1256,7 +1258,7 @@ void Model::aba_step(const int32_t *tokens, int n, const int *slots, int seg_row
   b.recorded_ = false;
   const auto first_part = [&](int t) {
     const int lane = t & 1;
-    Turn turn(*this, Part::front);
+    Turn turn(*this, Span::front);
     to_b.wait_host_lane(lane);
     head_->lane = lane;
     bind_crossed_sel(to_b.cross, cards_, to_b.src_lane_sel[lane]);
@@ -1278,7 +1280,7 @@ void Model::aba_step(const int32_t *tokens, int n, const int *slots, int seg_row
     const Piece &p = pieces[static_cast<size_t>(t)];
     const bool project = all_heads || t == count - 1;
     {
-      Turn turn(*this, Part::back);
+      Turn turn(*this, Span::back);
       head_->lane = lane;
       pp_->handoff[lane].consume();
       bind_crossed_sel(to_a.cross, cards_, to_a.lane_sel[lane]);
@@ -1428,7 +1430,7 @@ void Model::aba_groups(const int32_t *tokens, int n, bool all_heads, const std::
   std::vector<int> row0(chunks.size());
   const auto first_part = [&](int t) {
     const Chunk &ch = chunks[static_cast<size_t>(t)];
-    Turn turn(*this, Part::front);
+    Turn turn(*this, Span::front);
     group_end_ = ch.target;
     run_group(prompts[ch.prompt].tokens + ch.begin, ch.rows, all_heads, {}, prompts[ch.prompt].slot, false);
     sel_b = send(to_b, *this, b, pages_b, ch, 0);
@@ -1442,7 +1444,7 @@ void Model::aba_groups(const int32_t *tokens, int n, bool all_heads, const std::
   };
   const auto second_part = [&](int t) {
     const Chunk &ch = chunks[static_cast<size_t>(t)];
-    Turn turn(*this, Part::back);
+    Turn turn(*this, Span::back);
     group_end_ = ch.target;
     back_row0_ = row0[static_cast<size_t>(t)];
     run_group(prompts[ch.prompt].tokens + ch.begin, ch.rows, all_heads, [&](int i, int rows) {
