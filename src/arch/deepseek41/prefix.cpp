@@ -579,7 +579,7 @@ int Model::snap_save(int slot) {
   rec.pos = pos_[slot];
   rec.enc_id = enc_id;
   rec.lower = !upper_ready(slot);
-  if (!pp_) {
+  if (keeps_tokens()) {
     const size_t n = std::min<size_t>(seq_[slot].size(), static_cast<size_t>(std::max<int64_t>(0, pos_[slot])));
     rec.seq.assign(seq_[slot].begin(), seq_[slot].begin() + static_cast<std::ptrdiff_t>(n));
   } else {
@@ -617,7 +617,7 @@ void Model::snap_restore(int slot, int id) {
   prompt_end_[slot] = 0;
   prompt_skipped_[slot] = false;
   upper_from_[slot] = rec.lower ? rec.pos : 0;
-  if (!pp_) seq_[slot] = rec.seq;
+  if (keeps_tokens()) seq_[slot] = rec.seq;
   if (slot == native_tree_slot_) native_tree_slot_ = -1;
   if (dspark_) dspark_->reset();
   if (head_->spark) head_->spark->reset(slot);
@@ -680,7 +680,7 @@ void Model::snap_fork(int dst, int src, int id) {
   prompt_end_[dst] = 0;
   prompt_skipped_[dst] = false;
   upper_from_[dst] = rec.lower ? rec.pos : 0;
-  if (!pp_) seq_[dst] = rec.seq;
+  if (keeps_tokens()) seq_[dst] = rec.seq;
   if (dst == native_tree_slot_) native_tree_slot_ = -1;
   if (dspark_) dspark_->reset();
   if (head_->spark) head_->spark->reset(dst);
@@ -795,7 +795,7 @@ void Model::ram_prefix_restore(int dst, int entry_id) {
   prompt_end_[dst] = 0;
   prompt_skipped_[dst] = false;
   upper_from_[dst] = pay.lower ? pay.pos : 0;
-  if (!pp_) seq_[dst] = pay.seq;
+  if (keeps_tokens()) seq_[dst] = pay.seq;
   if (dst == native_tree_slot_) native_tree_slot_ = -1;
   if (dspark_) dspark_->reset();
   if (head_->spark) head_->spark->reset(dst);
@@ -846,7 +846,10 @@ std::string Model::store_layout() {
   std::string s = "deepseek41 stages " + std::to_string(store_stages());
   for (int i = 0; i < store_stages(); ++i) {
     const Model &m = store_stage(i);
-    s += "\nstage layers " + std::to_string(m.cfg_.first_layer) + ".." + std::to_string(m.cfg_.layer_end()) + " cards " + std::to_string(m.nc_) +
+    s += "\nstage layers " + std::to_string(m.cfg_.first_layer) + ".." + std::to_string(m.cfg_.layer_end()) +
+         (m.cfg_.owned_layers() < m.cfg_.layer_end() - m.cfg_.first_layer
+              ? " less " + std::to_string(m.cfg_.gap_first) + ".." + std::to_string(m.cfg_.gap_end)
+              : "") + " cards " + std::to_string(m.nc_) +
          " ring rows " + std::to_string(m.cards_[0]->win[static_cast<size_t>(m.cfg_.first_layer)].ring_rows) + " pages";
     for (const StoreBuf &b : m.store_bufs(0)) s += " " + std::to_string(b.page_bytes) + "/" + std::to_string(b.ratio);
   }
@@ -943,8 +946,9 @@ void Model::snap_set_meta(int id, const std::string &meta) {
 }
 
 void Model::note_restored(int slot, const int32_t *tokens, int64_t n) {
-  Model &m = pp_ ? pp_->encoder : *this;  // the stage that reads the sequence's tokens
-  if (!m.prefix_) return;
+  if (pp_) pp_->encoder.note_restored(slot, tokens, n);
+  Model &m = *this;
+  if (!m.prefix_ || !keeps_tokens()) return;
   for (PrefixCache::SnapRec &r : m.prefix_->snaps) {
     if (!r.used || r.pos != n || !r.seq.empty()) continue;
     r.seq.assign(tokens, tokens + n);

@@ -8,6 +8,7 @@
 #include <cstring>
 #include <exception>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <utility>
 #include <sycl/ext/intel/esimd.hpp>
@@ -148,6 +149,7 @@ namespace {
 struct PipelineSplitState {
   pp2::SplitPlan plan{};
   bool planned = false;
+  std::optional<pp2::LayoutPlan> layout;  // the A, B, A layout
 };
 
 int64_t steady_now_ns() {
@@ -161,6 +163,7 @@ PipelineSplitState &pipeline_split_state() {
 
 Fabric &check_cards(Fabric &parent) {
   pp2::set_active_split_layer(pp2::split);
+  pp2::pending_layout() = {};
   pipeline_split_state() = {};
   if (parent.size() != 2 * pp2::ranks) throw std::invalid_argument("deepseek41 PP2 needs eight cards");
   for (size_t r = 0; r < parent.size(); ++r)
@@ -168,9 +171,8 @@ Fabric &check_cards(Fabric &parent) {
   return parent;
 }
 
-pp2::SplitPlan plan_pipeline_split(const l0::Loader &loader, Fabric &parent, const std::string &dir,
-                                   const ModelOptions &options, bool continuous) {
-  const Config cfg = Config::parse(model::ModelConfig::load(dir));
+pp2::SplitInput split_input(const l0::Loader &loader, Fabric &parent, const std::string &dir, const Config &cfg,
+                            const ModelOptions &options, bool continuous) {
   const auto types = read_layer_types(dir, cfg.layers);
   const bool dspark = !options.dspark_path.empty();
   pp2::SplitInput in;
@@ -208,14 +210,23 @@ pp2::SplitPlan plan_pipeline_split(const l0::Loader &loader, Fabric &parent, con
     in.stage0_vram_budget = s0_free > reserve ? s0_free - reserve : 1;
     in.stage1_vram_budget = s1_free > s1_reserve ? s1_free - s1_reserve : 1;
   }
-  return pp2::plan_balanced_split(cfg, in);
+  return in;
 }
+
+pp2::LayoutSetting layout_setting() { return pp2::parse_layout(util::env_text("XEN_DS41_PP2_LAYERS")); }
 
 ModelOptions encoder_options(const l0::Loader &loader, Fabric &parent, const std::string &dir,
                              ModelOptions options, bool continuous) {
-  if (!options.layers) {
+  const Config cfg = Config::parse(model::ModelConfig::load(dir));
+  if (const auto setting = layout_setting(); setting.on) {
+    // An error here stops the load. The other layout would give the numbers of another test.
+    const auto in = split_input(loader, parent, dir, cfg, options, false);
+    const auto plan = setting.fixed ? pp2::evaluate_layout(cfg, in, *setting.fixed) : pp2::plan_layout(cfg, in);
+    pipeline_split_state().layout = plan;
+    pp2::pending_layout() = plan.layout;
+  } else if (!options.layers) {
     try {
-      const auto plan = plan_pipeline_split(loader, parent, dir, options, continuous);
+      const auto plan = pp2::plan_balanced_split(cfg, split_input(loader, parent, dir, cfg, options, continuous));
       pipeline_split_state() = {plan, true};
       pp2::set_active_split_layer(plan.split_layer);
     } catch (...) {
@@ -562,9 +573,9 @@ struct pp2::Handoff::Link {
     return p;
   }
 
-  explicit Link(Fabric &first_fab, Fabric &second_fab, Head &sender, const Config &cfg, int split_l)
+  explicit Link(Fabric &first_fab, Fabric &second_fab, Head &sender, const Config &cfg, int split_l, pp2::CrossStageCsa crossed)
       : first(first_fab), second(second_fab), head(sender), split_layer(split_l),
-        cross(pp2::cross_stage_csa(cfg, split_l)), idx_topk(cfg.idx_topk), cand_blocks(cfg.cand_blocks) {
+        cross(std::move(crossed)), idx_topk(cfg.idx_topk), cand_blocks(cfg.cand_blocks) {
     for (int r = 0; r < ranks; ++r) {
       const auto family = l0::query_queue_families(first_fab.ze_device(r));
       if (family.copy < 0 || family.copy == family.compute)
@@ -605,6 +616,19 @@ struct pp2::Handoff::Link {
         }
       }
     }
+  }
+
+  // Lane 0 is the sender's own buffers.
+  template <class Cards>
+  void init_src_sel_of(const Cards &cards) {
+    if (cross.sel_sources.empty()) return;
+    std::array<std::vector<SelBuf>, ranks> lane0;
+    for (size_t r = 0; r < lane0.size(); ++r)
+      for (const int l : cross.sel_sources) {
+        const auto &orig = cards[r]->sel[static_cast<size_t>(l)];
+        lane0[r].push_back({orig.ids, orig.n, orig.blocks, orig.nblocks});
+      }
+    init_src_sel(lane0);
   }
 
   // Double-buffer Stage 0 crossed CSA selections across lanes 0 and 1 (640 KB/card on Socket 0)
@@ -738,26 +762,28 @@ Model::Pipeline::Pipeline(const l0::Loader &loader, Fabric &parent, const std::s
               encoder_options(loader, parent, dir, options, util::env_unless_zero("XEN_DS41_PP2_CONTINUOUS")), true),
       continuous(util::env_unless_zero("XEN_DS41_PP2_CONTINUOUS")) {
   pp2::set_active_split_layer(pp2::split);
+  pp2::pending_layout() = {};
   const auto planned = std::exchange(pipeline_split_state(), {});
-  const int actual_split = encoder.cfg_.layer_end();
-  handoff[0].link = handoff[1].link =
-      std::make_shared<pp2::Handoff::Link>(first, second, *encoder.head_, encoder.cfg_, actual_split);
-  {
-    auto &lk = *handoff[0].link;
-    if (!lk.cross.sel_sources.empty()) {
-      std::array<std::vector<pp2::Handoff::Link::SelBuf>, pp2::ranks> lane0;
-      for (int r = 0; r < pp2::ranks; ++r) {
-        lane0[static_cast<size_t>(r)].resize(lk.cross.sel_sources.size());
-        for (size_t si = 0; si < lk.cross.sel_sources.size(); ++si) {
-          const auto &orig = encoder.cards_[static_cast<size_t>(r)]->sel[static_cast<size_t>(lk.cross.sel_sources[si])];
-          lane0[static_cast<size_t>(r)][si] = {orig.ids, orig.n, orig.blocks, orig.nblocks};
-        }
-      }
-      lk.init_src_sel(lane0);
-    }
+  constexpr double kGiB = 1073741824.0;
+  if (planned.layout) {
+    const auto &p = *planned.layout;
+    layout = p.layout;
+    std::fprintf(stderr,
+                 "deepseek41 PP2 layout A, B, A: cards 4-7 layers 0-%d and %d-%d, cards 0-3 layers %d-%d; prompt time %.1f/%.1f %%; "
+                 "per card A %.2f GiB (over by %.2f), B %.2f GiB (over by %.2f)%s\n",
+                 layout.first - 1, layout.end, pp2::layers - 1, layout.first, layout.end - 1, 100 * p.share_a, 100 * (1 - p.share_a),
+                 static_cast<double>(p.a.total_bytes) / kGiB, static_cast<double>(p.a.overflow_bytes) / kGiB,
+                 static_cast<double>(p.b.total_bytes) / kGiB, static_cast<double>(p.b.overflow_bytes) / kGiB,
+                 continuous ? "; XEN_DS41_PP2_CONTINUOUS is not used" : "");
+    continuous = false;
+  } else {
+    const int split_layer = encoder.cfg_.layer_end();
+    handoff[0].link = handoff[1].link = std::make_shared<pp2::Handoff::Link>(
+        first, second, *encoder.head_, encoder.cfg_, split_layer, pp2::cross_stage_csa(encoder.cfg_, split_layer));
+    handoff[0].link->init_src_sel_of(encoder.cards_);
   }
+  const int actual_split = handoff[0].split_layer();
   if (planned.planned) {
-    const double kGiB = 1073741824.0;
     std::fprintf(stderr,
                  "deepseek41 PP2 split plan: split=%d (active=%d, %s), stage0=%.2f GiB (ov %.2f), stage1=%.2f GiB (ov %.2f), cross_kv=%zu\n",
                  planned.plan.split_layer, actual_split, actual_split == planned.plan.split_layer ? "applied" : "default20",
@@ -772,6 +798,35 @@ Model::Pipeline::Pipeline(const l0::Loader &loader, Fabric &parent, const std::s
                encoder.cfg_.first_layer, encoder.cfg_.layer_end() - 1,
                static_cast<unsigned long long>(stats.dense_bytes[0]), static_cast<long long>(stats.hot_bytes[0]),
                static_cast<unsigned long long>(stats.slot_bytes), static_cast<long long>(stats.cold_experts), stats.exchange.c_str());
+}
+
+void Model::Pipeline::link_groups(Model &a) {
+  const Model &b = encoder;
+  front[0].link = front[1].link = std::make_shared<pp2::Handoff::Link>(second, first, *a.head_, a.cfg_, pp2::split,
+                                                                      pp2::cross_csa(a.cfg_, b.cfg_));
+  handoff[0].link = handoff[1].link = std::make_shared<pp2::Handoff::Link>(first, second, *encoder.head_, b.cfg_, pp2::split,
+                                                                          pp2::cross_csa(b.cfg_, a.cfg_));
+  front[0].link->init_src_sel_of(a.cards_);
+  handoff[0].link->init_src_sel_of(b.cards_);
+}
+
+void Model::Turn::swap() {
+  if (m.part_ == Part::front) {
+    std::swap(m.pos_, m.front_pos_);
+    std::swap(m.graph_, m.front_graph_);
+  } else if (m.group_) {
+    for (int c = 0; c < m.nc_; ++c) {
+      auto &p = m.group_->card[c];
+      std::swap(p.res, p.back_res);
+      std::swap(p.mix, p.back_mix);
+    }
+  }
+}
+
+EngramTable *Model::step_table() const {
+  for (const int l : sets_->eng.layers)
+    if (cfg_.owns_engram(l)) return table_.get();
+  return nullptr;
 }
 
 void pp2::Handoff::drain() {
@@ -850,7 +905,8 @@ void Model::preview_verify(int depth, float cutoff, std::vector<int> lengths, in
       } in_prompt{in_prompt_};
       if (experts_) experts_->scan(true);
       pp2::two_phase_cmd_slot() = cmd;  // pipeline_groups takes the prompts from it
-      pipeline_groups(nullptr, 0, false, {}, 0);
+      if (aba_) aba_groups(nullptr, 0, false, {}, 0);
+      else pipeline_groups(nullptr, 0, false, {}, 0);
       return;
     }
     auto &link = *pp_->handoff[0].link;
@@ -1065,6 +1121,351 @@ void Model::preview_verify(int depth, float cutoff, std::vector<int> lengths, in
   if (pp_ && pp_->continuous) pp_->preview = {depth, cutoff, std::move(lengths), width};
 }
 
+// ---- The A, B, A layout (pp2::Layout) -----------------------------------------------------------------------------------
+// This model is group A. Each piece (a microbatch of a step, a chunk of a prompt) goes through three stages: group A's
+// first part, group B, group A's second part. Two links carry the residual rows, the crossed KV rows and the crossed
+// selections. Each group keeps the attention cache of its own layers, and a copy of the crossed compressed rows.
+
+// Binds the crossed selection buffers of a lane to the model's per-layer pointers. A recorded graph holds its pointers,
+// and its key holds the lane, so the buffers must depend on the lane only.
+template <class Cards, class Bufs>
+static void bind_crossed_sel(const pp2::CrossStageCsa &cross, Cards &cards, const Bufs &lane_bufs) {
+  for (size_t r = 0; r < lane_bufs.size(); ++r)
+    for (size_t si = 0; si < cross.sel_sources.size(); ++si) {
+      const int l = cross.sel_sources[si];
+      auto &sel = cards[r]->sel[static_cast<size_t>(l)];
+      const auto &sb = lane_bufs[r][si];
+      sel.ids = sb.ids, sel.n = sb.n;
+      if (l == cross.cand_src) sel.blocks = sb.blocks, sel.nblocks = sb.nblocks;
+    }
+}
+
+void Model::aba_step(const int32_t *tokens, int n, const int *slots, int seg_rows, bool prompt, bool all_heads,
+                     const std::function<void(int, int)> &each, const BatchWindow *win) {
+  Model &b = pp_->encoder;
+  auto &to_b = *pp_->front[0].link, &to_a = *pp_->handoff[0].link;
+  pp_->prefix.clear();
+  pp_->carry = {};
+  pp_->preview = {};
+  for (auto *side : {pp_->front, pp_->handoff})
+    for (int lane = 0; lane < 2; ++lane) side[lane].discard_if_pending();
+  if (native_tree_.rows > 0) throw std::logic_error("deepseek41 PP2 layout A, B, A: no native draft trees");
+
+  struct Piece {
+    BatchWindow window;  // with segments of unequal rows, else empty
+    int begin = 0, rows = 0, heads = 0;  // heads: the rows that a caller reads (a window can end in masked rows)
+    std::vector<BatchWindowSegment> segs;
+  };
+  std::vector<Piece> pieces;
+  const bool halves = cards_[0]->prefix_logits != nullptr;  // the first half's logits have a place
+  if (win) {
+    const size_t count = win->segments.size();
+    size_t cut = count;
+    if (count >= 2 && halves) {
+      std::vector<int> rows;
+      for (const auto &seg : win->segments) rows.push_back(seg.rows);
+      cut = static_cast<size_t>(pp2_split_window_segments(rows.data(), static_cast<int>(count)));
+    }
+    for (size_t from = 0; from < count; from = from ? count : cut) {
+      Piece p;
+      p.window = slice_batch_window(*win, from, from ? count : cut, win->has_masked_tail(), step_cap_);
+      p.begin = pieces.empty() ? 0 : pieces.back().heads;
+      p.rows = p.window.bucket_rows, p.heads = p.window.active_rows, p.segs = p.window.segments;
+      pieces.push_back(std::move(p));
+    }
+  } else {
+    for (int i = 0; i < n; ++i)
+      if (tokens[i] < 0 || tokens[i] >= cfg_.vocab) throw std::invalid_argument("deepseek41 PP2 token outside the vocabulary");
+    const int cap = pp2::chunk_rows(n, seg_rows, step_cap_);
+    for (int begin = 0; begin < n; begin += cap) {
+      Piece p;
+      p.begin = begin, p.rows = p.heads = std::min(cap, n - begin);
+      if (seg_rows)
+        for (int r = 0; r < p.rows; r += seg_rows) {
+          const int slot = slots[(begin + r) / seg_rows];
+          p.segs.push_back({slot, r / seg_rows, r, seg_rows, pos_[slot]});
+        }
+      else
+        p.segs.push_back({slots[0], 0, 0, p.rows, pos_[slots[0]] + begin});
+      pieces.push_back(std::move(p));
+    }
+  }
+  const int count = static_cast<int>(pieces.size());
+  const bool keep_first = count == 2 && halves && (win || seg_rows);
+
+  // The addresses and the page numbers are read here, before the second thread starts.
+  Receiver in_a[2], in_b[2];
+  const auto fill = [](Model &m, Receiver (&in)[2]) {
+    const int lane0 = m.head_->lane;
+    for (int lane = 0; lane < 2; ++lane) {
+      m.head_->lane = lane;
+      for (int c = 0; c < pp2::ranks; ++c) in[lane].data[c] = m.head_->res(c);
+    }
+    m.head_->lane = lane0;
+  };
+  fill(*this, in_a);
+  fill(b, in_b);
+  PageTableSnapshot pages_b, pages_a;
+  const auto resolve = [&](const pp2::CrossStageCsa &cross, Model &from, Model &to, PageTableSnapshot &pages) {
+    for (const int l : cross.kv_sources)
+      for (const auto &p : pieces)
+        for (const auto &seg : p.segs) {
+          const auto rows = pp2::closed_rows(seg.pos0, seg.rows, cfg_.ratios[static_cast<size_t>(l)]);
+          pages.add_range(from.cards_[0]->kv[static_cast<size_t>(l)], from.prefix_page_row(l, seg.slot), nullptr,
+                          to.cards_[0]->kv[static_cast<size_t>(l)], to.prefix_page_row(l, seg.slot), nullptr, l, seg.slot,
+                          rows.row0, rows.count);
+        }
+  };
+  resolve(to_b.cross, *this, b, pages_b);
+  resolve(to_a.cross, b, *this, pages_a);
+
+  const auto run = [&](Model &m, const Piece &p, bool project) {
+    if (win) m.run_window(p.window, project);
+    else m.run_step(tokens + p.begin, p.rows, slots + (seg_rows ? p.begin / seg_rows : 0), seg_rows, project);
+  };
+  const auto send = [&](pp2::Handoff::Link &link, pp2::Handoff &handoff, Model &from, Model &to, const Receiver &dst,
+                        const PageTableSnapshot &pages, const Piece &p, int lane) {
+    std::vector<std::vector<PageSpan>> spans(link.cross.kv_sources.size());
+    for (size_t ki = 0; ki < spans.size(); ++ki) {
+      const int l = link.cross.kv_sources[ki];
+      for (const auto &seg : p.segs) {
+        const auto rows = pp2::closed_rows(seg.pos0, seg.rows, cfg_.ratios[static_cast<size_t>(l)]);
+        pages.collect_spans(l, seg.slot, rows.row0, rows.count, spans[ki]);
+      }
+    }
+    std::array<uint32_t, pp2::ranks> seqs{};
+    std::array<uint32_t *, pp2::ranks> err_words{};
+    for (int r = 0; r < pp2::ranks; ++r) {
+      const size_t rs = static_cast<size_t>(r);
+      auto &q = link.queue(r);
+      sycl::event ev = q.memcpy(dst.data[r], link.res(r), pp2::bytes(p.rows, cfg_.hidden));
+      for (size_t ki = 0; ki < spans.size(); ++ki) {
+        const size_t l = static_cast<size_t>(link.cross.kv_sources[ki]);
+        enqueue_kv_spans(q, from.cards_[rs]->kv[l], to.cards_[rs]->kv[l], spans[ki], ev);
+      }
+      for (size_t si = 0; si < link.cross.sel_sources.size(); ++si)
+        link.copy_sel_buf_to_buf(q, link.src_lane_sel[lane][rs][si], link.lane_sel[lane][rs][si], link.cross.sel_sources[si], p.rows, ev);
+      seqs[rs] = link.enqueue_flag_signal(lane, r, ev);
+      err_words[rs] = to.cards_[rs]->err;
+    }
+    link.arm_device_flag_handoff(handoff, lane, seqs, err_words);
+  };
+
+  std::copy(std::begin(pos_), std::end(pos_), std::begin(front_pos_));
+  b.in_prompt_ = prompt;
+  b.recorded_ = false;
+  const auto first_part = [&](int t) {
+    const int lane = t & 1;
+    Turn turn(*this, Part::front);
+    to_b.wait_host_lane(lane);
+    head_->lane = lane;
+    bind_crossed_sel(to_b.cross, cards_, to_b.src_lane_sel[lane]);
+    run(*this, pieces[static_cast<size_t>(t)], true);
+    send(to_b, pp_->front[lane], *this, b, in_b[lane], pages_b, pieces[static_cast<size_t>(t)], lane);
+  };
+  const auto group_b = [&](int t) {
+    const int lane = t & 1;
+    to_a.wait_host_lane(lane);
+    b.head_->lane = lane;
+    pp_->front[lane].consume();
+    bind_crossed_sel(to_b.cross, b.cards_, to_b.lane_sel[lane]);
+    bind_crossed_sel(to_a.cross, b.cards_, to_a.src_lane_sel[lane]);
+    run(b, pieces[static_cast<size_t>(t)], true);
+    send(to_a, pp_->handoff[lane], b, *this, in_a[lane], pages_a, pieces[static_cast<size_t>(t)], lane);
+  };
+  const auto second_part = [&](int t) {
+    const int lane = t & 1;
+    const Piece &p = pieces[static_cast<size_t>(t)];
+    const bool project = all_heads || t == count - 1;
+    {
+      Turn turn(*this, Part::back);
+      head_->lane = lane;
+      pp_->handoff[lane].consume();
+      bind_crossed_sel(to_a.cross, cards_, to_a.lane_sel[lane]);
+      if (keep_first && t == 0) {
+        // The graphs are keyed by the lane. Keep the output address stable when a host request joins a greedy batch.
+        std::array<float *, pp2::ranks> prefix;
+        for (int c = 0; c < nc_; ++c) prefix[static_cast<size_t>(c)] = cards_[static_cast<size_t>(c)]->prefix_logits;
+        pp2::with_logits(*head_, prefix, [&] { run(*this, p, project); });
+        pp_->prefix = head_->tokens(0, p.heads);
+      } else {
+        run(*this, p, project);
+      }
+    }
+    if (each && project) each(p.begin, p.rows);
+  };
+  try {
+    pp2::aba_beats(count, first_part, group_b, second_part, [](int) {});
+  } catch (...) {
+    b.in_prompt_ = false;
+    drain();
+    throw;
+  }
+  b.in_prompt_ = false;
+  recorded_ |= b.recorded_;
+}
+
+// As pipeline_groups: one prompt, or the prompts of a TwoPhaseOp::PromptMany command.
+void Model::aba_groups(const int32_t *tokens, int n, bool all_heads, const std::function<void(int, int)> &each, int slot) {
+  const pp2::TwoPhaseCmd *many = std::exchange(pp2::two_phase_cmd_slot(), nullptr);
+  const pp2::PromptSeg one{slot, tokens, n};
+  const std::span<const pp2::PromptSeg> prompts = many ? many->prompts : std::span<const pp2::PromptSeg>(&one, 1);
+  Model &b = pp_->encoder;
+  auto &to_b = *pp_->front[0].link, &to_a = *pp_->handoff[0].link;
+  pp_->prefix.clear();
+  pp_->carry = {};
+  pp_->preview = {};
+  for (auto *side : {pp_->front, pp_->handoff})
+    for (int lane = 0; lane < 2; ++lane) side[lane].discard_if_pending();
+
+  int longest = 0;
+  for (const auto &p : prompts) longest = std::max(longest, p.n);
+  const int chunk = prompt_chunk_rows(longest, std::min(group_rows_, b.group_rows_), step_cap_, cpu_on_ || b.cpu_on_);
+  struct Chunk {
+    size_t prompt;
+    int begin, rows;
+    bool last;
+    int64_t pos0, target;  // target: where the prompt ends for PromptSkipPlan
+  };
+  std::vector<Chunk> chunks;
+  PageTableSnapshot pages_b, pages_a;
+  const auto resolve = [&](const pp2::CrossStageCsa &cross, Model &from, Model &to, PageTableSnapshot &pages, const pp2::PromptSeg &p) {
+    for (const int l : cross.kv_sources) {
+      const auto rows = pp2::closed_rows(pos_[p.slot], p.n, cfg_.ratios[static_cast<size_t>(l)]);
+      pages.add_range(from.cards_[0]->kv[static_cast<size_t>(l)], from.prefix_page_row(l, p.slot), nullptr,
+                      to.cards_[0]->kv[static_cast<size_t>(l)], to.prefix_page_row(l, p.slot), nullptr, l, p.slot, rows.row0, rows.count);
+    }
+  };
+  for (size_t i = 0; i < prompts.size(); ++i) {
+    const auto &p = prompts[i];
+    for (int at = 0; at < p.n; at += chunk) {
+      const int rows = std::min(chunk, p.n - at);
+      const bool last = at + rows == p.n;
+      const int64_t pos0 = pos_[p.slot] + at;
+      chunks.push_back({i, at, rows, last, pos0, group_target(p.slot, pos0, rows, last || all_heads)});
+    }
+    resolve(to_b.cross, *this, b, pages_b, p);
+    resolve(to_a.cross, b, *this, pages_a, p);
+  }
+  // A group leaves out rows only when the other one leaves out the same ones.
+  const int probe = std::min(chunk, 2 * step_cap_);
+  group_skip_ = b.group_skip_ = group_mode(probe).batch_csa && b.group_mode(probe).batch_csa;
+
+  const int Rcap = std::max(step_cap_, kernels::kStepRows32);
+  const int max_sel_rows = std::min(group_->chunks, b.group_->chunks) * Rcap;
+  to_b.ensure_group_sel(max_sel_rows);
+  to_a.ensure_group_sel(max_sel_rows);
+  const size_t res_row = static_cast<size_t>(cfg_.hc) * static_cast<size_t>(cfg_.hidden);
+  // Copies the rows [row0, rows) of a chunk and its crossed state into the receiver's next_* buffers, and waits for it.
+  // Returns the rows of the selections for take().
+  const auto send = [&](pp2::Handoff::Link &link, Model &from, Model &to, const PageTableSnapshot &pages, const Chunk &ch, int row0) {
+    const int sel_rows = row0 >= ch.rows || link.cross.sel_sources.empty()
+                             ? 0
+                             : std::min(max_sel_rows, std::max(ch.rows, ((ch.rows + step_cap_ - 1) / step_cap_) * Rcap));
+    std::array<sycl::event, pp2::ranks> done;
+    for (int c = 0; c < pp2::ranks; ++c) {
+      const size_t cs = static_cast<size_t>(c);
+      auto &q = link.queue(c);
+      const auto &src = from.group_->card[c];
+      const auto &dst = to.group_->card[c];
+      done[cs] = from.fab_.compute(cs).ext_oneapi_submit_barrier();
+      if (row0 < ch.rows) {
+        const size_t rows = static_cast<size_t>(ch.rows - row0), at = static_cast<size_t>(row0);
+        q.memcpy(dst.next_res + at * res_row, src.res + at * res_row, rows * res_row * sizeof(*src.res), done[cs]);
+        done[cs] = q.memcpy(dst.next_mix + at, src.mix + at, rows * sizeof(*src.mix));
+      } else if (!link.cross.kv_sources.empty()) {
+        done[cs] = q.ext_oneapi_submit_barrier({done[cs]});
+      }
+      for (const int l : link.cross.kv_sources) {
+        const auto rows = pp2::closed_rows(ch.pos0, ch.rows, cfg_.ratios[static_cast<size_t>(l)]);
+        std::vector<PageSpan> spans;
+        pages.collect_spans(l, prompts[ch.prompt].slot, rows.row0, rows.count, spans);
+        enqueue_kv_spans(q, from.cards_[cs]->kv[static_cast<size_t>(l)], to.cards_[cs]->kv[static_cast<size_t>(l)], spans, done[cs]);
+      }
+      for (size_t si = 0; sel_rows > 0 && si < link.cross.sel_sources.size(); ++si) {
+        const int l = link.cross.sel_sources[si];
+        link.copy_sel_to_buf(q, src.sel[0][static_cast<size_t>(l)], link.next_group_sel[c][si], l, sel_rows, done[cs]);
+      }
+    }
+    for (auto &e : done) e.wait_and_throw();
+    if (from.cpu_on_) {
+      for (int c = 0; c < from.nc_; ++c) from.cpu_pool_[c]->serve_group(nullptr);
+      from.cpu_timeout_check();
+    }
+    return sel_rows;
+  };
+  // Between the beats: the received rows become the rows of the next chunk.
+  std::vector<sycl::event> copied;
+  const auto take = [&](pp2::Handoff::Link &link, Model &to, int sel_rows) {
+    for (int c = 0; c < pp2::ranks; ++c) {
+      auto &p = to.group_->card[c];
+      auto &res = &to == this ? p.back_res : p.res;
+      auto &mix = &to == this ? p.back_mix : p.mix;
+      std::swap(res, p.next_res);
+      std::swap(mix, p.next_mix);
+      for (size_t si = 0; sel_rows > 0 && si < link.cross.sel_sources.size(); ++si) {
+        const int l = link.cross.sel_sources[si];
+        const auto &sel = p.sel[0][static_cast<size_t>(l)];
+        if (!sel.ids || !sel.n || (l == link.cross.cand_src && !sel.blocks))
+          throw std::logic_error("deepseek41 PP2 layout A, B, A: no buffer for the selection of layer " + std::to_string(l));
+        link.copy_sel_buf_to_buf(to.fab_.compute(static_cast<size_t>(c)), link.next_group_sel[c][si],
+                                 {sel.ids, sel.n, sel.blocks, sel.nblocks}, l, sel_rows, copied.emplace_back());
+      }
+    }
+  };
+
+  struct Reset {
+    Model &a, &b;
+    ~Reset() {
+      a.group_end_ = b.group_end_ = -1;
+      a.group_skip_ = b.group_skip_ = true;
+    }
+  } reset{*this, b};
+  std::copy(std::begin(pos_), std::end(pos_), std::begin(front_pos_));
+  const int count = static_cast<int>(chunks.size());
+  int sel_b = 0, sel_a = 0;
+  // The rows that group B handed back, by chunk. group_b writes an entry one beat before second_part reads it.
+  std::vector<int> row0(chunks.size());
+  const auto first_part = [&](int t) {
+    const Chunk &ch = chunks[static_cast<size_t>(t)];
+    Turn turn(*this, Part::front);
+    group_end_ = ch.target;
+    run_group(prompts[ch.prompt].tokens + ch.begin, ch.rows, all_heads, {}, prompts[ch.prompt].slot, false);
+    sel_b = send(to_b, *this, b, pages_b, ch, 0);
+  };
+  const auto group_b = [&](int t) {
+    const Chunk &ch = chunks[static_cast<size_t>(t)];
+    b.group_end_ = ch.target;
+    b.run_group(prompts[ch.prompt].tokens + ch.begin, ch.rows, all_heads, {}, prompts[ch.prompt].slot, ch.last || all_heads);
+    row0[static_cast<size_t>(t)] = b.group_row0_;
+    sel_a = send(to_a, b, *this, pages_a, ch, b.group_row0_);
+  };
+  const auto second_part = [&](int t) {
+    const Chunk &ch = chunks[static_cast<size_t>(t)];
+    Turn turn(*this, Part::back);
+    group_end_ = ch.target;
+    back_row0_ = row0[static_cast<size_t>(t)];
+    run_group(prompts[ch.prompt].tokens + ch.begin, ch.rows, all_heads, [&](int i, int rows) {
+      if (many) many->prompt(static_cast<int>(ch.prompt), rows);
+      else if (each) each(ch.begin + i, rows);
+    }, prompts[ch.prompt].slot, ch.last || all_heads);
+  };
+  try {
+    pp2::aba_beats(count, first_part, group_b, second_part, [&](int t) {
+      copied.clear();
+      copied.reserve(static_cast<size_t>(pp2::ranks) * (to_b.cross.sel_sources.size() + to_a.cross.sel_sources.size()));
+      if (t < count) take(to_b, b, sel_b);
+      if (t >= 1 && t - 1 < count) take(to_a, *this, sel_a);
+      for (auto &e : copied) e.wait_and_throw();
+    });
+    if (const auto bits = b.check_queues(false))
+      throw std::runtime_error("deepseek41 PP2 group B wire error " + std::to_string(bits) + b.wire_captures());
+  } catch (...) {
+    drain();
+    throw;
+  }
+}
+
 // One prompt, or the prompts of a TwoPhaseOp::PromptMany command (the arguments are not used then). Each prompt runs the
 // same run_group calls on both stages in either case. Only what the other stage does at that time differs.
 void Model::pipeline_groups(const int32_t *tokens, int n, bool all_heads,
@@ -1207,6 +1608,7 @@ void Model::pipeline_groups(const int32_t *tokens, int n, bool all_heads,
 
 void Model::pipeline_step(const int32_t *tokens, int n, const int *slots, int seg_rows, bool prompt,
                           bool all_heads, const std::function<void(int, int)> &each) {
+  if (aba_) return aba_step(tokens, n, slots, seg_rows, prompt, all_heads, each, nullptr);
   auto &input = pp_->encoder;
   Receiver dst[2];
   for (int lane = 0; lane < 2; ++lane) {
@@ -2163,6 +2565,7 @@ void Model::pipeline_step(const int32_t *tokens, int n, const int *slots, int se
 }
 
 void Model::pipeline_window(const BatchWindow &win) {
+  if (aba_) return aba_step(nullptr, 0, nullptr, 0, false, true, {}, &win);
   auto &input = pp_->encoder;
   auto &link0 = *pp_->handoff[0].link;
   const bool has_cross = !link0.cross.empty();

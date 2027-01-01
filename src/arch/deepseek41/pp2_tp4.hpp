@@ -224,9 +224,10 @@ inline void select_group(Config &cfg, Group group, const Layout &layout) {
   check_target(cfg);
   if (layout.first < 1 || layout.end <= layout.first || layout.end > max_split)
     throw std::invalid_argument("deepseek41 PP2 layout: group B needs 1 <= first < end <= 37");
-  // Group A keeps the tokens of its first part for the n-gram rows. Its second part runs at an older position.
-  if (layout.end <= cfg.engram.layers.back())
-    throw std::invalid_argument("deepseek41 PP2 layout: the n-gram layers 1 and 14 must come before group A's second part");
+  // Group A's second part runs at an older position than its first one, so only the first part can read n-gram rows.
+  // Group B always reads them: the saved prefixes take the sequence's tokens from it.
+  if (layout.first > cfg.engram.layers.back() || layout.end <= cfg.engram.layers.back())
+    throw std::invalid_argument("deepseek41 PP2 layout: group B needs the n-gram layer " + std::to_string(cfg.engram.layers.back()));
   const auto shape = cfg.csa_shape();
   for (int l = layout.end; l < layers; ++l) {
     const auto &role = shape.layers[static_cast<size_t>(l)];
@@ -563,6 +564,26 @@ void overlap(Produce produce, Consume consume) {
   auto pending = std::async(std::launch::async, produce);
   consume();
   pending.get();
+}
+
+// The schedule of the A, B, A layout for a number of pieces (microbatches of a step, or chunks of a prompt). In beat t,
+// group A runs the second part of piece t - 2 and then the first part of piece t, while group B runs piece t - 1 on a
+// second thread. swap(t) runs between the beats, on idle groups. The second part goes first: its rows are the oldest, and
+// the two parts share group A's buffers for the CSA selections.
+template <class Front, class Middle, class Back, class Swap>
+void aba_beats(int pieces, Front front, Middle middle, Back back, Swap swap) {
+  for (int t = 0; t < pieces + 2; ++t) {
+    const int m = t - 1, b = t - 2;
+    auto group_a = [&] {
+      if (b >= 0 && b < pieces) back(b);
+      if (t < pieces) front(t);
+    };
+    const bool a_runs = b >= 0 || t < pieces, b_runs = m >= 0 && m < pieces;
+    if (a_runs && b_runs) overlap([&] { middle(m); }, group_a);
+    else if (b_runs) middle(m);
+    else group_a();
+    swap(t);
+  }
 }
 
 // The bare step API has no host flag. Bind each projection to its final

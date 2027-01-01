@@ -10,12 +10,15 @@
 #include "xenithium/model/config.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <map>
+#include <numeric>
 #include <set>
 #include <tuple>
 
@@ -2308,6 +2311,186 @@ void p18a_spec_pp2_multi_root_forest() {
   std::puts("P18-A SpecPP2-B1 multi-root forest, CSA per-row prefix_end, and continuous hit/miss parity PASS");
 }
 
+// The A, B, A layout: the setting's text, the layers and the crossed CSA state of each group, and the layouts that it
+// refuses.
+void aba_layout(const d::Config &cfg) {
+  for (const char *off : {"", "0", "off"}) check(!pp::parse_layout(off).on, "the layout is off");
+  check(!pp::parse_layout(std::nullopt).on, "the layout is off by default");
+  check(pp::parse_layout("auto").on && !pp::parse_layout("auto").fixed, "auto");
+  check(pp::parse_layout("10,28").fixed == pp::Layout{10, 28}, "fixed boundaries");
+  auto refuses = [](auto f) {
+    try {
+      f();
+    } catch (const std::invalid_argument &) {
+      return true;
+    }
+    return false;
+  };
+  for (const char *bad : {"1", "on", "10", "10,", "10,x", "10,28,", "10 ,28", "-1", "10,0"})
+    check(refuses([&] { pp::parse_layout(bad); }), "a bad text of XEN_DS41_PP2_LAYERS must stop the load");
+  auto group = [&](pp::Group g, pp::Layout l) {
+    auto c = cfg;
+    pp::select_group(c, g, l);
+    return c;
+  };
+  for (const pp::Layout bad : {pp::Layout{0, 28}, {28, 28}, {28, 10}, {10, 38}, {10, 14}, {15, 28}, {8, 15}})
+    for (const auto g : {pp::Group::a, pp::Group::b}) {
+      if (bad == pp::Layout{8, 15}) continue;  // allowed: layers 15..19 read layer 14, which group B has
+      check(refuses([&] { group(g, bad); }), "a layout that cannot run");
+    }
+  const auto a = group(pp::Group::a, {10, 28}), b = group(pp::Group::b, {10, 28});
+  for (int l = 0; l < 40; ++l) check(a.owns(l) == (l < 10 || l >= 28) && b.owns(l) == !a.owns(l), "one group for each layer");
+  check(a.owned_layers() == 22 && b.owned_layers() == 18, "layer counts");
+  check(a.owns_engram(1) && !a.owns_engram(14) && b.owns_engram(14) && !b.owns_engram(1), "n-gram layers");
+  const auto ab = pp::cross_csa(a, b), ba = pp::cross_csa(b, a);
+  check(ab.kv_sources == std::vector<int>{8} && ab.sel_sources == std::vector<int>{8} && ab.cand_src < 0, "state from A to B");
+  check(ba.kv_sources == std::vector<int>{20} && ba.sel_sources == std::vector<int>{20} && ba.cand_src == 20, "state from B to A");
+  // The two copies are the only CSA state that exists twice: 1,280 bytes for each compressed row of layers 8 and 20.
+  const int64_t copies = (4096 / 2 + 4096) * k::kCsaRow * 2;
+  check(d::slot_state_bytes(a, 4096) + d::slot_state_bytes(b, 4096) == d::slot_state_bytes(cfg, 4096) + copies, "CSA state bytes");
+  for (const auto [pos, rows] : {std::pair{0, 1}, {1, 1}, {3, 4}, {4, 3}, {7, 1024}}) {
+    const auto r = pp::closed_rows(pos, rows, 2);
+    check(r.row0 == pos / 2 && r.row0 + r.count == (pos + rows) / 2, "closed ratio-2 rows");
+  }
+}
+
+// auto takes the boundaries from the times of our profile. Group A then has 49.7 % of the time, and the old split at layer
+// 21 gives its first stage 92.5 %. The rows of PromptSkipPlan give the same split without a clock.
+void aba_plan(const d::Config &cfg) {
+  pp::SplitInput in;
+  in.layer_dense.assign(40, 1 << 20);
+  in.layer_experts.assign(40, 600 << 20);
+  in.context = 32768;
+  const auto p = pp::plan_layout(cfg, in);
+  check(p.layout == pp::Layout{10, 28}, "the layout of the profile is 10,28");
+  check(std::abs(p.share_a - 0.497) < 0.001, "the work split of the profile");
+  const double total = std::accumulate(pp::kPromptLayerMs.begin(), pp::kPromptLayerMs.end(), 0.0);
+  const double old = std::accumulate(pp::kPromptLayerMs.begin(), pp::kPromptLayerMs.begin() + 21, 0.0) / total;
+  check(old > 0.92, "the old split");
+  constexpr int n = 16216, chunk = 1024;
+  const auto skip = d::PromptSkipPlan::make(40, 20, cfg.window, n, false, true, d::DSpark::feature_rows);
+  int64_t rows[2] = {};
+  for (int at = 0; at < n; at += chunk) {
+    const int c = std::min(chunk, n - at);
+    check(skip.prep_row0(28, at, c) >= skip.prep_row0(27, at, c), "group B hands back the rows that layer 28 reads");
+    for (int l = 0; l < 40; ++l) rows[l >= 10 && l < 28] += c - skip.out_row0(l, at, c);
+  }
+  const double by_rows = static_cast<double>(rows[0]) / static_cast<double>(rows[0] + rows[1]);
+  check(std::abs(by_rows - 0.49) < 0.01, "the work split by rows");
+  std::printf("A,B,A layout %d,%d: group A has %.1f %% of the profile's prompt time and %.1f %% of the rows; the split at 21 has %.1f %% on one stage\n",
+              p.layout.first, p.layout.end, 100 * p.share_a, 100 * by_rows, 100 * old);
+  // With a VRAM limit, the planner takes fewer bytes past it, but only within two points of the best share.
+  in.stage0_vram_budget = in.stage1_vram_budget = 12ull << 30;
+  const auto q = pp::plan_layout(cfg, in);
+  check(std::max(q.share_a, 1 - q.share_a) <= std::max(p.share_a, 1 - p.share_a) + 0.02, "the share stays near the best one");
+  check(std::max(q.a.overflow_bytes, q.b.overflow_bytes) <=
+            std::max(pp::evaluate_layout(cfg, in, {10, 28}).a.overflow_bytes, pp::evaluate_layout(cfg, in, {10, 28}).b.overflow_bytes),
+        "no more bytes past the VRAM than 10,28");
+}
+
+// One causal stream in pieces through the three parts, against eight cards on each layer: residuals, logits and picks.
+// The pieces run in the beats of aba_step and aba_groups, and a piece can end inside a ratio-2 row.
+void aba_parity(const d::Config &cfg, pp::Layout layout, int n, int cap) {
+  auto a_cfg = cfg, b_cfg = cfg;
+  pp::select_group(a_cfg, pp::Group::a, layout);
+  pp::select_group(b_cfg, pp::Group::b, layout);
+  const auto to_b = pp::cross_csa(a_cfg, b_cfg), to_a = pp::cross_csa(b_cfg, a_cfg);
+  Reference tp8(cfg, 8), a(a_cfg, 4), b(b_cfg, 4);
+  std::vector<Trace> expected(n), got(n);
+  std::vector<State> seed(n), result(n);
+  tp8.reset(), a.reset(), b.reset();
+  for (int r = 0; r < n; ++r) {
+    for (int i = 0; i < W; ++i) seed[r].res[i] = bf16(((17 * r + 7 * i) % 53 - 26) / 16.f);
+    result[r] = tp8.run(seed[r], expected[r]);
+  }
+  struct Row {
+    State state;
+    std::map<int, std::vector<float>> kv;  // the compressed rows that this token closed
+    std::map<int, k::CsaRefSel> sel;
+  };
+  const int pieces = (n + cap - 1) / cap;
+  auto span = [&](int t) { return std::pair{t * cap, std::min(n, (t + 1) * cap)}; };
+  std::vector<Row> b_in(n), a_in(n);
+  auto take = [&](Row &out, const Reference &from, const pp::CrossStageCsa &cross, int pos) {
+    for (const int l : cross.kv_sources) {
+      const auto rows = pp::closed_rows(pos, 1, cfg.ratios[l]);
+      const auto &kv = from.seq[0].kv[l];
+      check(kv.n_rows == rows.row0 + rows.count, "a source's closed rows");
+      out.kv[l].assign(kv.rows.begin() + rows.row0 * k::kCsaRow, kv.rows.begin() + (rows.row0 + rows.count) * k::kCsaRow);
+    }
+    for (const int l : cross.sel_sources) out.sel[l] = from.seq[0].sel[l];
+  };
+  auto give = [&](Reference &to, const Row &in) {
+    for (auto &seq : to.seq) {
+      for (const auto &[l, rows] : in.kv) {
+        seq.kv[l].rows.insert(seq.kv[l].rows.end(), rows.begin(), rows.end());
+        seq.kv[l].n_rows += static_cast<int>(rows.size() / k::kCsaRow);
+      }
+      for (const auto &[l, sel] : in.sel) seq.sel[l] = sel;
+    }
+  };
+  auto part = [&](int first, int end) { a.cfg.first_layer = first, a.cfg.end_layer = end, a.cfg.gap_first = a.cfg.gap_end = 0; };
+  int done = 0;
+  pp::aba_beats(
+      pieces,
+      [&](int t) {
+        part(0, layout.first);
+        for (auto [r, end] = span(t); r < end; ++r) {
+          b_in[r].state = a.run(seed[r], got[r]);
+          take(b_in[r], a, to_b, r);
+        }
+      },
+      [&](int t) {
+        for (auto [r, end] = span(t); r < end; ++r) {
+          give(b, b_in[r]);
+          a_in[r].state = b.run(b_in[r].state, got[r]);
+          take(a_in[r], b, to_a, r);
+        }
+      },
+      [&](int t) {
+        part(layout.end, 40);
+        for (auto [r, end] = span(t); r < end; ++r, ++done) {
+          check(done == r, "the second part's order");
+          give(a, a_in[r]);
+          const auto final = a.run(a_in[r].state, got[r]);
+          check(expected[r] == got[r], "TP8 and A,B,A differ in a layer");
+          check(!std::memcmp(&final.mix, &result[r].mix, sizeof final.mix), "head collapse coefficients");
+          check(tp8.project(result[r]) == a.project(final), "vocabulary logits or pick differ");
+        }
+      },
+      [](int) {});
+  check(done == n, "missing output");
+  std::printf("A,B,A layout %d,%d: %d rows in %d pieces match TP8 in all 40 layers, the logits and the picks\n", layout.first, layout.end, n,
+              pieces);
+}
+
+// Each piece runs the three parts once and in order, and group A never runs two parts at the same time.
+void aba_schedule() {
+  for (int pieces = 1; pieces <= 5; ++pieces) {
+    std::vector<std::array<std::atomic<int>, 3>> at(pieces);
+    std::atomic<int> beat = 0, in_a = 0;
+    int a_order = 0;
+    auto in_group_a = [&](auto f) {
+      check(in_a.fetch_add(1) == 0, "two parts of group A at one time");
+      f();
+      in_a.fetch_sub(1);
+    };
+    pp::aba_beats(
+        pieces, [&](int t) { in_group_a([&] { at[t][0] = beat + 1; ++a_order; }); }, [&](int t) { at[t][1] = beat + 1; },
+        [&](int t) { in_group_a([&] { at[t][2] = beat + 1; ++a_order; }); }, [&](int t) { check(beat++ == t, "one swap for each beat"); });
+    check(beat == pieces + 2 && a_order == 2 * pieces, "number of beats");
+    for (int t = 0; t < pieces; ++t)
+      check(at[t][0] == t + 1 && at[t][1] == t + 2 && at[t][2] == t + 3, "a part in the wrong beat");
+  }
+  bool thrown = false;
+  try {
+    pp::aba_beats(3, [](int) {}, [](int t) { if (t == 1) throw std::runtime_error("group B"); }, [](int) {}, [](int) {});
+  } catch (const std::runtime_error &) {
+    thrown = true;
+  }
+  check(thrown, "an error of group B reaches the caller");
+}
+
 // UD-IQ3_XXS, 16 slots x 8192, DSpark, --reserve 0.8: the server of the live PP2 runs.
 void split_plan(const d::Config &cfg) {
   std::vector<d::LayerTypes> types(40);
@@ -2378,6 +2561,11 @@ int main() {
     parity_split(cfg, sp, 4, 3);
   }
   split_plan(cfg);
+  aba_layout(cfg);
+  aba_plan(cfg);
+  aba_schedule();
+  for (const auto [n, cap] : {std::pair{1, 32}, {6, 32}, {7, 3}, {12, 2}, {9, 1}}) aba_parity(cfg, {10, 28}, n, cap);
+  aba_parity(cfg, {3, 24}, 7, 3);
   prompt_groups(cfg);
   many_prompts();
   schedule();

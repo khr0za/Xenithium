@@ -261,10 +261,13 @@ struct PromptCalls {
   int chunk, alignment;
 };
 
-inline PromptCalls prompt_calls(const serve::Options &o, int cards, int slots, int rows, bool resident, bool pp2) {
+// two_handoffs: the A, B, A layout. The pipeline is empty at each end of a call, which costs two of its beats, so a
+// server for one sequence takes 16 groups in a call.
+inline PromptCalls prompt_calls(const serve::Options &o, int cards, int slots, int rows, bool resident, bool pp2,
+                                bool two_handoffs = false) {
   if (o.prefill_chunk > 0) return {o.prefill_chunk, 1};
   const int group = pp2 ? std::min(rows, 1024) : rows;
-  const int chunk = std::max(512, pp2 ? std::max(rows, 4 * group) : rows);
+  const int chunk = std::max(512, pp2 ? std::max(rows, (two_handoffs && slots == 1 ? 16 : 4) * group) : rows);
   if (!resident || rows < 256 || (!pp2 && cards != 8) || slots < 2 || o.prefill_stall_ms != serve::Options{}.prefill_stall_ms)
     return {chunk, 1};
   const int align = pp2 ? 2 * group : std::min(1024, chunk / 2);

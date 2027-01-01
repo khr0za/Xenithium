@@ -1741,6 +1741,11 @@ void p18d_ranked_hot_and_l3_prefetch_contract() {
   expect(iq::iq_best_cold(bytes, 2, 0, 3, 10, {10, 9, 8, 4, 4, 3}, hot) == 3 &&
              iq::iq_best_cold(bytes, 2, 0, 3, 9, {10, 9, 8, 4, 4, 3}, hot) == hot.size(),
          "The remaining budget fits only the smaller cold blob and ties use the lowest ID");
+  // Layer 1 belongs to the other group of the A, B, A layout.
+  std::vector<double> gap_scores;
+  expect(iq::iq_best_cold(bytes, 2, 0, 3, 10, {10, 9, 8, 7, 4, 3}, hot, 1, 2) == 4 &&
+             iq::iq_ranked_hot({10, 10, 10}, 2, 4, 20, {1, 9, 99, 98, 5, 2}, 0, 3, gap_scores, 1, 2) == std::vector<size_t>{1, 4},
+         "The placement leaves out the layers of the other group");
 
   iq::IqColdPredictor predictor;
   predictor.init(1, 4, 4);

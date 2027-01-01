@@ -913,6 +913,8 @@ void grouped_slots(int slots, bool pp2) {
   opts.prefill_chunk = 256;
   bool limits = plan(4096).alignment == 1 && plan(4096).chunk == 256;
   opts.prefill_chunk = 0;
+  limits &= d::prompt_calls(opts, 4, 1, 1024, true, true, true).chunk == 16384 && d::prompt_calls(opts, 4, 1, 1024, true, true).chunk == 4096 &&
+            d::prompt_calls(opts, 4, 16, 1024, true, true, true).chunk == 4096;  // the A, B, A layout
   limits &= plan(512).alignment == (pp2 ? 1024 : 256) && d::prompt_calls(opts, 8, 4, 4096, false, false).alignment == 1;
   opts.prefill_stall_ms = 20;
   expect(chunk == 4096 && align == (pp2 ? 2048 : 1024) && limits && plan(4096).alignment == 1,

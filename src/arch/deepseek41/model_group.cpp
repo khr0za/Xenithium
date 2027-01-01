@@ -4154,6 +4154,9 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
       const int out0 = use_skip ? skip.out_row0(l, pos0, n) : 0;
       if (use_skip) skip_used_parallel = true;
       if (prep0 >= n) break;
+      if (part_ == Part::back && prep0 < back_row0_)
+        throw std::logic_error("deepseek41 PP2 layout A, B, A: layer " + std::to_string(l) + " needs row " + std::to_string(prep0) +
+                               ", and group B sent the rows from " + std::to_string(back_row0_));
       const int active_out = n - out0;
       const auto active_sum = active_out > 0 ? PromptSum::plan(active_out, G.fold) : PromptSum{1, 0, 0};
       const int active_chunks = active_out > 0 ? (active_out + cap - 1) / cap : 0;
@@ -4794,7 +4797,7 @@ void Model::run_group(const int32_t *tokens, int n, bool all_heads, const std::f
   hit_.prompt_picks += picks;
   hit_.prompt_hot += picks - std::min(picks, cold_pairs);
   const double wall_ms = ms_since(t_all);
-  gst_.calls += 1, gst_.chunks += NC;
+  if (part_ != Part::front) gst_.calls += 1, gst_.chunks += NC;  // the two parts of group A are one call
   gst_.pass_a_ms += ta, gst_.pool_ms += tp, gst_.pass_b_ms += tb, gst_.head_ms += ms_since(th), gst_.total_ms += wall_ms;
   gst_.cold_pairs += cold_pairs;
   if (pf_prof && pf_marks.size() >= 2) {

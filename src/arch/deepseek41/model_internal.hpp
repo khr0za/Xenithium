@@ -17,12 +17,15 @@ namespace xenithium::arch::deepseek41 {
 
 struct Model::Pipeline {
   Pipeline(const l0::Loader &loader, Fabric &parent, const std::string &dir, ModelOptions options);
+  // The A, B, A layout: the two handoffs. Group A calls it when its head and its selection buffers exist.
+  void link_groups(Model &group_a);
   Fabric first, second;
   Model encoder;
   pp2::Handoff handoff[2];  // cards 0-3 to cards 4-7
   pp2::Handoff front[2];    // cards 4-7 to cards 0-3: the A, B, A layout only
   pp2::Carry carry;
   bool continuous;
+  pp2::Layout layout;  // off: the stages split at handoff[0].split_layer()
   struct Preview {
     int depth = 0;
     float cutoff = 0;

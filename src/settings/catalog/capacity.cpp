@@ -487,6 +487,11 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_DS41_PP2_TP4", .label = "DeepSeek V4.1 pipeline", .group = Group::capacity, .kind = Kind::toggle,
      .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::arch_listed}, .hidden = true,
      .brief = "Split 40 layers across two groups of four cards. Cards 4–7 run DSpark."},
+    {.key = "XEN_DS41_PP2_LAYERS", .label = "DeepSeek V4.1 pipeline layout", .group = Group::capacity, .kind = Kind::text,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::arch_listed}, .hidden = true,
+     .brief = "With XEN_DS41_PP2_TP4=1: give cards 0–3 a block of middle layers, and cards 4–7 the layers before and after it. This divides "
+         "the work of a prompt evenly. `auto` takes the block from measured layer times. `first,end` (`10,28` for layers 10 to 27) fixes it. "
+         "Turns draft trees and the continuous pipeline off. Empty, `0` or `off`: one split."},
     {.key = "XEN_DS_DSPARK_HOST", .label = "DeepSeek V4.1 host drafter", .group = Group::capacity, .kind = Kind::toggle,
      .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::arch_listed}, .hidden = true,
      .brief = "Use the single-slot host drafter on ordinary TP. The two-stage pipeline always drafts on the second socket."},

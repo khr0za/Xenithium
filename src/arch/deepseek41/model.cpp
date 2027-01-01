@@ -689,8 +689,16 @@ void Model::Group::setup_scatter(Model &model, int rows_max, int width) {
   }
 }
 
+// The A, B, A layout has no code for draft trees: a tree's commit would need the state of three parts of the layers.
+static ModelOptions layout_options(ModelOptions opt) {
+  if (!pp2::parse_layout(util::env_text("XEN_DS41_PP2_LAYERS")).on) return opt;
+  if (!opt.pp2_tp4) throw std::invalid_argument("XEN_DS41_PP2_LAYERS needs XEN_DS41_PP2_TP4=1");
+  if (std::exchange(opt.tree, false)) std::fprintf(stderr, "deepseek41 PP2 layout A, B, A: draft trees are off, the drafts are chains\n");
+  return opt;
+}
+
 Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, const ModelOptions &opt)
-    : Model(loader, parent, dir, opt, false) {}
+    : Model(loader, parent, dir, layout_options(opt), false) {}
 
 Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, const ModelOptions &opt, bool encoder)
     : wait_floor_(parent.size() == kMaxCards && !opt.pp2_tp4 ? 5000 : 500),
@@ -1040,6 +1048,12 @@ Model::Model(const l0::Loader &loader, Fabric &parent, const std::string &dir, c
       tp.host_mailbox = false;
       for (int i = 0; i < 4; ++i) tp.inbox[i] = inbox[static_cast<size_t>((c / 4) * 4 + i)];
     }
+  }
+  if (tier_budget.tiering && aba_)
+    throw std::invalid_argument("XEN_DS41_PP2_LAYERS has no code for KV pages in system RAM: use fewer slots, a smaller context or --kv-pool-tokens");
+  if (aba_ && pp_) {
+    pp_->link_groups(*this);
+    pp_->encoder.feeds_drafter_ = head_->spark != nullptr;
   }
   if (tier_budget.tiering) {
     kv_tier_ = std::make_shared<CsaKvTierRuntime>(fab_, cfg_, kv_fmt_, nc_, slots_, cap_, cards_, tier_cfg);

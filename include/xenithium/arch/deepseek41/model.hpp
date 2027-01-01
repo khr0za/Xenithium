@@ -164,6 +164,7 @@ class Model {
   std::vector<DraftRow> take_draft_async(const std::vector<int> &slots, int depth);
   bool tree_enabled() const { return opt_.tree; }
   bool beam_tree_enabled() const;
+  bool two_handoffs() const { return aba_; }  // XEN_DS41_PP2_LAYERS
   spark::MarkovBeamTree draft_beam_tree(int slot, int32_t anchor, int depth, int budget);
   void verify_tree_mask(int slot, const int32_t *tokens, const NativeTreeMask &mask);
   void accept_tree_path(int slot, const int *path, int n);
@@ -383,6 +384,7 @@ class Model {
   void aba_groups(const int32_t *tokens, int n, bool all_heads, const std::function<void(int, int)> &each, int slot);
   int64_t group_end_ = -1;      // >= 0: the prompt end that run_group uses (group_target of group A)
   int group_row0_ = 0;          // the first row that the last run_group handed to the next stage
+  int back_row0_ = 0;           // the second part of group A: the first row that it got
   bool feeds_drafter_ = false;  // group B with a drafter on group A: the skip keeps the drafter's rows
   struct GroupMode {
     bool fast_hw = false, resident = false, cold_fast = false, parallel = false, drain_b = false, batch_csa = false;
@@ -391,6 +393,7 @@ class Model {
   GroupMode group_mode(int n) const;
   int64_t group_target(int slot, int64_t pos0, int n, bool project) const;
   bool embeds() const { return cfg_.owns(0); }
+  bool keeps_tokens() const { return !pp_ || table_; }  // the n-gram ids read the sequence's last tokens
   EngramTable *step_table() const;  // the n-gram table, null on a stage or a part without an n-gram layer
   std::unique_ptr<DSpark> dspark_;
   bool recorded_ = false;

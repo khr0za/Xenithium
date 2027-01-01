@@ -221,7 +221,7 @@ class Backend final : public serve::Backend {
     std::fprintf(stderr,
                  "server: %s loaded in %.1f s (TP%d; dense %.1f s, experts %.1f s); %d slots x %lld tokens; dense %s GiB; hot experts %lld "
                  "(%s GiB), cold %lld (%.2f GiB, read from the GGUF page cache); free VRAM before the experts %.2f GiB, --reserve %.2f GiB\n",
-                 mo.pp2_tp4 ? "PP2 stage 1" : "model", ls.total_s, m.cards(), ls.dense_s, ls.experts_s, m.slots(), static_cast<long long>(m.capacity()), dense_gib.c_str(),
+                 m.two_handoffs() ? "PP2 group A" : mo.pp2_tp4 ? "PP2 stage 1" : "model", ls.total_s, m.cards(), ls.dense_s, ls.experts_s, m.slots(), static_cast<long long>(m.capacity()), dense_gib.c_str(),
                  static_cast<long long>(ls.hot_experts), hot_gib.c_str(), static_cast<long long>(ls.cold_experts),
                  static_cast<double>(ls.cold_bytes) / kGiB, ls.free_after_dense_gib, mo.reserve_gib);
     std::fprintf(stderr, "server: attention state of a sequence: %.2f MiB of VRAM per card; %d slots: %.2f MiB per card, taken before the hot experts\n",
@@ -270,7 +270,7 @@ class Backend final : public serve::Backend {
     }
     if (o_.prefix_cache && o_.prefix_cache_gib > 0) m.enable_prefix_cache(o_.prefix_cache_gib);
     max_tree_nodes_ = spark.tree;
-    const auto [chunk, align] = prompt_calls(o_, m.cards(), m.slots(), m.prompt_group_rows(), !ls.cold_experts, mo.pp2_tp4);
+    const auto [chunk, align] = prompt_calls(o_, m.cards(), m.slots(), m.prompt_group_rows(), !ls.cold_experts, mo.pp2_tp4, m.two_handoffs());
     auto a = std::make_unique<StepAdapter<Model>>(m, chunk, std::move(spark), align);
     draft_depth_b1_ = a->draft_depth(1);
     if (m.draft_depth()) {
