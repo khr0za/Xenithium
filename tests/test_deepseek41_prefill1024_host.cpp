@@ -223,6 +223,57 @@ void csa_attn_online_mirror(int B, int pos0, int hq, const float *yq, const floa
   }
 }
 
+// The attention of a group and the first token after it. In the engine the group's window rows wait in the scratch slab
+// (win_off) while attn_output_a (oa_off) is written, and csa_win_commit then saves the newest 160 of them in the slot's ring.
+// Here the two writes and the copy run on the plan's own offsets. Every ring row must be the group's row, and the next
+// token's attention must be what the undamaged rows give.
+void test_window_rows_outlive_oa() {
+  constexpr int kRing = 160, kHq = 8;
+  const auto rope_cfg = k::csa_rope_plain(10000.f);
+  std::vector<float> rope(1025u * k::kCsaRot);
+  for (int p = 0; p <= 1024; ++p)
+    k::csa_rope_cs(rope_cfg, p, rope.data() + static_cast<size_t>(p) * k::kCsaRot, rope.data() + static_cast<size_t>(p) * k::kCsaRot + k::kCsaRot / 2);
+  for (const int cards : {8, 4, 2}) {
+    ds::PrefillBatchSpec sp;
+    sp.hq = 64 / cards;
+    const ds::PrefillBatchLayout L = ds::fit_prefill_batch(1024, 32, 512ull << 20, sp);
+    const size_t lat = static_cast<size_t>(sp.lat), oa_n = static_cast<size_t>(sp.hq / sp.head_group) * static_cast<size_t>(sp.o_rank);
+    for (const int B : {512, 800, 801, 1024}) {
+      std::mt19937 rng(static_cast<unsigned>(61000 + B));
+      std::normal_distribution<float> nd(0.f, 0.25f);
+      std::vector<uint16_t> slab(L.total_bytes / 2), win(static_cast<size_t>(B) * lat);
+      for (auto &v : win) v = bf16_u16(nd(rng));
+      std::copy(win.begin(), win.end(), slab.begin() + static_cast<ptrdiff_t>(L.win_off / 2));
+      for (size_t i = 0; i < static_cast<size_t>(B) * oa_n; ++i) slab[L.oa_off / 2 + i] = bf16_u16(nd(rng));
+      std::vector<float> got(static_cast<size_t>(kRing) * lat), want(got.size());
+      int lost = 0;
+      for (int r = B - kRing; r < B; ++r) {
+        bool same = true;
+        for (size_t d = 0; d < lat; ++d) {
+          const size_t from = static_cast<size_t>(r) * lat + d, to = static_cast<size_t>(r % kRing) * lat + d;
+          got[to] = k::bf16_value(slab[L.win_off / 2 + from]);
+          want[to] = k::bf16_value(win[from]);
+          same &= got[to] == want[to];
+        }
+        lost += !same;
+      }
+      std::vector<float> yq(kHq * lat), row(lat), sinks(kHq, 0.f), o_got(yq.size()), o_want(yq.size());
+      for (auto *v : {&yq, &row})
+        for (float &x : *v) x = bf16_round(nd(rng));
+      auto next_token = [&](const std::vector<float> &ring, std::vector<float> &out) {
+        csa_attn_online_mirror(1, B, kHq, yq.data(), ring.data(), row.data(), nullptr, nullptr, nullptr, 0, sinks.data(), rope.data(), out.data());
+      };
+      next_token(got, o_got);
+      next_token(want, o_want);
+      size_t differ = 0;
+      for (size_t i = 0; i < o_got.size(); ++i) differ += o_got[i] != o_want[i];
+      expect(L.csa_rows == 1024 && lost == 0 && differ == 0,
+             "TP" + std::to_string(cards) + ", group of " + std::to_string(B) + " rows: " + std::to_string(lost) + " of 160 saved window rows are lost, " +
+                 std::to_string(differ) + " of " + std::to_string(o_got.size()) + " values of the next token's attention differ");
+    }
+  }
+}
+
 void test_csa_online_attn_and_store_and_woa() {
   std::mt19937 rng(41024);
   std::normal_distribution<float> nd(0.f, 0.25f);
@@ -3363,6 +3414,7 @@ void test_p17d_prefill_overlap() {
 
 int main() {
   test_csa_batch_layout();
+  test_window_rows_outlive_oa();
   test_csa_online_attn_and_store_and_woa();
   test_engram_batch_parity();
   test_mhc_prefill_br32_br64();

@@ -130,15 +130,15 @@ inline PrefillBatchLayout plan_prefill_batch(int csa_rows, int eng_rows, const P
     L.idx_score_off = cnt_end;
     const size_t score_cols = sp.idx_score_cols > 0 ? static_cast<size_t>(sp.idx_score_cols) : 0u;
     const size_t idx_end = cnt_end + prefill_align256(R * score_cols * sizeof(uint32_t));
-    // Decode phase: yq + ol live past qr + win; after attention, qr + win + yq are dead so oa reuses offset 0.
+    // Decode phase: yq + ol live past qr + win. After attention qr and yq are dead, but csa_win_commit still reads win. So oa
+    // takes qr's place only where it ends before win (TP8: 2 KiB a row against qr's 2.5), else yq's, which is never smaller.
     L.yq_off = base;
     const size_t yq_end = base + prefill_align256(R * static_cast<size_t>(sp.hq * sp.lat) * 4u);
     L.ol_off = yq_end;
     const size_t dec_end = yq_end + prefill_align256(R * static_cast<size_t>(sp.hq * sp.lat) * 2u);
     const size_t oa_bytes = prefill_align256(R * static_cast<size_t>(hgn * sp.o_rank) * 2u);
-    L.oa_off = oa_bytes <= L.ol_off ? 0 : dec_end;
-    const size_t out_end = L.oa_off == 0 ? dec_end : dec_end + oa_bytes;
-    csa_peak = std::max({prep_end, idx_end, out_end});
+    L.oa_off = oa_bytes <= L.win_off ? 0 : L.yq_off;
+    csa_peak = std::max({prep_end, idx_end, dec_end});
   }
   size_t eng_peak = 0;
   if (L.eng_rows > 0) {
